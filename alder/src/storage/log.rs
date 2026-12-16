@@ -5,6 +5,11 @@ use crate::format::{BLOCK_SIZE, Changes};
 use crate::{Error, Result, redo};
 use std::io;
 
+enum Update<'a> {
+    Reservation,
+    Contents(Option<&'a [u8]>),
+}
+
 pub(super) struct Log {
     pub proof: Witness,
     slot: usize,
@@ -121,21 +126,30 @@ impl Log {
         next.data_len = grow(d, FileId::Data, next.data_len, data, limits.data)?;
         next.log_len = grow(d, FileId::Log, next.log_len, log, limits.log)?;
         if next != self.proof {
-            self.install(d, next, None)?;
+            self.install(d, next, Update::Reservation)?;
         }
         Ok(())
     }
 
-    fn install(&mut self, d: &dyn Device, mut next: Witness, copy: Option<&[u8]>) -> Result<()> {
+    fn install(&mut self, d: &dyn Device, mut next: Witness, update: Update<'_>) -> Result<()> {
         next.generation = self
             .proof
             .generation
             .checked_add(1)
             .ok_or(Error::Limit("log generations exhausted"))?;
-        if let Some(frame) = copy {
-            next.write_with_copy(d, 1 - self.slot, frame)?;
-        } else {
-            next.write(d, 1 - self.slot)?;
+        let slot = 1 - self.slot;
+        match update {
+            Update::Reservation => next.write(d, slot)?,
+            Update::Contents(copy) => {
+                debug_assert_eq!(self.proof.log_len, next.log_len);
+                debug_assert_eq!(self.proof.data_len, next.data_len);
+                let bytes = match copy {
+                    Some(frame) => next.with_copy(frame),
+                    None => next.bytes(),
+                };
+                d.write(FileId::Log, slot as u64 * BLOCK, &bytes)?;
+                d.sync_log_contents()?;
+            }
         }
         self.slot = 1 - self.slot;
         self.proof = next;
@@ -186,7 +200,7 @@ impl Log {
     fn confirm(&mut self, d: &dyn Device, copy: Option<&[u8]>) -> Result<()> {
         if self.proof.tip.seq < self.tip.seq {
             if copy.is_none() {
-                d.sync(FileId::Log)?;
+                d.sync_log_contents()?;
             }
             self.install(
                 d,
@@ -194,7 +208,7 @@ impl Log {
                     tip: self.tip,
                     ..self.proof
                 },
-                copy,
+                Update::Contents(copy),
             )?;
         }
         Ok(())

@@ -243,16 +243,14 @@ impl Witness {
         frame.len() == BLOCK_SIZE && frame[CAPACITY..CHECK].iter().all(|b| *b == 0)
     }
 
-    pub(super) fn write_with_copy(self, d: &dyn Device, slot: usize, frame: &[u8]) -> Result<()> {
+    pub(super) fn with_copy(self, frame: &[u8]) -> [u8; BLOCK_SIZE] {
         debug_assert!(Self::fits(frame));
         debug_assert_eq!(frame[CHECK..], self.tip.previous);
         let mut raw = self.header();
         raw[COPY_START..CHECK].copy_from_slice(&frame[..CAPACITY]);
         let seal = hash(&raw[..CHECK]);
         raw[CHECK..].copy_from_slice(&seal);
-        d.write(Self::FILE, slot as u64 * BLOCK, &raw)?;
-        d.sync(Self::FILE)?;
-        Ok(())
+        raw
     }
 
     pub(super) fn copy(self, d: &dyn Device, slot: usize) -> Result<Option<Box<[u8; BLOCK_SIZE]>>> {
@@ -288,7 +286,13 @@ impl Selected<Witness> {
             self.record.write(d, other)?;
             self.record.write(d, self.slot)
         } else if let Some(frame) = self.record.copy(d, self.slot)? {
-            self.record.write_with_copy(d, other, &frame[..])
+            d.write(
+                FileId::Log,
+                other as u64 * BLOCK,
+                &self.record.with_copy(&frame[..]),
+            )?;
+            d.sync(FileId::Log)?;
+            Ok(())
         } else {
             self.record.write(d, other)
         }

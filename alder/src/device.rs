@@ -33,7 +33,8 @@
 //!   where that is unsupported and on other Unix systems. Nothing is usable
 //!   until `grow` returns successfully.
 //! - **Barriers.** [`Device::sync`] is a full `fsync` (`sync_all`), covering
-//!   data and length changes.
+//!   data and length changes. On Linux, confirmations of log contents
+//!   inside a previously synced allocation use `fdatasync`.
 //! - **Fail closed.** After an ambiguous failure (a failed write, a failed
 //!   sync, or a failed grow that could not be rolled back) the instance is
 //!   poisoned: every later read, write, grow and sync fails. A retried sync can
@@ -101,6 +102,12 @@ pub(crate) trait Device: Send + Sync {
 
     /// Durability barrier for the data and length of `file`.
     fn sync(&self, file: FileId) -> io::Result<()>;
+
+    /// Make log contents and any metadata needed to read them durable.
+    /// Only for overwrites within fully provisioned and synced lengths.
+    fn sync_log_contents(&self) -> io::Result<()> {
+        self.sync(FileId::Log)
+    }
 
     /// A complete checkpoint has retired the old log. This is only a hint
     /// about the OS cache. Correctness never depends on its effect.
@@ -336,6 +343,12 @@ impl Device for Files {
             .file
             .sync_all()
             .inspect_err(|_| self.poison())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_log_contents(&self) -> io::Result<()> {
+        self.check_usable()?;
+        self.log.file.sync_data().inspect_err(|_| self.poison())
     }
 
     #[cfg(target_os = "linux")]
