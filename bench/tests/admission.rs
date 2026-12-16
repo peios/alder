@@ -3,8 +3,41 @@
 //! and the thread-local probe hint are outside the model. Initialize the
 //! slots up front so only the actual admission protocol can affect results.
 use alder::{Error, Pressure, Result};
-use loom::sync::{Arc, RwLock, atomic};
+use loom::sync::{Arc, RwLock};
 use loom::thread;
+
+// Loom 0.7 still calls try_update by its original name. Keep the
+// compatibility layer here so Core can use the current std API.
+mod atomic {
+    use loom::sync::atomic::AtomicUsize as Counter;
+    pub(super) use loom::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Default)]
+    pub(super) struct AtomicUsize(Counter);
+
+    impl AtomicUsize {
+        pub(super) fn new(value: usize) -> Self {
+            Self(Counter::new(value))
+        }
+
+        pub(super) fn try_update(
+            &self,
+            set: Ordering,
+            fetch: Ordering,
+            change: impl FnMut(usize) -> Option<usize>,
+        ) -> Result<usize, usize> {
+            self.0.fetch_update(set, fetch, change)
+        }
+    }
+
+    impl std::ops::Deref for AtomicUsize {
+        type Target = Counter;
+
+        fn deref(&self) -> &Counter {
+            &self.0
+        }
+    }
+}
 
 #[path = "../../alder/src/lease/readers.rs"]
 mod readers;

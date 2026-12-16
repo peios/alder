@@ -43,8 +43,8 @@
 //!
 //! Not qualified: network filesystems (lock semantics and `fallocate` vary),
 //! copy-on-write filesystems (a successful reservation does not guarantee a
-//! later overwrite succeeds), and the Windows backend, which is written
-//! against std only and has not been compiled or tested.
+//! later overwrite succeeds), and the Windows backend, which has been
+//! cross-compiled but needs runtime and storage qualification.
 
 use std::fmt;
 use std::fs::File;
@@ -614,7 +614,7 @@ mod sys {
 
 #[cfg(windows)]
 mod sys {
-    // Written against std only. Never compiled or tested; not qualified.
+    // Uses std only. No runtime qualification on Windows yet.
     use super::{DATA_FILE_NAME, LOG_FILE_NAME, Opened, lock};
     use std::ffi::OsStr;
     use std::fs::{File, OpenOptions};

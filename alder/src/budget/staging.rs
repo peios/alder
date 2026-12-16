@@ -23,7 +23,7 @@ impl Staging {
         if new > old {
             let delta = new - old;
             self.0
-                .fetch_update(Relaxed, Relaxed, |free| free.checked_sub(delta))
+                .try_update(Relaxed, Relaxed, |free| free.checked_sub(delta))
                 .map_err(|available| {
                     Error::Pressure(crate::Pressure::Staging {
                         requested: delta,

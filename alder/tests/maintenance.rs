@@ -1,4 +1,4 @@
-use alder::{Database, Durability, Error, MaintenanceOptions, Options, Scan, Stamp};
+use alder::{Database, Durability, Error, MaintenanceOptions, Scan, Stamp};
 use std::thread;
 
 #[test]
@@ -144,7 +144,7 @@ fn backup_of_old_durable_view_keeps_journal_order_but_rekeys_identity() {
     next.append(&feed, "newer").unwrap();
     next.commit().unwrap();
     db.checkpoint().unwrap();
-    let mut tiny = Options::default();
+    let mut tiny = alder::Options::default();
     tiny.dirty_bytes = 4095;
     assert!(old.backup_with(&copy, &tiny).is_err());
     assert!(!copy.exists());

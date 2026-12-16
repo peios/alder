@@ -49,7 +49,7 @@ thread_local! {
 impl Readers {
     pub(super) fn reserve(&self, max: usize) -> Result<()> {
         self.admission
-            .fetch_update(AcqRel, Acquire, |v| {
+            .try_update(AcqRel, Acquire, |v| {
                 (v < max.min(CLOSED - 1)).then(|| v + 1)
             })
             .map(|_| ())
