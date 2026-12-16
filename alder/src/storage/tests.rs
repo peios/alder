@@ -506,6 +506,66 @@ fn previous_replay_cut_cannot_make_one_group_exceed_its_old_budget() {
 }
 
 #[test]
+fn small_reopen_stops_building_oversized_groups_and_is_retryable() {
+    let mut t = open(empty()).unwrap();
+    let rows: Changes = (0..2048u128)
+        .map(|n| (Arc::from(n.to_be_bytes()), Some(vec![1; 800].into())))
+        .collect();
+    t.append(&rows, 1, true).unwrap();
+    t.seal().unwrap();
+    let pages = t.disk.live();
+    let edits: Changes = rows
+        .keys()
+        .step_by(3)
+        .map(|k| (k.clone(), Some(vec![2; 800].into())))
+        .collect();
+    t.append(&edits, 2, true).unwrap();
+    let dev = FaultDevice::new(t.dev.image().after_power_loss(Survivors::Nothing));
+    let dirty = 8 << 10;
+    assert!(matches!(start(dev.clone(), Limits { dirty, ..LIMITS }),
+        Err(Error::RecoveryBudget { required }) if required > dirty));
+    // Opening verifies the existing checkpoint once. Replay should read
+    // only the first few affected leaves before refusing the small budget.
+    let reads = dev
+        .calls()
+        .iter()
+        .filter(|c| **c == (Call::Read, Data))
+        .count();
+    assert!(
+        pages > 300 && reads < pages as usize + 16,
+        "{reads} reads for {pages} pages"
+    );
+    let recovered = start(dev, LIMITS).unwrap();
+    assert_eq!(recovered.disk.seq(), 2);
+    for (k, value) in rows {
+        assert_eq!(
+            recovered.tree.get(&recovered.pager, &k).unwrap().as_deref(),
+            edits.get(&k).unwrap_or(&value).as_deref()
+        );
+    }
+}
+
+#[test]
+fn recovery_bounds_retirement_scratch_even_for_an_empty_result() {
+    let mut t = open(empty()).unwrap();
+    t.append(
+        &Changes::from([(key(1), Some(vec![5; 2 << 20].into()))]),
+        1,
+        true,
+    )
+    .unwrap();
+    t.seal().unwrap();
+    t.append(&Changes::from([(key(1), None)]), 2, true).unwrap();
+    let dev = FaultDevice::new(t.dev.image().after_power_loss(Survivors::Nothing));
+    let dirty = 512;
+    assert!(matches!(start(dev.clone(), Limits { dirty, ..LIMITS }),
+        Err(Error::RecoveryBudget { required }) if required > dirty));
+    let recovered = start(dev, LIMITS).unwrap();
+    assert_eq!(recovered.disk.seq(), 2);
+    assert_eq!(recovered.disk.live(), 0);
+}
+
+#[test]
 fn bounded_durable_growth_leaves_space_for_a_delete() {
     let d = FaultDevice::new(empty());
     let mut t = start(

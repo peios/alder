@@ -82,8 +82,35 @@ struct Item<'a> {
 }
 
 impl Tree {
+    #[cfg(test)]
     pub(crate) fn edit(&self, src: &Pager, edits: &Changes) -> Result<Plan> {
         self.edit_bounded(src, edits, usize::MAX)
+    }
+
+    /// A recovery checkpoint can turn previously resident pages into
+    /// retirements. Each costs one u64. Even the smallest dirty block is
+    /// charged at least 64 bytes (a branch has a child, a leaf has a page,
+    /// and the smallest new blob is INLINE_LIMIT - SEGMENT + 2 bytes).
+    /// Thus at most budget / 8 extra bytes can be needed to replay a
+    /// group accepted under this budget, regardless of the recovery cut.
+    pub(crate) fn replay(&self, src: &Pager, edits: &Changes, budget: usize) -> Result<Plan> {
+        debug_assert!(self.dirty_count() == 0);
+        const {
+            assert!(size_of::<Node>() + size_of::<Child>() + 32 >= 64);
+            assert!(size_of::<Leaf>() >= 64);
+            assert!(INLINE_LIMIT - SEGMENT + 2 >= 64);
+        }
+        let cap = budget.saturating_add(budget / 8);
+        match self.edit_bounded(src, edits, cap) {
+            Ok(plan) if plan.tree.memory() > budget => Err(Error::RecoveryBudget {
+                required: plan.tree.memory(),
+            }),
+            // Do not finish an oversized plan just to measure it.
+            Err(Error::Pressure("tree planning memory")) => Err(Error::RecoveryBudget {
+                required: budget.saturating_add(1),
+            }),
+            other => other,
+        }
     }
 
     /// Cap the builder as pages are produced. Scattered small changes may
@@ -124,8 +151,10 @@ impl Tree {
         {
             return Err(Error::Limit("tree depth"));
         }
+        let tree = Self { root };
+        debug_assert!(tree.dirty_count() <= (tree.memory() / 64) as u64);
         Ok(Plan {
-            tree: Self { root },
+            tree,
             retired: patch.retired,
         })
     }

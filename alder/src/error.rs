@@ -33,10 +33,12 @@ pub enum Error {
     #[error("limit exceeded: {0}")]
     Limit(&'static str),
     /// At least this many dirty bytes are needed to replay a single group.
-    /// A later group can require more.
+    /// If planning stopped early, this is a lower bound. Retry with the
+    /// original writer's budget or increase geometrically. Later groups
+    /// may also require more.
     #[error("recovery needs at least {required} bytes of dirty tree memory")]
     RecoveryBudget {
-        /// Minimum charged tree size of the group that could not be replayed.
+        /// Lower bound for the dirty memory budget needed for replay.
         required: usize,
     },
     /// A smaller transaction, releasing an old snapshot, or increasing a budget may help.

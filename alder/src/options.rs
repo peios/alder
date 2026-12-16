@@ -55,6 +55,9 @@ pub struct Options {
     /// Capacity of the clean page cache. Zero disables caching.
     pub cache_bytes: usize,
     /// Budget for the current tree's resident dirty pages and retirement log.
+    /// On recovery a single group's plan can use up to another eighth of
+    /// this amount for pages retired from an intermediate checkpoint.
+    /// Decoding one redo frame (at most 64 MiB encoded) is separate.
     pub dirty_bytes: usize,
     /// Budget for overwritten values needed by snapshots and conflict checks.
     pub history_bytes: usize,

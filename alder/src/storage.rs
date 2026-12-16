@@ -169,29 +169,29 @@ impl Storage {
         while storage.log.tip != end {
             let (next, changes) = log::read(storage.device.as_ref(), storage.log.tip, end.offset)?
                 .ok_or(Error::Corrupt("log changed during recovery"))?;
-            let mut plan = tree.edit(pager, &changes)?;
-            if storage.dirty_cost(&plan) > limits.dirty && storage.pending() {
+            let plan = loop {
+                if !storage.pending() {
+                    break tree.replay(pager, &changes, limits.dirty)?;
+                }
+                match tree.edit_bounded(pager, &changes, limits.dirty) {
+                    Ok(plan) if storage.dirty_cost(&plan) <= limits.dirty => break plan,
+                    Ok(_) | Err(Error::Pressure("tree planning memory")) => (),
+                    Err(e) => return Err(e),
+                }
                 // Keep the exact continuation of the old chain in both
                 // anchors. A second crash can resume at this boundary.
-                drop(plan);
                 tree = storage.seal(&tree, false)?;
-                plan = tree.edit(pager, &changes)?;
-            }
-            // A more recent recovery checkpoint turns some former dirty
-            // pages into charged retirements. The retirement vector for
-            // this one group is replay scratch, independent of the tree
-            // budget under which the group was originally accepted.
-            if plan.tree.memory() > limits.dirty {
-                return Err(Error::RecoveryBudget {
-                    required: plan.tree.memory(),
-                });
-            }
+            };
             let (required, live) = storage.requirements(&plan)?;
             if required > storage.log.slots() {
                 return Err(Error::Corrupt("missing recovery reservation"));
             }
             storage.peak = storage.peak.max(live);
-            storage.retired.extend(plan.retired);
+            if storage.retired.is_empty() {
+                storage.retired = plan.retired;
+            } else {
+                storage.retired.extend(plan.retired);
+            }
             tree = plan.tree;
             storage.log.tip = next;
         }
