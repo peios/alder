@@ -4,6 +4,18 @@ use crate::{Database, Error, Result};
 use std::path::Path;
 use std::time::Duration;
 
+/// Provisioned working space for a future write after checkpointing.
+/// Both fields are byte counts, rounded up to whole 4096-byte blocks.
+/// See [Database::set_space_reserve].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpaceReserve {
+    /// Data blocks for the new images of affected paths, including any
+    /// splits and overflow values. This excludes the current live tree.
+    pub data_bytes: u64,
+    /// Space for a complete redo frame in an otherwise empty log.
+    pub log_bytes: u64,
+}
+
 /// What a successful commit must have reached before it returns.
 ///
 /// A stronger guarantee can cover weaker requests in the same group. A later

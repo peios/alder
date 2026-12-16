@@ -177,7 +177,8 @@ impl Storage {
             return Err(Error::Limit("maintenance sequence"));
         }
         if work.arena.live > self.anchor.live {
-            let needed = work.arena.live + work.tree().height();
+            let spare = (self.reserve.data_bytes / super::BLOCK).max(work.tree().height());
+            let needed = work.arena.live + spare;
             self.log
                 .ensure(self.device.as_ref(), self.limits, needed, 0)
                 .inspect_err(|e| {

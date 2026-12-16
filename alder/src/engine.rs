@@ -11,7 +11,7 @@ use crate::tree::Tree;
 use crate::write::{Ordinary, Transaction};
 use crate::{
     DatabaseId, Durability, Error, Isolation, Options, Position, ReadTransaction, Receipt, Result,
-    Store, WriteTransaction,
+    SpaceReserve, Store, WriteTransaction,
 };
 use std::path::Path;
 use std::sync::{
@@ -319,6 +319,31 @@ impl Database {
         self.inner.pager.resize(bytes)
     }
 
+    /// Provision spare file space for bounded cleanup or administration.
+    ///
+    /// On success the files have room for at least this much work after
+    /// checkpointing the current tree. Ordinary growth and maintenance
+    /// publication preserve that margin. A host can explicitly spend it via
+    /// [WriteTransaction::commit_using_reserve]. Size the data allowance for
+    /// the paths that must be rewritten, not merely the net change in rows.
+    ///
+    /// This is shared capacity, not a durable promise to a transaction.
+    /// It cannot guarantee progress past a memory limit, a conflicting
+    /// writer, a failing device or a filesystem that overcommits space.
+    /// The policy lasts for this opening. Setting zero releases the policy
+    /// without shrinking either file. Failure keeps the previous policy.
+    pub fn set_space_reserve(&self, reserve: SpaceReserve) -> Result<()> {
+        let db = &self.inner;
+        let mut writer = db.writer.lock().unwrap();
+        db.check()?;
+        let storage = writer.as_mut().ok_or(Error::MemoryOnly)?;
+        storage.set_reserve(reserve).inspect_err(|_| {
+            if storage.stopped() {
+                db.stop();
+            }
+        })
+    }
+
     /// Reclaim obsolete history and evict clean pages above the supplied
     /// target. Does not invalidate a view or implicitly checkpoint.
     pub fn trim(&self, cache_bytes: usize) -> Result<Stats> {
@@ -361,6 +386,8 @@ impl Database {
             cache_hits,
             data_file_bytes,
             log_file_bytes,
+            space_reserve: disk.map_or_else(SpaceReserve::default, Storage::reserve),
+            space_available: disk.map_or_else(SpaceReserve::default, Storage::available),
             log_used: disk.map_or(0, Storage::log_used),
             groups: db.groups.load(Relaxed),
             commits: db.commits.load(Relaxed),
@@ -406,6 +433,11 @@ pub struct Stats {
     pub data_file_bytes: u64,
     /// Provisioned bytes including the log headers.
     pub log_file_bytes: u64,
+    /// Working space protected by policy in this opening.
+    pub space_reserve: SpaceReserve,
+    /// Provisioned space after a checkpoint. Can fall below the requested
+    /// reserve after an explicit commit using it. Excludes both file headers.
+    pub space_available: SpaceReserve,
     /// Bytes of active redo frames.
     pub log_used: u64,
     /// Published ordinary commit groups in this opening.

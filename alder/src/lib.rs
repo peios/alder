@@ -23,6 +23,8 @@ mod pending;
 mod position;
 #[cfg(test)]
 mod public_faults;
+#[cfg(test)]
+mod reserve_tests;
 mod range;
 mod read;
 mod redo;
@@ -34,7 +36,7 @@ mod write;
 pub use engine::{Database, Stats};
 pub use error::{Error, Result};
 pub use maintenance::{Maintenance, MaintenanceOptions};
-pub use options::{Durability, Isolation, Options};
+pub use options::{Durability, Isolation, Options, SpaceReserve};
 pub use position::{DatabaseId, Position, Receipt, Stamp};
 pub use range::Scan;
 pub use read::{BatchLimits, Cursor, KeyCursor, ReadTransaction, Row};

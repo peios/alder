@@ -59,7 +59,9 @@ fn batch(n: u8) -> Changes {
 
 impl Trial {
     fn append(&mut self, changes: &Changes, last: u64, durable: bool) -> Result<()> {
-        self.tree = self.disk.commit(&self.pager, changes, last, durable)?;
+        self.tree = self
+            .disk
+            .commit(&self.pager, changes, last, durable, false)?;
         Ok(())
     }
 

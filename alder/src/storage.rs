@@ -21,7 +21,7 @@ use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Changes, Id, fresh_id};
 use crate::pager::Pager;
 use crate::tree::{Plan, Tree};
-use crate::{Error, Result, redo};
+use crate::{Error, Result, SpaceReserve, redo};
 use std::sync::{Arc, Weak};
 
 pub(crate) const BLOCK: u64 = BLOCK_SIZE as u64;
@@ -54,6 +54,7 @@ impl Limits {
 pub(crate) struct Storage {
     device: Arc<dyn Device>,
     limits: Limits,
+    reserve: SpaceReserve,
     anchor: Anchor,
     current: Tree,
     private: Weak<()>,
@@ -100,6 +101,7 @@ impl Storage {
         Ok(Self {
             device,
             limits,
+            reserve: SpaceReserve::default(),
             anchor,
             current: Tree::default(),
             private: Weak::new(),
@@ -151,6 +153,7 @@ impl Storage {
         let mut storage = Self {
             device,
             limits,
+            reserve: SpaceReserve::default(),
             anchor,
             current: Tree::default(),
             private: Weak::new(),
@@ -225,6 +228,52 @@ impl Storage {
         self.anchor.live - self.retired.len() as u64 + self.current.dirty_count()
     }
 
+    pub(crate) fn reserve(&self) -> SpaceReserve {
+        self.reserve
+    }
+
+    pub(crate) fn available(&self) -> SpaceReserve {
+        SpaceReserve {
+            data_bytes: (self.log.slots() - self.live()) * BLOCK,
+            log_bytes: self.log.proof.log_len - LOG_START,
+        }
+    }
+
+    pub(crate) fn set_reserve(&mut self, request: SpaceReserve) -> Result<()> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        if self.private.strong_count() != 0 {
+            return Err(Error::Busy);
+        }
+        let round = |n: u64| {
+            n.checked_next_multiple_of(BLOCK)
+                .ok_or(Error::Limit("reserve size"))
+        };
+        let reserve = SpaceReserve {
+            data_bytes: round(request.data_bytes)?,
+            log_bytes: round(request.log_bytes)?,
+        };
+        if reserve.data_bytes > self.limits.data - DATA_START
+            || reserve.log_bytes > self.limits.log - LOG_START
+        {
+            return Err(Error::Limit("reserve exceeds file limits"));
+        }
+        // The durable space proof is shared with normal admission. No
+        // emergency-only blocks need identity, ownership or recovery rules.
+        let slots = self.live() + reserve.data_bytes / BLOCK;
+        let bytes = reserve.log_bytes.saturating_sub(self.log_used());
+        self.log
+            .ensure(self.device.as_ref(), self.limits, slots, bytes)
+            .inspect_err(|e| {
+                if !matches!(e, Error::Pressure(_)) {
+                    self.stopped = true;
+                }
+            })?;
+        self.reserve = reserve;
+        Ok(())
+    }
+
     fn dirty_cost(&self, plan: &Plan) -> usize {
         plan.tree
             .memory()
@@ -253,12 +302,16 @@ impl Storage {
         changes: &Changes,
         last: u64,
         durable: bool,
+        spend: bool,
     ) -> Result<Tree> {
         if self.stopped {
             return Err(Error::Stopped);
         }
         if self.private.strong_count() != 0 {
             return Err(Error::Busy);
+        }
+        if spend && self.reserve == SpaceReserve::default() {
+            return Err(Error::Invalid("no space reserve configured"));
         }
         if last <= self.seq() || last == u64::MAX {
             return Err(Error::Limit("commit sequence"));
@@ -290,7 +343,12 @@ impl Storage {
         if live > self.live() {
             // Keep space for a later copy of one route even if the host
             // cannot grow the file again. This is independent of replay.
-            slots = slots.max(live + plan.tree.height());
+            let extra = if spend {
+                0
+            } else {
+                self.reserve.data_bytes / BLOCK
+            };
+            slots = slots.max(live + plan.tree.height().max(extra));
         }
         self.retired
             .try_reserve(plan.retired.len())

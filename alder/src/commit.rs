@@ -34,6 +34,7 @@ enum Reply {
 struct Request {
     tx: ReadTransaction,
     level: Durability,
+    spend: bool,
     result: Option<Result<Receipt>>,
 }
 
@@ -135,10 +136,12 @@ impl Inner {
         self: &Arc<Self>,
         tx: ReadTransaction,
         level: Durability,
+        spend: bool,
     ) -> Result<Receipt> {
         let mut request = Request {
             tx,
             level,
+            spend,
             result: None,
         };
         let mut q = self.queue.0.lock().unwrap();
@@ -167,10 +170,15 @@ impl Inner {
         let mut waiting = Vec::new();
         {
             let mut line = self.queue.0.lock().unwrap();
-            while jobs.len() < self.options.group_size {
+            // Never charge an ordinary writer against an explicit allowance,
+            // even when the two transactions arrive at the same time.
+            while !jobs[0].spend && jobs.len() < self.options.group_size {
                 let Some((req, _)) = line.ready.front() else {
                     break;
                 };
+                if req.spend {
+                    break;
+                }
                 bytes = bytes.saturating_add(req.pending().bytes());
                 count += req.pending().count();
                 if bytes > self.options.batch_bytes() || count > MAX_EDITS {
@@ -328,6 +336,7 @@ impl Inner {
                 &group.changes,
                 group.end,
                 group.level == Durability::Durable,
+                jobs[0].spend,
             )?
         } else {
             prepared.expect("memory publication has a prepared tree")

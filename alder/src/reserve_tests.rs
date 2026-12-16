@@ -1,0 +1,156 @@
+//! A journalled cleanup may change more pages than an ordinary one-row
+//! delete, and can even grow the database. The host decides its allowance.
+use crate::device::{
+    Device,
+    FileId::{Data, Log},
+};
+use crate::fault::{FaultDevice, Image, Survivors};
+use crate::*;
+use std::sync::Arc;
+
+const PAGE: u64 = 4096;
+
+fn disk(options: &Options) -> (Database, FaultDevice) {
+    let device = FaultDevice::new(Image::empty());
+    let db =
+        Database::from_device(options.clone(), Some((Arc::new(device.clone()), true))).unwrap();
+    (db, device)
+}
+
+#[test]
+fn three_stores_and_journal_can_use_an_explicit_margin_on_full_storage() {
+    let options = Options::default();
+    let (db, device) = disk(&options);
+    let mut setup = db.write().unwrap();
+    let stores = ["groups", "members", "reverse"].map(|name| setup.create_store(name).unwrap());
+    let journal = setup.create_journal("changes").unwrap();
+    for store in &stores {
+        for i in 0..80u8 {
+            setup.put(store, [i], [i; 700]).unwrap();
+        }
+    }
+    setup.commit().unwrap();
+    db.checkpoint().unwrap();
+    // Fill the remaining capacity with an explicit margin and then forbid
+    // any further allocation. Each ordinary growth attempt must refuse.
+    db.set_space_reserve(SpaceReserve {
+        data_bytes: 20 * PAGE,
+        log_bytes: 4 * PAGE,
+    })
+    .unwrap();
+    let all = db.stats().space_available;
+    db.set_space_reserve(all).unwrap();
+    let bytes = device.len(Data).unwrap() + device.len(Log).unwrap();
+    device.set_capacity(bytes);
+    let before = db.read_durable().unwrap();
+    let delete = || {
+        let mut tx = db.write().unwrap();
+        for store in &stores {
+            tx.remove(store, [31]).unwrap();
+        }
+        tx.append(&journal, [42; 7000]).unwrap();
+        tx
+    };
+    assert!(matches!(delete().commit(), Err(Error::Pressure(_))));
+    assert_eq!(db.stats().sequence, before.sequence());
+    let change = delete().commit_using_reserve().unwrap();
+    assert_eq!(change.durability(), Durability::Durable);
+    assert!(db.stats().space_available.data_bytes < all.data_bytes);
+    assert_eq!(db.stats().space_reserve, all);
+    for store in &stores {
+        assert!(before.contains_key(store, [31]).unwrap());
+        assert!(!db.read().unwrap().contains_key(store, [31]).unwrap());
+    }
+    assert!(before.scan(&journal, Scan::all()).unwrap().is_empty());
+    let after = FaultDevice::new(device.image().after_power_loss(Survivors::Nothing));
+    after.set_capacity(bytes);
+    let reopened = Database::from_device(options, Some((Arc::new(after), false))).unwrap();
+    assert_eq!(reopened.stats().space_reserve, SpaceReserve::default());
+    let view = reopened.read_durable().unwrap();
+    for old in &stores {
+        let store = view.store(old.name()).unwrap();
+        assert!(!view.contains_key(&store, [31]).unwrap());
+        assert_eq!(view.keys(&store, Scan::all()).unwrap().len(), 79);
+    }
+    let journal = view.store("changes").unwrap();
+    let rows = view.scan(&journal, Scan::all()).unwrap();
+    assert_eq!(
+        rows,
+        vec![(change.stamp(0).unwrap().encode().to_vec(), vec![42; 7000])]
+    );
+}
+
+#[test]
+fn reserve_is_explicit_rounds_up_and_is_not_revoked_by_a_failed_change() {
+    let (db, device) = disk(&Options::default());
+    assert!(matches!(
+        db.write().unwrap().commit_using_reserve(),
+        Err(Error::Invalid(_))
+    ));
+    db.set_space_reserve(SpaceReserve {
+        data_bytes: 1,
+        log_bytes: 4097,
+    })
+    .unwrap();
+    let target = SpaceReserve {
+        data_bytes: PAGE,
+        log_bytes: 2 * PAGE,
+    };
+    let stats = db.stats();
+    assert_eq!(stats.space_reserve, target);
+    assert!(stats.space_available.data_bytes >= target.data_bytes);
+    assert!(stats.space_available.log_bytes >= target.log_bytes);
+    device.set_capacity(stats.data_file_bytes + stats.log_file_bytes);
+    assert!(matches!(
+        db.set_space_reserve(SpaceReserve {
+            data_bytes: 100 * PAGE,
+            log_bytes: 0
+        }),
+        Err(Error::Pressure(_))
+    ));
+    assert_eq!(db.stats().space_reserve, target);
+    assert!(matches!(
+        db.set_space_reserve(SpaceReserve {
+            data_bytes: u64::MAX,
+            log_bytes: 0
+        }),
+        Err(Error::Limit(_))
+    ));
+    let m = db.maintenance(MaintenanceOptions::default()).unwrap();
+    assert!(matches!(
+        db.set_space_reserve(SpaceReserve::default()),
+        Err(Error::Busy)
+    ));
+    drop(m);
+    db.set_space_reserve(SpaceReserve::default()).unwrap();
+    assert_eq!(db.stats().space_reserve, SpaceReserve::default());
+    assert_eq!(db.stats().space_available, stats.space_available);
+    let memory = Database::memory().unwrap();
+    assert!(matches!(
+        memory.set_space_reserve(target),
+        Err(Error::MemoryOnly)
+    ));
+    assert!(matches!(
+        memory.write().unwrap().commit_using_reserve(),
+        Err(Error::MemoryOnly)
+    ));
+}
+
+#[test]
+fn private_publication_must_preserve_reserved_room_too() {
+    let (db, device) = disk(&Options::default());
+    let store = db.create_store("s").unwrap();
+    db.checkpoint().unwrap();
+    let target = db.stats().space_available;
+    db.set_space_reserve(target).unwrap();
+    device.set_capacity(device.len(Data).unwrap() + device.len(Log).unwrap());
+    let mut work = db.maintenance(MaintenanceOptions::default()).unwrap();
+    work.put(&store, "data", [0; 5000]).unwrap();
+    work.stage().unwrap();
+    assert!(matches!(work.try_publish(), Err(Error::Pressure(_))));
+    work.resume_reads().unwrap();
+    assert!(!db.read().unwrap().contains_key(&store, "data").unwrap());
+    device.set_capacity(u64::MAX);
+    work.try_publish().unwrap();
+    assert!(db.stats().space_available.data_bytes >= target.data_bytes);
+}

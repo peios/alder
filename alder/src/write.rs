@@ -231,6 +231,20 @@ impl Transaction<Ordinary> {
         if !db.persistent && durability != Durability::Volatile {
             return Err(Error::MemoryOnly);
         }
-        Inner::submit(&db, self.read, durability)
+        Inner::submit(&db, self.read, durability, false)
+    }
+
+    /// Commit durably with permission to consume the data margin set by
+    /// [crate::Database::set_space_reserve]. This request runs in its own
+    /// group. All conflict, recovery space and memory checks still apply.
+    /// Check [crate::Stats::space_available] afterwards and replenish as
+    /// needed before relying on the same allowance for another operation.
+    pub fn commit_using_reserve(self) -> Result<Receipt> {
+        self.check()?;
+        let db = self.lease.db.clone();
+        if !db.persistent {
+            return Err(Error::MemoryOnly);
+        }
+        Inner::submit(&db, self.read, Durability::Durable, true)
     }
 }
