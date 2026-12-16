@@ -48,6 +48,28 @@ fn hint_is_scoped_to_full_reference_and_open_device() {
 }
 
 #[test]
+fn one_block_value_shares_budget_but_never_page_type_or_old_slot_bytes() {
+    let device = Arc::new(FaultDevice::new(Image::empty()));
+    let pager = Pager::new(Some(device.clone()), FRAME_COST * SHARDS);
+    let a = write(&device, 2, 10);
+    let blob = Block { height: 0, ..a };
+    assert!(matches!(pager.value(a), Err(Error::Corrupt(_))));
+    assert!(matches!(pager.fetch(blob), Err(Error::Corrupt(_))));
+    let old = pager.value(blob).unwrap();
+    assert!(Arc::ptr_eq(&old, &pager.value(blob).unwrap()));
+    assert_eq!(pager.stats(), (FRAME_COST, 1, 1));
+    assert_eq!(pager.fetch(a).unwrap().value(0), [10]);
+    assert_eq!(pager.stats(), (FRAME_COST, 2, 1));
+    let b = write(&device, 2, 11);
+    let new = Block { height: 0, ..b };
+    assert_ne!(*old, *pager.value(new).unwrap());
+    assert_eq!(pager.stats(), (FRAME_COST, 3, 1));
+    pager.resize(0);
+    assert!(matches!(pager.value(blob), Err(Error::Corrupt(_))));
+    assert_eq!(pager.stats(), (0, 4, 1));
+}
+
+#[test]
 fn parked_thread_does_not_pin_page_bytes() {
     let device = Arc::new(FaultDevice::new(Image::empty()));
     let pager = Pager::new(Some(device.clone()), FRAME_COST * SHARDS);

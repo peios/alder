@@ -65,27 +65,48 @@ struct Shard {
 
 #[derive(Default)]
 struct Clock {
-    pages: HashMap<Block, Arc<Cached>>,
+    pages: HashMap<Block, Entry>,
     queue: VecDeque<Block>,
     capacity: usize,
 }
 
+// One replacement policy and charge for both kinds of physical block.
+// Overflow bytes are never exposed through a parsed-page type.
+enum Entry {
+    Page(Arc<Cached>),
+    Value {
+        bytes: Arc<[u8; SIZE]>,
+        recent: bool,
+    },
+}
+
 impl Clock {
     fn get(&self, at: Block) -> Option<Arc<Cached>> {
-        self.pages.get(&at).map(|entry| {
-            entry.touch();
-            entry.clone()
-        })
+        let Entry::Page(page) = self.pages.get(&at)? else {
+            return None;
+        };
+        page.touch();
+        Some(page.clone())
     }
 
-    fn install(&mut self, at: Block, page: Arc<Cached>) {
+    fn value(&mut self, at: Block) -> Option<Arc<[u8; SIZE]>> {
+        let Entry::Value { bytes, recent } = self.pages.get_mut(&at)? else {
+            return None;
+        };
+        *recent = true;
+        Some(bytes.clone())
+    }
+
+    fn install(&mut self, at: Block, entry: Entry) {
         if self.capacity == 0 || self.pages.contains_key(&at) {
             return;
         }
         self.trim(self.capacity - 1);
         self.queue.push_back(at);
-        page.resident.store(true, Relaxed);
-        self.pages.insert(at, page);
+        if let Entry::Page(page) = &entry {
+            page.resident.store(true, Relaxed);
+        }
+        self.pages.insert(at, entry);
     }
 
     fn trim(&mut self, to: usize) {
@@ -94,12 +115,20 @@ impl Clock {
         let mut chances = self.queue.len();
         while self.queue.len() > to {
             let at = self.queue.pop_front().unwrap();
-            let entry = self.pages.get(&at).unwrap();
-            if to != 0 && chances != 0 && entry.recent.swap(false, Relaxed) {
+            let entry = self.pages.get_mut(&at).unwrap();
+            let hit = to != 0
+                && chances != 0
+                && match entry {
+                    Entry::Page(page) => page.recent.swap(false, Relaxed),
+                    Entry::Value { recent, .. } => std::mem::take(recent),
+                };
+            if hit {
                 chances -= 1;
                 self.queue.push_back(at);
             } else {
-                entry.resident.store(false, Relaxed);
+                if let Entry::Page(page) = entry {
+                    page.resident.store(false, Relaxed);
+                }
                 self.pages.remove(&at);
             }
         }
@@ -162,6 +191,9 @@ impl Pager {
     }
 
     pub(crate) fn fetch(&self, at: Block) -> Result<Arc<Cached>> {
+        if at.height == 0 {
+            return Err(Error::Corrupt("overflow pointer used for a tree node"));
+        }
         let Some(shard) = self.shards.get(at.slot as usize % SHARDS) else {
             return Err(Error::Corrupt("persistent reference in a memory database"));
         };
@@ -200,8 +232,36 @@ impl Pager {
             recent: AtomicBool::new(false),
             resident: AtomicBool::new(false),
         });
-        shard.clock.lock().unwrap().install(at, page.clone());
+        shard
+            .clock
+            .lock()
+            .unwrap()
+            .install(at, Entry::Page(page.clone()));
         Ok(page)
+    }
+
+    /// Admit only a one-block value reached by an actual value read.
+    /// Inventory and retirement must still inspect the underlying device.
+    pub(crate) fn value(&self, at: Block) -> Result<Arc<[u8; SIZE]>> {
+        if at.height != 0 {
+            return Err(Error::Corrupt("invalid blob pointer"));
+        }
+        let Some(shard) = self.shards.get(at.slot as usize % SHARDS) else {
+            return Err(Error::Corrupt("persistent reference in a memory database"));
+        };
+        if let Some(bytes) = shard.clock.lock().unwrap().value(at) {
+            shard.hits.fetch_add(1, Relaxed);
+            return Ok(bytes);
+        }
+        let bytes = Arc::new(self.load(at)?);
+        shard.clock.lock().unwrap().install(
+            at,
+            Entry::Value {
+                bytes: bytes.clone(),
+                recent: false,
+            },
+        );
+        Ok(bytes)
     }
 
     pub(crate) fn load(&self, at: Block) -> Result<[u8; SIZE]> {

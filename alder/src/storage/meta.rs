@@ -10,7 +10,9 @@ use crate::format::{BLOCK_SIZE, Block, FORMAT, Id, hash};
 use crate::{Error, Result};
 
 const CHECK: usize = BLOCK_SIZE - 16;
-const SPLITS: u32 = 1;
+// Replay must use exactly the group layout charged at admission. Revision
+// 2 raises the maximum inline entry from 984 to 2039 bytes.
+const SPLITS: u32 = 2;
 // Both log slots use this version, including plain (zero payload) records.
 // A reader which cannot repair interrupted copies must reject both slots.
 const LOG_FORMAT: u32 = 2;

@@ -33,7 +33,9 @@ const MAX_DEPTH: usize = 128;
 // Exactly SEGMENT bytes in a leaf denotes a suffix subtree. A key ending
 // here is its empty suffix, before all extensions of the same prefix.
 const SEGMENT: usize = 768;
-const INLINE_LIMIT: usize = 984;
+// Two maximum-size rows, a ten-byte page header and two four-byte
+// slots fit even with disjoint keys. Part of the replay layout version.
+const INLINE_LIMIT: usize = 2039;
 
 #[derive(Clone, Default)]
 pub(crate) struct Tree {

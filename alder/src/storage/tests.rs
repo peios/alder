@@ -81,6 +81,30 @@ impl Trial {
 }
 
 #[test]
+fn reject_an_old_split_policy_before_repair_or_replay() {
+    for file in [Data, Wal] {
+        for slot in [0, BLOCK] {
+            let mut image = empty();
+            let mut raw = image.read(file, slot, BLOCK_SIZE);
+            raw[12..16].copy_from_slice(&1u32.to_le_bytes());
+            let (body, checksum) = raw.split_at_mut(BLOCK_SIZE - 16);
+            checksum.copy_from_slice(&crate::format::hash(body));
+            image.overwrite(file, slot, &raw);
+            let dev = FaultDevice::new(image);
+            assert!(matches!(
+                start(dev.clone(), LIMITS),
+                Err(Error::UnsupportedFormat)
+            ));
+            assert!(
+                !dev.calls()
+                    .iter()
+                    .any(|(call, _)| matches!(call, Call::Write | Call::Grow))
+            );
+        }
+    }
+}
+
+#[test]
 fn across_checkpoint_and_reuse() {
     let mut t = open(empty()).unwrap();
     for n in 1..=32 {

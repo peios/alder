@@ -605,7 +605,9 @@ fn differential_random_workloads_dirty_and_disk_replay() {
     let mut rng = Rng(0x2026_1216_0041_cafe);
 
     let key_pool: Vec<Bytes> = (0..600).map(|id| make_mixed_key(&mut rng, id)).collect();
-    let val_lens = [0, 1, 16, 48, 217, 218, 500, 984, 985, 4200];
+    let val_lens = [
+        0, 1, 16, 48, 217, 218, 500, 984, 985, 1272, 1273, 2023, 2024, 4200,
+    ];
 
     for step in 0..140 {
         let batch_len = match step % 7 {
@@ -1012,7 +1014,7 @@ fn differential_disk_vs_dirty_replay_determinism() {
     let mut rng = Rng(0xabcd_ef01_2345_6789);
 
     let keys: Vec<Bytes> = (0..400).map(|i| make_mixed_key(&mut rng, i)).collect();
-    let lens = [0, 8, 64, 300, 984, 985, 5000];
+    let lens = [0, 8, 64, 300, 984, 985, 2023, 2024, 5000];
 
     for step in 0..60 {
         let mut batch = Changes::new();

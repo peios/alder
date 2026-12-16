@@ -30,6 +30,13 @@ impl Blob {
 
     pub(super) fn read(self, src: &Pager, out: &mut Vec<u8>) -> Result<()> {
         out.reserve(self.len);
+        if self.len <= PAYLOAD {
+            let block = src.value(self.first)?;
+            let (next, data) = block.split_at(Block::WIDTH);
+            check_end(next, &data[self.len..])?;
+            out.extend_from_slice(&data[..self.len]);
+            return Ok(());
+        }
         self.walk(src, |_| Ok(()), |bytes| out.extend_from_slice(bytes))
     }
 
@@ -56,10 +63,7 @@ impl Blob {
             emit(&data[..take]);
             left -= take;
             if left == 0 {
-                if next.iter().chain(&data[take..]).any(|&b| b != 0) {
-                    return Err(Error::Corrupt("invalid blob terminator"));
-                }
-                return Ok(());
+                return check_end(next, &data[take..]);
             }
             at = Block::decode(next)?;
         }
@@ -81,6 +85,14 @@ impl Blob {
             first: next.unwrap(),
         })
     }
+}
+
+fn check_end(next: &[u8], padding: &[u8]) -> Result<()> {
+    const ZERO: [u8; SIZE] = [0; SIZE];
+    if next != &ZERO[..Block::WIDTH] || padding != &ZERO[..padding.len()] {
+        return Err(Error::Corrupt("invalid blob terminator"));
+    }
+    Ok(())
 }
 
 pub(super) fn blocks(len: usize) -> u64 {

@@ -141,6 +141,52 @@ impl Trial {
 }
 
 #[test]
+fn inline_boundary_and_single_block_reads() {
+    let mut db = Trial::new();
+    let left: Bytes = [0; 16].into();
+    let right: Bytes = [255; 16].into();
+    let max = INLINE_LIMIT - left.len();
+    db.change(Changes::from([
+        (left.clone(), Some(vec![1; max].into())),
+        (right.clone(), Some(vec![2; max].into())),
+    ]));
+    db.seal();
+    assert_eq!(db.live.len(), 1);
+    db.compare(&Interval::default());
+    let bytes = vec![3; max + 1];
+    db.change(Changes::from([(left.clone(), Some(bytes.clone().into()))]));
+    db.seal();
+    assert_eq!(db.live.len(), 2);
+    // Inventory verified the chain but admitted only the leaf.
+    let reads = db.pager.stats().1;
+    let keys = db
+        .tree
+        .scan(
+            &db.pager,
+            &Interval::default(),
+            Chunk {
+                reverse: false,
+                rows: 3,
+                bytes: 100,
+                keys_only: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(keys, [(left.to_vec(), vec![]), (right.to_vec(), vec![])]);
+    assert_eq!(db.pager.stats().1, reads);
+    for _ in 0..3 {
+        assert_eq!(db.tree.get(&db.pager, &left).unwrap().unwrap(), bytes);
+    }
+    assert_eq!(db.pager.stats().1, reads + 1);
+    db.tree.inventory(&db.pager, |_| Ok(())).unwrap();
+    assert_eq!(db.pager.stats().1, reads + 2);
+    db.change(Changes::from([(left, Some(vec![4; max].into()))]));
+    db.seal();
+    assert_eq!(db.live.len(), 1);
+    db.compare(&Interval::default());
+}
+
+#[test]
 fn keys_spanning_multiple_pages() {
     let mut db = Trial::new();
     let mut changes = Changes::new();
@@ -306,7 +352,9 @@ fn ordered_oracle_across_splits_reloads_and_deletes() {
         bytes.extend_from_slice(&i.to_be_bytes());
         bytes.into()
     };
-    let lengths = [0, 1, 63, 127, 192, 256, 557, 984, 1024, 4100, 9500];
+    let lengths = [
+        0, 1, 63, 127, 192, 256, 557, 984, 1024, 2023, 2024, 4100, 9500,
+    ];
     for group in 0..56 {
         let mut batch = Changes::new();
         for _ in 0..(if group == 0 { 2000 } else { 64 }) {
