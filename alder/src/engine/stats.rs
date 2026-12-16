@@ -2,7 +2,7 @@
 //! writer queue or waiting for I/O. Refresh the sample at each root switch,
 //! space policy change and maintenance allocation.
 use super::{Database, Gate, Published, SpaceReserve, Storage};
-use std::sync::atomic::Ordering::{Acquire, Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Default)]
@@ -94,7 +94,7 @@ impl Database {
             groups: db.groups.load(Relaxed),
             commits: db.commits.load(Relaxed),
             conflicts: db.conflicts.load(Relaxed),
-            stopped: db.stopped.load(Acquire),
+            stopped: db.check().is_err(),
         }
     }
 }

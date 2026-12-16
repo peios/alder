@@ -104,7 +104,7 @@ impl Published {
 
 impl Inner {
     pub(crate) fn check(&self) -> Result<()> {
-        if self.stopped.load(Acquire) {
+        if self.stopped.load(Acquire) || self.writer.is_poisoned() {
             Err(Error::Stopped)
         } else {
             Ok(())
@@ -112,6 +112,13 @@ impl Inner {
     }
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Release)
+    }
+
+    pub(crate) fn lock_writer(&self) -> Result<std::sync::MutexGuard<'_, Option<Storage>>> {
+        self.writer.lock().map_err(|_| {
+            self.stop();
+            Error::Stopped
+        })
     }
     pub(crate) fn durability(&self) -> Durability {
         if self.persistent {
@@ -149,7 +156,7 @@ impl Inner {
             return Err(Error::MemoryOnly);
         }
         let view = loop {
-            let view = self.visible.read().unwrap();
+            let view = self.visible.read().map_err(|_| Error::Stopped)?;
             self.check()?;
             if !view.admission_paused {
                 break view;
@@ -157,7 +164,7 @@ impl Inner {
             // A tight history reservation covers only pre-existing views.
             // Wait for its owning publisher without holding any other lock.
             drop(view);
-            drop(self.writer.lock().map_err(|_| Error::Stopped)?);
+            drop(self.lock_writer()?);
         };
         let seq = if durable { view.durable } else { view.seq };
         let lease = Lease::acquire(self, seq, writer)?;
@@ -334,7 +341,7 @@ impl Database {
     /// covered by this call, which can include more than the caller expected.
     pub fn sync(&self) -> Result<Position> {
         let db = &self.inner;
-        let mut writer = db.writer.lock().unwrap();
+        let mut writer = db.lock_writer()?;
         db.check()?;
         let disk = writer.as_mut().ok_or(Error::MemoryOnly)?;
         disk.sync().inspect_err(|_| db.stop())?;
@@ -364,7 +371,7 @@ impl Database {
     /// An ordinary durable commit does not need this extra work.
     pub fn checkpoint(&self) -> Result<()> {
         let db = &self.inner;
-        let mut writer = db.writer.lock().unwrap();
+        let mut writer = db.lock_writer()?;
         db.check()?;
         if db.registry.lock().unwrap().gate() != Gate::Open {
             return Err(Error::Busy);
@@ -384,7 +391,7 @@ impl Database {
     /// Application-level invariants such as secondary indexes are separate.
     pub fn verify(&self) -> Result<()> {
         let db = &self.inner;
-        let writer = db.writer.lock().unwrap();
+        let writer = db.lock_writer()?;
         db.check()?;
         if db.registry.lock().unwrap().gate() != Gate::Open {
             return Err(Error::Busy);
@@ -408,7 +415,7 @@ impl Database {
     /// without shrinking either file. Failure keeps the previous policy.
     pub fn set_space_reserve(&self, reserve: SpaceReserve) -> Result<()> {
         let db = &self.inner;
-        let mut writer = db.writer.lock().unwrap();
+        let mut writer = db.lock_writer()?;
         db.check()?;
         let storage = writer.as_mut().ok_or(Error::MemoryOnly)?;
         let result = storage.set_reserve(reserve);

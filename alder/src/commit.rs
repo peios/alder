@@ -302,7 +302,7 @@ impl Inner {
             spend,
             result: None,
         };
-        let mut q = self.queue.0.lock().unwrap();
+        let mut q = self.queue.0.lock().map_err(|_| Error::Stopped)?;
         self.check()?;
         if q.active {
             let (send, recv) = sync_channel(1);
@@ -353,9 +353,13 @@ impl Inner {
                 jobs.push(req);
             }
         }
-        {
-            let mut writer = self.writer.lock().unwrap();
-            self.process(&mut jobs, &mut writer);
+        match self.lock_writer() {
+            Ok(mut writer) => self.process(&mut jobs, &mut writer),
+            Err(_) => {
+                for job in &mut jobs {
+                    job.result = Some(Err(Error::Stopped));
+                }
+            }
         }
         let mut jobs = jobs.into_iter();
         let own = jobs.next().unwrap().result.unwrap();

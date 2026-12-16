@@ -40,6 +40,7 @@ thread_local! {
     /// Number of further data reads this thread may make before it is held.
     static ARM: Cell<Option<usize>> = const { Cell::new(None) };
     static HOLD_SYNC: Cell<bool> = const { Cell::new(false) };
+    static PANIC_SYNC: Cell<bool> = const { Cell::new(false) };
     /// Data reads made by this thread.
     static SEEN: Cell<usize> = const { Cell::new(0) };
 }
@@ -107,6 +108,7 @@ impl Device for Trap {
         self.inner.recover_length(f, t)
     }
     fn sync(&self, f: FileId) -> io::Result<()> {
+        assert!(!PANIC_SYNC.replace(false), "injected publisher panic");
         if f == FileId::Log && HOLD_SYNC.replace(false) {
             self.hold(0);
         }
@@ -199,6 +201,50 @@ fn bg<'s, T: Send + 's>(sc: &'s Scope<'s, '_>, f: impl FnOnce() -> T + Send + 's
 fn within<T>(rx: &Receiver<T>, wait: Duration, what: &str) -> std::result::Result<T, String> {
     rx.recv_timeout(wait)
         .map_err(|_| format!("{what} did not finish within {wait:?}"))
+}
+
+#[test]
+fn a_panic_during_an_explicit_sync_stops_new_reads_too() {
+    let (db, _, s, _) = fixture(cached());
+    commit(&db, &s, &vec![put(key(900), val(900, 1))]).unwrap();
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        PANIC_SYNC.set(true);
+        db.sync()
+    }));
+    assert!(attempt.is_err());
+    assert!(db.stats().stopped);
+    assert!(matches!(db.read(), Err(Error::Stopped)));
+    assert!(matches!(db.sync(), Err(Error::Stopped)));
+}
+
+#[test]
+fn a_publisher_panic_leaves_diagnostics_and_a_stopped_instance() {
+    let (db, _, s, _) = fixture(cached());
+    let mut tx = db.write().unwrap();
+    tx.put(&s, key(800), b"during sync").unwrap();
+    let read = db.read().unwrap();
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        PANIC_SYNC.set(true);
+        tx.commit()
+    }));
+    assert!(attempt.is_err());
+    let stats = db.stats();
+    assert!(stats.stopped && !stats.publishing);
+    assert_eq!(stats.active_writers, 0);
+    assert!(matches!(db.write(), Err(Error::Stopped)));
+    assert!(matches!(db.read(), Err(Error::Stopped)));
+    assert!(matches!(read.get(&s, key(800)), Err(Error::Stopped)));
+    assert!(matches!(db.checkpoint(), Err(Error::Stopped)));
+    assert!(matches!(db.sync(), Err(Error::Stopped)));
+    assert!(matches!(
+        db.set_memory_budget(stats.budget),
+        Err(Error::Stopped)
+    ));
+    assert!(matches!(
+        db.set_space_reserve(stats.space_reserve),
+        Err(Error::Stopped)
+    ));
+    assert!(matches!(db.verify(), Err(Error::Stopped)));
 }
 
 #[test]

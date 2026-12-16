@@ -78,7 +78,7 @@ impl Database {
             return Err(Error::Invalid("zero dirty or staging budget"));
         }
         let db = &self.inner;
-        let mut writer = db.writer.lock().unwrap();
+        let mut writer = db.lock_writer()?;
         db.check()?;
         if db.registry.lock().unwrap().gate() != Gate::Open {
             return Err(Error::Busy);

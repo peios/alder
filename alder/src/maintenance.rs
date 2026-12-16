@@ -139,7 +139,7 @@ impl Database {
         // Maintenance excluded ordinary writes before the read began.
         debug_assert_eq!(source.seq, m.read.seq);
         {
-            let mut writer = self.inner.writer.lock().unwrap();
+            let mut writer = self.inner.lock_writer()?;
             let storage = writer.as_mut().ok_or(Error::MemoryOnly)?;
             let work = m.mode.work.as_mut().unwrap();
             storage.reset_private(work)?;
@@ -192,7 +192,7 @@ impl Transaction<Bulk> {
             .filter(|&v| v <= mode.limits.max_bytes)
             .ok_or(Error::Limit("maintenance total bytes"))?;
         let work = mode.work.as_mut().unwrap();
-        let mut writer = mode.db.writer.lock().unwrap();
+        let mut writer = mode.db.lock_writer()?;
         let storage = writer.as_mut().unwrap();
         let result = storage.stage(work, &mode.db.pager, edits);
         if storage.stopped() || matches!(result, Err(Error::Corrupt(_))) {
