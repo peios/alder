@@ -62,6 +62,22 @@ fn hits(keys: &[Bytes], range: &Interval) -> bool {
 }
 
 impl History {
+    /// Include obsolete keys in the scan work budget. A second, older
+    /// snapshot may still need them even when this reader sees no rows.
+    pub(crate) fn horizon(&self, s: u64, range: &Interval, reverse: bool) -> Option<Bytes> {
+        const LIMIT: usize = 256;
+        if self.keys.len() <= LIMIT || *self.groups.last_key_value()?.0 <= s {
+            return None;
+        }
+        let mut keys = self.keys.range::<[u8], _>(range.bounds());
+        let (edge, _) = if reverse {
+            keys.nth_back(LIMIT - 1)?
+        } else {
+            keys.nth(LIMIT - 1)?
+        };
+        Some(edge.clone())
+    }
+
     /// Estimated memory held by retained versions.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes

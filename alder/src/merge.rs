@@ -44,9 +44,8 @@ type Shadow = (Bytes, Option<Bytes>);
 /// reads at most `chunk.rows` tree keys, whether or not they are visible, and
 /// loads values only for rows it returns.
 ///
-/// [`History`] also walks, without returning them, retained keys that no group
-/// after the snapshot wrote. Those walks are bounded by the horizon when the
-/// tree read is capped, but not otherwise.
+/// The history horizon also bounds work on entries that are still needed
+/// by older views but irrelevant to this one.
 pub(crate) fn batch(
     tree: &Tree,
     pager: &Pager,
@@ -62,6 +61,29 @@ pub(crate) fn batch(
             resume: None,
         });
     }
+    let cut = history.and_then(|(h, s)| h.horizon(s, range, chunk.reverse));
+    let clipped;
+    let range = if let Some(edge) = &cut {
+        clipped = range.through(edge.clone(), chunk.reverse);
+        &clipped
+    } else {
+        range
+    };
+    let mut batch = window(tree, pager, history, own, range, chunk)?;
+    if batch.resume.is_none() {
+        batch.resume = cut;
+    }
+    Ok(batch)
+}
+
+fn window(
+    tree: &Tree,
+    pager: &Pager,
+    history: Option<(&History, u64)>,
+    own: Option<&Changes>,
+    range: &Interval,
+    chunk: Chunk,
+) -> Result<Batch> {
     let mine = own.is_some_and(|c| c.range::<[u8], _>(range.bounds()).next().is_some());
     let old = history.is_some_and(|(h, s)| h.touched(s, range));
     if !mine && !old {
@@ -742,6 +764,34 @@ mod tests {
                 // Each call resolves at most a handful of keys.
                 assert!(calls >= n / 20, "{calls} calls");
             }
+        }
+    }
+
+    #[test]
+    fn obsolete_history_between_visible_keys_yields_to_publishers() {
+        let mut db = Db::new();
+        let rows: BTreeMap<_, _> = (0..=4097).map(|i| (numbered(i), Some(vec![1]))).collect();
+        db.commit(&rows, &BTreeSet::new());
+        let mut views = BTreeSet::from([db.end]);
+        let removed = (1..=4096).map(|i| (numbered(i), None)).collect();
+        db.commit(&removed, &views);
+        let s = db.end;
+        let view = db.current.clone();
+        views.insert(s);
+        db.commit(
+            &BTreeMap::from([(numbered(0), None), (numbered(4097), None)]),
+            &views,
+        );
+        let own = Changes::from([(bytes(&numbered(2048)), Some(bytes(b"own")))]);
+        for reverse in [false, true] {
+            let c = Chunk {
+                reverse,
+                ..chunk(128, 128 << 10)
+            };
+            let range = Interval::default();
+            let want = expected(&view, &own, &range, c);
+            let calls = read_all(&mut db, Some(s), Some(&own), &range, c, &want, |_| {});
+            assert!(calls >= 16, "{calls} calls");
         }
     }
 
