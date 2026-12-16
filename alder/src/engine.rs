@@ -2,7 +2,7 @@ use crate::commit::Queue;
 use crate::device::{Device, Files};
 use crate::format::{Id, fresh_id};
 use crate::history::History;
-use crate::lease::{Gate, Registry};
+use crate::lease::{Gate, Lease, Registration, Registry};
 use crate::pager::Pager;
 use crate::pending::Pending;
 use crate::storage::Storage;
@@ -38,6 +38,7 @@ pub(crate) struct Inner {
     pub(crate) pager: Pager,
     pub(crate) visible: RwLock<Published>,
     pub(crate) registry: Mutex<Registry>,
+    pub(crate) registration: Registration,
     pub(crate) writer: Mutex<Option<Storage>>,
     pub(crate) queue: Queue,
     pub(crate) staging: AtomicUsize,
@@ -124,7 +125,7 @@ impl Inner {
         } else {
             (view.seq, view.catalog.clone())
         };
-        let lease = self.registry.lock().unwrap().acquire(self, seq, writer)?;
+        let lease = Lease::acquire(self, seq, writer)?;
         let pending = writer.then(|| {
             Box::new(Pending::new(
                 self.clone(),
@@ -201,6 +202,7 @@ impl Database {
             stable_catalog: catalog.clone(),
             catalog,
         };
+        let registry = Registry::default();
         Ok(Self {
             inner: Arc::new(Inner {
                 id,
@@ -209,7 +211,8 @@ impl Database {
                 options,
                 pager,
                 visible: RwLock::new(state),
-                registry: Mutex::default(),
+                registration: registry.registration(),
+                registry: Mutex::new(registry),
                 writer: Mutex::new(disk),
                 staging: AtomicUsize::new(0),
                 queue: Queue::default(),

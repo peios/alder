@@ -270,6 +270,18 @@ impl Inner {
         };
         let needs_sync = self.persistent && view.durable < view.seq;
         drop(view);
+        // The publisher owns the only install position. A memory-only edit
+        // is a private immutable tree until publication, so build it without
+        // excluding readers. This also keeps failed plans out of their way.
+        let prepared = if disk.is_none() {
+            let plan = tree.edit_bounded(&self.pager, &group.changes, self.options.dirty_bytes)?;
+            if plan.tree.memory() > self.options.dirty_bytes {
+                return Err(Error::Pressure("memory database size"));
+            }
+            Some(plan.tree)
+        } else {
+            None
+        };
         let mut guard = None;
         let ready = if let Some(before) = before {
             before
@@ -318,11 +330,7 @@ impl Inner {
                 group.level == Durability::Durable,
             )?
         } else {
-            let plan = tree.edit_bounded(&self.pager, &group.changes, self.options.dirty_bytes)?;
-            if plan.tree.memory() > self.options.dirty_bytes {
-                return Err(Error::Pressure("memory database size"));
-            }
-            plan.tree
+            prepared.expect("memory publication has a prepared tree")
         };
         let mut view = guard.unwrap_or_else(|| self.visible.write().unwrap());
         for job in jobs {

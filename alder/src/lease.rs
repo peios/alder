@@ -1,6 +1,8 @@
 //! Snapshot registration and the maintenance gate. Registration takes a
-//! publication read guard before locking this registry. Pruning, expiration
+//! publication read guard before reserving a slot. Pruning, expiration
 //! that permits reuse, and a root switch must also exclude in-flight reads.
+mod readers;
+use self::readers::Readers;
 use crate::engine::Inner;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +25,7 @@ struct Entry {
 
 #[derive(Default)]
 pub(crate) struct Registry {
+    fast: Arc<Readers>,
     next: u64,
     leases: BTreeMap<u64, Entry>,
     positions: BTreeMap<u64, usize>,
@@ -31,54 +34,74 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
+    pub(crate) fn registration(&self) -> Registration {
+        Registration(self.fast.clone())
+    }
+
     pub(crate) fn acquire(&mut self, db: &Arc<Inner>, seq: u64, writer: bool) -> Result<Lease> {
         if self.gate == Gate::Draining || (writer && self.gate != Gate::Open) {
             return Err(Error::Busy);
         }
         self.expire();
-        if self.len() >= db.options.max_views {
-            return Err(Error::Pressure("too many live transactions"));
-        }
         let until = deadline(db.options.view_lifetime)?;
         let id = self.next;
-        self.next = self
+        let next = self
             .next
             .checked_add(1)
             .ok_or(Error::Limit("transaction registrations"))?;
+        self.fast.reserve(db.options.max_views)?;
+        self.next = next;
         self.leases.insert(id, Entry { seq, writer, until });
         *self.positions.entry(seq).or_default() += 1;
         self.writers += usize::from(writer);
         Ok(Lease {
             db: db.clone(),
-            id: Some(id),
+            kind: Kind::Tracked(id),
             until,
         })
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.leases.len()
+        self.fast.len()
     }
     pub(crate) fn newest(&self) -> Option<u64> {
-        self.positions.last_key_value().map(|(&s, _)| s)
+        self.positions
+            .last_key_value()
+            .map(|(&s, _)| s)
+            .max(self.fast.positions().max())
     }
     pub(crate) fn newest_excluding<'a>(
         &self,
         jobs: impl Iterator<Item = &'a Lease> + Clone,
     ) -> Option<u64> {
-        self.positions.iter().rev().find_map(|(&seq, &held)| {
+        let slow = self.positions.iter().rev().find_map(|(&seq, &held)| {
             let ours = jobs
                 .clone()
-                .filter_map(|l| l.id.and_then(|id| self.leases.get(&id)))
+                .filter_map(|l| match l.kind {
+                    Kind::Tracked(id) => self.leases.get(&id),
+                    _ => None,
+                })
                 .filter(|e| e.seq == seq)
                 .count();
             (held > ours).then_some(seq)
-        })
+        });
+        // Only read-only snapshots qualify for a fast slot.
+        slow.max(self.fast.positions().max())
     }
     pub(crate) fn oldest(&self) -> Option<u64> {
-        self.positions.first_key_value().map(|(&s, _)| s)
+        self.positions
+            .keys()
+            .copied()
+            .take(1)
+            .chain(self.fast.positions())
+            .min()
     }
     pub(crate) fn protected(&self) -> BTreeSet<u64> {
-        self.positions.keys().copied().collect()
+        self.positions
+            .keys()
+            .copied()
+            .chain(self.fast.positions())
+            .collect()
     }
     pub(crate) fn gate(&self) -> Gate {
         self.gate
@@ -103,6 +126,7 @@ impl Registry {
                 self.positions.remove(&entry.seq);
             }
             self.writers -= usize::from(entry.writer);
+            self.fast.release();
         }
     }
 
@@ -118,6 +142,7 @@ impl Registry {
     pub(crate) fn drain(&mut self) -> Result<()> {
         debug_assert_ne!(self.gate, Gate::Open);
         self.gate = Gate::Draining;
+        self.fast.close();
         self.expire();
         if self.len() != 0 {
             Err(Error::Busy)
@@ -129,9 +154,11 @@ impl Registry {
     pub(crate) fn resume(&mut self) {
         debug_assert_ne!(self.gate, Gate::Open);
         self.gate = Gate::Building;
+        self.fast.reopen();
     }
     pub(crate) fn finish(&mut self) {
-        self.gate = Gate::Open
+        self.gate = Gate::Open;
+        self.fast.reopen();
     }
 }
 
@@ -148,19 +175,43 @@ fn deadline(lifetime: Option<Duration>) -> Result<Option<Instant>> {
         .transpose()
 }
 
+pub(crate) struct Registration(Arc<Readers>);
+
+enum Kind {
+    Fast(usize),
+    Tracked(u64),
+    Inactive,
+}
+
 /// Ownership follows a proposal into the commit queue, so validation can
 /// still inspect the history corresponding to the writer's original view.
 pub(crate) struct Lease {
     pub(crate) db: Arc<Inner>,
-    id: Option<u64>,
+    kind: Kind,
     until: Option<Instant>,
 }
 
 impl Lease {
+    /// Must be called while holding the publication read guard. Readers
+    /// over the slot capacity fall back to the regular registry.
+    pub(crate) fn acquire(db: &Arc<Inner>, seq: u64, writer: bool) -> Result<Self> {
+        if !writer
+            && db.options.view_lifetime.is_none()
+            && let Some(slot) = db.registration.0.register(seq, db.options.max_views)?
+        {
+            return Ok(Self {
+                db: db.clone(),
+                kind: Kind::Fast(slot),
+                until: None,
+            });
+        }
+        db.registry.lock().unwrap().acquire(db, seq, writer)
+    }
+
     pub(crate) fn private(db: Arc<Inner>) -> Self {
         Self {
             db,
-            id: None,
+            kind: Kind::Inactive,
             until: None,
         }
     }
@@ -173,8 +224,10 @@ impl Lease {
         }
     }
     pub(crate) fn release(&mut self) {
-        if let Some(id) = self.id.take() {
-            self.db.registry.lock().unwrap().remove(id);
+        match std::mem::replace(&mut self.kind, Kind::Inactive) {
+            Kind::Tracked(id) => self.db.registry.lock().unwrap().remove(id),
+            Kind::Fast(slot) => self.db.registration.0.unregister(slot),
+            Kind::Inactive => (),
         }
     }
 }
