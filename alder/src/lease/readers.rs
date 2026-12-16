@@ -84,6 +84,10 @@ impl Readers {
         self.admission.fetch_or(CLOSED, AcqRel);
     }
 
+    pub(super) fn closed(&self) -> bool {
+        self.admission.load(Acquire) & CLOSED != 0
+    }
+
     pub(super) fn reopen(&self) {
         self.admission.fetch_and(!CLOSED, Release);
     }

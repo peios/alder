@@ -332,6 +332,7 @@ fn closed_gate_survives_concurrent_release_and_reopens() {
             thread::spawn(move || slots.unregister(early))
         };
         slots.close();
+        assert!(slots.closed());
         let active = slots.len();
         assert!(active <= 1);
         if active == 0 {
@@ -339,6 +340,7 @@ fn closed_gate_survives_concurrent_release_and_reopens() {
         }
         assert!(matches!(slots.reserve(1), Err(Error::Busy)));
         slots.reopen();
+        assert!(!slots.closed());
         let second = slots.register(11, 1);
         closing.join().unwrap();
         match second {

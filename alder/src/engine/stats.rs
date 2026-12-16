@@ -72,7 +72,7 @@ impl Database {
             queued_writers,
             oldest_queued_for,
             maintenance: reg.gate() != Gate::Open,
-            admission_paused: view.admission_paused || reg.gate() == Gate::Draining,
+            admission_paused: view.admission_paused || reg.admission_closed(),
             history_bytes: view.history.bytes(),
             history_versions: view.history.versions(),
             budget: view.budget,
@@ -140,7 +140,8 @@ pub struct Stats {
     /// Active ordinary write transactions, included in active_views.
     pub active_writers: usize,
     /// A writer is waiting for or holding an exclusive turn. This blocks
-    /// new ordinary writers while allowing readers and prior writers.
+    /// new ordinary writers. Readers can continue unless the holder
+    /// explicitly drains them at commit.
     pub exclusive_writer: bool,
     /// A caller is leading an ordinary commit group.
     pub publishing: bool,
@@ -150,7 +151,8 @@ pub struct Stats {
     pub oldest_queued_for: Option<Duration>,
     /// A maintenance writer has reserved exclusive access to writes.
     pub maintenance: bool,
-    /// History pressure or maintenance publication has closed read admission.
+    /// History pressure, an explicit reader drain or maintenance
+    /// publication has closed read admission.
     pub admission_paused: bool,
     /// Approximate retained before-values and index overhead.
     pub history_bytes: usize,

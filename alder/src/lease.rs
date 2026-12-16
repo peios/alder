@@ -98,6 +98,9 @@ impl Registry {
     pub(crate) fn len(&self) -> usize {
         self.fast.len()
     }
+    pub(crate) fn admission_closed(&self) -> bool {
+        self.fast.closed()
+    }
     pub(crate) fn writers(&self) -> usize {
         self.writers
     }
@@ -192,6 +195,13 @@ impl Registry {
             self.writers -= usize::from(entry.writer);
             if self.exclusive == Some(id) {
                 self.exclusive = None;
+                // A commit after a reader drain owns this closure only
+                // for the lifetime of the exclusive lease. Maintenance
+                // cannot begin while that lease is active.
+                debug_assert_eq!(self.gate, Gate::Open);
+                if self.fast.closed() {
+                    self.fast.reopen();
+                }
             }
             if entry.writer
                 && self.writers == 0

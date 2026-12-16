@@ -28,7 +28,8 @@ impl Database {
     /// transaction. Start again with this transaction's fresh snapshot.
     ///
     /// While waiting, earlier writers can finish. New writers, including
-    /// maintenance, receive [Error::Busy]. Readers can continue. Only one
+    /// maintenance, receive [Error::Busy]. Readers can continue unless
+    /// the holder calls [WriteTransaction::commit_after_readers]. Only one
     /// reservation is admitted at a time. Failure to acquire the turn by
     /// the deadline returns [Error::Busy]. Drop other write transactions
     /// before calling this method.
@@ -110,5 +111,53 @@ impl Database {
             read: db.registered_view(&view, lease, true, false),
             mode: Ordinary,
         })
+    }
+}
+
+impl Transaction<Ordinary> {
+    /// Close admission to new snapshots, wait for existing readers and
+    /// commit with the database's default durability. Use only with
+    /// [Database::write_exclusive_until]. A normal transaction receives
+    /// [Error::Invalid]. Ordinary [Self::commit] keeps readers admitted.
+    ///
+    /// This lets a large overwrite proceed when a continuous stream of
+    /// short reads would otherwise exceed the history budget. During the
+    /// wait new views receive [Error::Busy]. Release any readers held by
+    /// the caller first. Existing views remain usable until dropped or
+    /// expired. Missing the exclusive turn's deadline before validation
+    /// returns [Error::Expired] and releases admission. The deadline
+    /// cannot cancel a decision already in progress.
+    pub fn commit_after_readers(self) -> Result<crate::Receipt> {
+        self.check()?;
+        let super::Kind::Tracked(id) = self.lease.kind else {
+            return Err(Error::Invalid("exclusive writer required"));
+        };
+        let mut delay = Duration::from_micros(25);
+        loop {
+            let mut reg = self.lease.db.registry.lock().map_err(|_| Error::Stopped)?;
+            reg.expire();
+            self.check()?;
+            if reg.exclusive != Some(id) {
+                return Err(Error::Invalid("exclusive writer required"));
+            }
+            // Closing and counting include a fast reader between its
+            // reservation and slot install. Removal of our lease always
+            // reopens the counter, even on timeout or a failed commit.
+            if !reg.admission_closed() {
+                reg.fast.close();
+            }
+            if reg.len() == 1 {
+                break;
+            }
+            drop(reg);
+            let left = self
+                .lease
+                .until
+                .unwrap()
+                .saturating_duration_since(Instant::now());
+            std::thread::sleep(delay.min(left));
+            delay = (delay * 2).min(Duration::from_millis(1));
+        }
+        self.commit()
     }
 }
