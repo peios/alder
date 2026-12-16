@@ -288,13 +288,16 @@ impl<'a> Cursor<'a> {
         self.txn.check()?;
         let tracker = self.txn.pending.as_ref().filter(|p| p.tracks());
         loop {
-            if let Some((key, value)) = self.buffer.next() {
+            if let Some((mut key, value)) = self.buffer.next() {
                 if let Some(p) = tracker {
                     let span = self.original.through(key.as_slice().into(), self.reverse);
                     p.observe_span(&mut self.observation, span)?;
                 }
                 self.remaining -= 1;
-                return Ok(Some((key[16..].to_vec(), value)));
+                // The observation owns its internal key. Reuse the
+                // buffered allocation for the application key.
+                key.drain(..16);
+                return Ok(Some((key, value)));
             }
             if self.exhausted {
                 if let Some(p) = tracker {
