@@ -188,6 +188,8 @@ impl Inner {
         let mut jobs = jobs.into_iter();
         let own = jobs.next().unwrap().result.unwrap();
         for (job, reply) in jobs.zip(waiting) {
+            // A woken caller can immediately spend its staging allowance.
+            drop(job.tx);
             let _ = reply.send(Reply::Done(job.result.unwrap()));
         }
         own
@@ -266,6 +268,7 @@ impl Inner {
         } else {
             None
         };
+        let needs_sync = self.persistent && view.durable < view.seq;
         drop(view);
         let mut guard = None;
         let ready = if let Some(before) = before {
@@ -273,7 +276,17 @@ impl Inner {
         } else {
             // On memory databases and when a full late-reader reservation
             // does not fit, briefly close admission and charge exact views.
+            // An older durable boundary can itself be the only reason
+            // history is full. Retire that obligation before pruning.
+            // Hold the writer position across the flush, but let readers
+            // register at either old boundary until admission closes.
+            if needs_sync {
+                disk.as_mut().unwrap().sync()?;
+            }
             let mut view = self.visible.write().unwrap();
+            if needs_sync {
+                view.advance();
+            }
             let mut registry = self.registry.lock().unwrap();
             registry.expire();
             let newest = registry.newest_excluding(jobs.iter().map(|j| &j.tx.lease));

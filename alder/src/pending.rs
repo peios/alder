@@ -24,6 +24,9 @@ pub(crate) struct Pending {
     db: Arc<Inner>,
     reads: Option<Mutex<Observations>>,
     pub(crate) changes: Changes,
+    // A drop writes an entire key range, including gaps. Serializable
+    // writers track it through the deletion scan. Snapshot writers do not.
+    dropped: Vec<Id>,
     pub(crate) appends: Vec<(Id, Bytes)>,
     pub(crate) catalog_changed: bool,
     pub(crate) first_ordinal: u32,
@@ -48,6 +51,7 @@ impl Pending {
             db,
             reads: track.then(Mutex::default),
             changes: Changes::new(),
+            dropped: Vec::new(),
             appends: Vec::new(),
             catalog_changed: false,
             first_ordinal: 0,
@@ -130,16 +134,32 @@ impl Pending {
         if self.changes.keys().any(hit) {
             return true;
         }
-        let Some(reads) = &self.reads else {
-            return false;
+        let overlaps = |span: &Interval| {
+            !span.empty()
+                && (h.touched(base, span)
+                    || earlier.range::<[u8], _>(span.bounds()).next().is_some())
         };
-        let r = reads.lock().unwrap();
-        r.points.iter().any(hit)
-            || r.ranges.iter().any(|span| {
-                !span.empty()
-                    && (h.touched(base, span)
-                        || earlier.range::<[u8], _>(span.bounds()).next().is_some())
-            })
+        if let Some(reads) = &self.reads {
+            let r = reads.lock().unwrap();
+            r.points.iter().any(hit) || r.ranges.iter().any(overlaps)
+        } else {
+            self.dropped
+                .iter()
+                .any(|id| overlaps(&Interval::prefix(id)))
+        }
+    }
+
+    pub(crate) fn drop_store(&mut self, changes: Changes, key: &Bytes, id: Id) -> Result<()> {
+        // Only a generation from the original snapshot can be visible to
+        // other writers. A create/drop loop costs at most one ID per catalog
+        // key, covered by the catalog edit's own charge.
+        let original = !self.tracks() && !self.changes.contains_key(key);
+        self.apply(changes)?;
+        if original {
+            self.dropped.push(id);
+        }
+        self.catalog_changed = true;
+        Ok(())
     }
 
     pub(crate) fn set(&mut self, key: Bytes, value: Option<Bytes>) -> Result<()> {

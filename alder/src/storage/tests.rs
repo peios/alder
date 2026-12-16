@@ -317,9 +317,9 @@ fn maintenance_reuses_only_unpublished_blocks() {
     drop(staged(&mut t));
     t.check(1);
     open(t.dev.image()).unwrap().check(1);
-    let work = staged(&mut t);
+    let mut work = staged(&mut t);
     let begin = t.dev.position();
-    t.tree = t.disk.finish_private(work, 13).unwrap();
+    t.tree = t.disk.finish_private(&mut work, 13).unwrap();
     let ack = t.dev.position();
     t.check(13);
     t.append(&batch(14), 14, true).unwrap();
@@ -400,7 +400,7 @@ fn overlapping_private_writers_cannot_obtain_the_same_free_slots() {
     drop(first);
     let mut second = a.disk.begin_private(16 * BLOCK).unwrap();
     a.disk.stage(&mut second, &a.pager, &batch(3)).unwrap();
-    a.tree = a.disk.finish_private(second, 3).unwrap();
+    a.tree = a.disk.finish_private(&mut second, 3).unwrap();
     open(a.dev.image()).unwrap().check(3);
 }
 
@@ -429,7 +429,7 @@ fn failed_internal_split_preserves_the_previous_private_tree() {
     // Work is still usable after a rejected stage. Publish just the
     // previously successful batch plus the new change.
     t.disk.stage(&mut work, &t.pager, &batch(3)).unwrap();
-    t.tree = t.disk.finish_private(work, 3).unwrap();
+    t.tree = t.disk.finish_private(&mut work, 3).unwrap();
     let db = open(t.dev.image()).unwrap();
     db.check(3);
     for i in 4..=18 {
@@ -457,7 +457,7 @@ fn recursive_private_staging_cannot_steal_old_or_committed_pages() {
         assert!(work.extra_pages() < 55);
         open(t.dev.image()).unwrap().check(1);
     }
-    t.tree = t.disk.finish_private(work, 2).unwrap();
+    t.tree = t.disk.finish_private(&mut work, 2).unwrap();
     let db = open(t.dev.image()).unwrap();
     for n in 5..=28 {
         assert_eq!(
@@ -563,10 +563,10 @@ fn maintenance_publication_error_classification() {
         (Call::Sync, 2, true),
     ] {
         let mut t = open(image.clone()).unwrap();
-        let work = staged(&mut t);
+        let mut work = staged(&mut t);
         t.dev
             .inject(Fault::on(call).file(Data).after(skip).partial(109));
-        let result = t.disk.finish_private(work, 13);
+        let result = t.disk.finish_private(&mut work, 13);
         assert!(t.disk.stopped());
         assert_eq!(matches!(result, Err(Error::Indeterminate(_))), unknown);
         let recovered = open(t.dev.image().after_power_loss(Survivors::Nothing)).unwrap();

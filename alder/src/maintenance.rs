@@ -188,7 +188,7 @@ impl Transaction<Bulk> {
         self.mode.work.as_ref().map_or(0, Private::bytes)
     }
 
-    /// Admit new committed readers again after a busy publication attempt.
+    /// Admit new committed readers again after a refused publication attempt.
     /// Existing readers continue to see the old tree.
     pub fn resume_reads(&self) -> Result<()> {
         self.check()?;
@@ -199,7 +199,9 @@ impl Transaction<Bulk> {
     /// Flush the last private batch, close new reader admission and try
     /// to publish the complete tree at one durable sequence. This never
     /// waits for a snapshot to be dropped. [Error::Busy] keeps all work
-    /// and the closed gate. Retry, [Self::resume_reads], or drop to abort.
+    /// and the closed gate. A capacity refusal before the switch also
+    /// preserves the private tree. If readers were already excluded, the
+    /// gate stays closed. Retry, [Self::resume_reads], or drop to abort.
     ///
     /// Successful publication closes this transaction. After an
     /// [Error::Indeterminate] verify storage before recovering the database
@@ -218,13 +220,15 @@ impl Transaction<Bulk> {
         // expiry. No new registration can succeed while the gate is closed.
         drop(db.visible.try_write().map_err(busy)?);
         let storage = writer.as_mut().unwrap();
-        let work = self.mode.work.take().unwrap();
-        self.read.closed = true;
-        self.read.private = None;
+        let work = self.mode.work.as_mut().unwrap();
         let result = storage.finish_private(work, sequence);
         if storage.stopped() {
             db.stop()
+        } else if let Err(e @ (Error::Pressure(_) | Error::Limit(_))) = result {
+            return Err(e);
         }
+        self.read.closed = true;
+        self.read.private = None;
         if let Ok(tree) = &result {
             let mut view = db.visible.write().unwrap();
             view.tree = tree.clone();

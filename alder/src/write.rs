@@ -74,14 +74,16 @@ impl<M> Transaction<M> {
 
     /// Delete a store and its rows in this transaction. This operation must
     /// fit the ordinary edit limits. Clear a very large store in explicit
-    /// maintenance batches before dropping its empty catalog entry.
+    /// maintenance batches before dropping its empty catalog entry. Drops
+    /// conflict with new rows in this store under either isolation policy.
     pub fn drop_store(&mut self, store: &Store) -> Result<()> {
         self.check()?;
         self.catalog.check(store)?;
         if self.edits().appends.iter().any(|(id, _)| *id == store.id()) {
             return Err(Error::Invalid("store has pending appends"));
         }
-        let mut changes = Changes::from([(store.catalog_key(), None)]);
+        let key = store.catalog_key();
+        let mut changes = Changes::from([(key.clone(), None)]);
         let budget = &self.lease.db.options;
         let mut charge = 0usize;
         for key in self.key_cursor(store, Scan::all())? {
@@ -92,9 +94,8 @@ impl<M> Transaction<M> {
             }
             changes.insert(k, None);
         }
-        self.edits().apply(changes)?;
+        self.edits().drop_store(changes, &key, store.id())?;
         Arc::make_mut(&mut self.read.catalog).remove(store);
-        self.edits().catalog_changed = true;
         Ok(())
     }
 

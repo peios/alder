@@ -171,8 +171,8 @@ impl Storage {
 
     /// last normally advances by one. A new, independent restored database
     /// can instead import a complete logical snapshot at its source sequence.
-    pub(crate) fn finish_private(&mut self, mut work: Private, last: u64) -> Result<Tree> {
-        self.check_origin(&work)?;
+    pub(crate) fn finish_private(&mut self, work: &mut Private, last: u64) -> Result<Tree> {
+        self.check_origin(work)?;
         if last <= self.seq() || last == u64::MAX {
             return Err(Error::Limit("maintenance sequence"));
         }
@@ -215,7 +215,9 @@ impl Storage {
             }));
         }
         work.arena.unprotect();
-        self.arena = work.arena;
+        self.arena = std::mem::take(&mut work.arena);
+        // The new anchor invalidates this lease even if its handle lives on.
+        self.private = std::sync::Weak::new();
         self.anchor = anchor;
         self.log.tip = tip;
         self.peak = anchor.live;
