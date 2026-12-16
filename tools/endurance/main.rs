@@ -119,12 +119,16 @@ fn number(s: &str) -> io::Result<u64> {
     s.parse().map_err(|_| invalid(USAGE))
 }
 
-fn hours(s: &str) -> io::Result<Instant> {
-    let n = number(s)?;
-    if !(1..=24 * 366).contains(&n) {
-        return Err(invalid("choose 1 to 8784 hours"));
+fn deadline(s: &str) -> io::Result<Instant> {
+    let minutes = if let Some(n) = s.strip_suffix('m') {
+        number(n)?
+    } else {
+        number(s)?.saturating_mul(60)
+    };
+    if !(1..=60 * 24 * 366).contains(&minutes) {
+        return Err(invalid("choose a duration from 1m to 8784 hours"));
     }
-    Ok(Instant::now() + Duration::from_secs(n * 3600))
+    Ok(Instant::now() + Duration::from_secs(minutes * 60))
 }
 
 #[derive(Clone, Copy)]
@@ -166,9 +170,9 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let mut work = env::current_dir()?.join("work");
     let (until, only, mut state) = match args.as_slice() {
-        ["resume", duration] => (Some(hours(duration)?), None, State::load(&work)?),
+        ["resume", duration] => (Some(deadline(duration)?), None, State::load(&work)?),
         ["start", duration, seed] => {
-            let until = hours(duration)?;
+            let until = deadline(duration)?;
             let seed = number(seed)?;
             let state = State {
                 seed,
@@ -189,6 +193,9 @@ fn main() -> io::Result<()> {
                 number(args[args.len() - 1])?
             };
             let only = (args[0] == "replay").then(|| args[1]);
+            if only.is_some_and(|name| !CHECKS.iter().any(|c| c.0 == name)) {
+                return Err(invalid("unknown check, see README.md"));
+            }
             work.set_file_name("trial");
             (
                 None,
@@ -252,9 +259,6 @@ fn main() -> io::Result<()> {
             }
         }
         if until.is_none() {
-            if only.is_some_and(|name| !CHECKS.iter().any(|c| c.0 == name)) {
-                return Err(invalid("unknown check, see README.md"));
-            }
             break;
         }
         if disk {
@@ -262,7 +266,7 @@ fn main() -> io::Result<()> {
             state.disk = state.disk.wrapping_add(1);
         }
         state.seed = state.seed.wrapping_add(1);
-        state.cycles += 1;
+        state.cycles = state.cycles.saturating_add(1);
         state.save(&work)?;
         if Instant::now() >= report_at {
             println!("{} complete cycles. Next seed {}", state.cycles, state.seed);

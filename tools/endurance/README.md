@@ -17,8 +17,9 @@ the extracted directory, run the short check first.
 ```
 
 The second command runs in the foreground for 24 hours, stopping at a test
-boundary. It accepts 1 to 8,784 hours and a decimal 64-bit seed. Use a terminal
-that can stay open. Press Ctrl+C to stop early. To continue from the last
+boundary. It accepts 1 to 8,784 hours and a decimal 64-bit seed. To try the
+pacing for a few minutes, use a duration such as `5m`. Use a terminal that
+can stay open. Press Ctrl+C to stop early. To continue from the last
 completed cycle for an additional 24 hours, run the following command.
 
 ```sh
