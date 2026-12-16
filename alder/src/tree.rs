@@ -100,7 +100,7 @@ impl Link {
     }
 }
 
-impl Frame<'_> {
+impl<'a> Frame<'a> {
     fn leaf(&self) -> Option<LeafView<'_>> {
         match self {
             Self::Fetched(p) if p.kind() == Kind::Leaf => Some(LeafView {
@@ -120,7 +120,7 @@ impl Frame<'_> {
         }
     }
 
-    fn branch(&self) -> &[Child] {
+    fn branch(&self) -> &'a [Child] {
         match self {
             Self::Resident(Node {
                 kind: NodeKind::Branch(c),
@@ -270,9 +270,12 @@ impl Tree {
         mut key: &[u8],
         out: Option<&mut Vec<u8>>,
     ) -> Result<bool> {
-        let Some(mut link) = self.root.clone() else {
+        let Some(mut link) = self.root.as_ref() else {
             return Ok(false);
         };
+        // Borrow resident links down to the leaf. Only disk and
+        // segmented-key transitions need an owned temporary.
+        let mut owned;
         for _ in 0..MAX_DEPTH {
             let frame = link.frame(src)?;
             if let Some(leaf) = frame.leaf() {
@@ -280,8 +283,8 @@ impl Tree {
                     return Ok(false);
                 };
                 if key.len() >= SEGMENT {
-                    let child = leaf.subtree(i)?;
-                    link = child;
+                    owned = leaf.subtree(i)?;
+                    link = &owned;
                     key = &key[SEGMENT..];
                     continue;
                 }
@@ -290,8 +293,14 @@ impl Tree {
                 }
                 return Ok(true);
             }
-            let child = frame.child(frame.route(key))?;
-            link = child;
+            let index = frame.route(key);
+            link = match &frame {
+                Frame::Resident(_) => &frame.branch()[index].target,
+                Frame::Fetched(_) => {
+                    owned = frame.child(index)?;
+                    &owned
+                }
+            };
         }
         Err(Error::Corrupt("tree exceeds maximum depth"))
     }
