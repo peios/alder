@@ -35,7 +35,7 @@ pub use maintenance::{Maintenance, MaintenanceOptions};
 pub use options::{Durability, Isolation, Options};
 pub use position::{DatabaseId, Position, Receipt, Stamp};
 pub use range::Scan;
-pub use read::{Cursor, KeyCursor, ReadTransaction, Row};
+pub use read::{BatchLimits, Cursor, KeyCursor, ReadTransaction, Row};
 pub use store::{Store, StoreKind};
 pub use write::{Transaction, WriteTransaction};
 

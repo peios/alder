@@ -13,6 +13,18 @@ use std::sync::Arc;
 /// A key and its value, both owned by the caller.
 pub type Row = (Vec<u8>, Vec<u8>);
 
+/// Upper bounds for a single batch of edits. Observations and existing
+/// changes can consume part of these allowances. Actual admission also
+/// depends on the group format, available memory and storage space.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct BatchLimits {
+    /// Maximum count of distinct edited keys and unresolved appends.
+    pub edits: usize,
+    /// Maximum charge including private edits and observations.
+    pub bytes: usize,
+}
+
 /// A stable snapshot across all stores. Writers use this same read interface
 /// with their pending edits layered on top. Cursors borrow their transaction.
 #[must_use = "a read transaction protects its snapshot until dropped or expired"]
@@ -28,6 +40,16 @@ pub struct ReadTransaction {
 }
 
 impl ReadTransaction {
+    /// Per-batch bounds for this database opening. Useful for limiting the
+    /// temporary work of encoding records or updating secondary indexes.
+    pub fn batch_limits(&self) -> BatchLimits {
+        let options = &self.lease.db.options;
+        BatchLimits {
+            edits: options.max_edits,
+            bytes: options.transaction_bytes.min(options.staging_bytes),
+        }
+    }
+
     /// Identity of this database.
     pub fn database_id(&self) -> DatabaseId {
         self.lease.db.id

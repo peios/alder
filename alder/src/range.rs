@@ -19,6 +19,37 @@ impl Scan {
         Self::default()
     }
 
+    /// A single key. Unlike a prefix, this excludes all extensions of the key.
+    pub fn exact(key: impl AsRef<[u8]>) -> Self {
+        let key: Bytes = Arc::from(key.as_ref());
+        Self {
+            interval: Interval {
+                low: Bound::Included(key.clone()),
+                high: Bound::Included(key),
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Lower and upper key bounds independent of traversal direction.
+    /// A prefix is represented by its equivalent half-open interval.
+    pub fn bounds(&self) -> (Bound<&[u8]>, Bound<&[u8]>) {
+        (
+            self.interval.low.as_ref().map(AsRef::as_ref),
+            self.interval.high.as_ref().map(AsRef::as_ref),
+        )
+    }
+
+    /// Whether traversal begins at the upper bound.
+    pub fn is_reversed(&self) -> bool {
+        self.reversed
+    }
+
+    /// Maximum rows requested, if limited.
+    pub fn row_limit(&self) -> Option<usize> {
+        self.limit
+    }
+
     /// Any bounded or half-bounded range. For example, `Scan::range("b".."d")`.
     pub fn range<K: AsRef<[u8]>, R: RangeBounds<K>>(range: R) -> Self {
         let copy = |bound: Bound<&K>| bound.map(|k| Bytes::from(k.as_ref()));
