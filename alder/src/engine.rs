@@ -159,16 +159,26 @@ impl Database {
     }
 
     pub(crate) fn start(options: Options, path: Option<(&Path, bool)>) -> Result<Self> {
+        options.limits()?;
+        match path {
+            Some((path, true)) => Files::build(path, |device| {
+                Self::from_device(options, Some((device, true)))
+            }),
+            Some((path, false)) => {
+                let device = Arc::new(Files::open(path).map_err(Error::opening)?);
+                Self::from_device(options, Some((device, false)))
+            }
+            None => Self::from_device(options, None),
+        }
+    }
+
+    pub(crate) fn from_device(
+        options: Options,
+        backend: Option<(Arc<dyn Device>, bool)>,
+    ) -> Result<Self> {
         let limits = options.limits()?;
         let instance = fresh_id()?;
-        let (disk, pager, tree, seq, id) = if let Some((path, create)) = path {
-            let files = if create {
-                Files::create(path)
-            } else {
-                Files::open(path)
-            }
-            .map_err(Error::opening)?;
-            let device: Arc<dyn Device> = Arc::new(files);
+        let (disk, pager, tree, seq, id) = if let Some((device, create)) = backend {
             let pager = Pager::new(Some(device.clone()), options.cache_bytes);
             let (storage, tree) = if create {
                 (Storage::create(device, limits)?, Tree::default())

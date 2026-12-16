@@ -1,0 +1,180 @@
+//! The two UD qualification sizes are explicit release tests. Temporary
+//! databases live on the workspace filesystem and are removed on success.
+use alder::{Database, Durability, Error, MaintenanceOptions, Options, Scan, Stamp};
+use std::path::Path;
+use std::time::Instant;
+
+const BATCH: usize = 4096;
+const GROUP: [u8; 16] = [0x71; 16];
+
+// An ordered identifier stream. Both logical directions are presented in
+// key order, modelling an administrator consuming a sorted before/after set.
+fn pair(i: usize) -> ([u8; 32], [u8; 32]) {
+    let mut member = [0; 16];
+    member[..8].copy_from_slice(&(i as u64).to_be_bytes());
+    member[8..].copy_from_slice(&(i as u64).wrapping_mul(0x9e3779b97f4a7c15).to_be_bytes());
+    let mut a = [0; 32];
+    a[..16].copy_from_slice(&GROUP);
+    a[16..].copy_from_slice(&member);
+    let mut b = [0; 32];
+    b[..16].copy_from_slice(&member);
+    b[16..].copy_from_slice(&GROUP);
+    (a, b)
+}
+
+fn verify(db: &Database, n: usize, start: usize, note: &[u8]) {
+    let r = db.read_durable().unwrap();
+    for (i, name) in ["members", "groups"].into_iter().enumerate() {
+        let store = r.store(name).unwrap();
+        let mut rows = r.cursor(&store, Scan::all()).unwrap();
+        for expected in start..start + n {
+            let (k, v) = rows.next().unwrap().unwrap();
+            let pair = pair(expected);
+            assert_eq!(k, if i == 0 { pair.0 } else { pair.1 });
+            assert!(v.is_empty());
+        }
+        assert!(rows.next().is_none());
+    }
+    let journal = r.store("changes").unwrap();
+    let (key, body) = r.seek(&journal, Scan::all().reverse()).unwrap().unwrap();
+    assert_eq!(body, note);
+    assert_eq!(Stamp::decode(&key).unwrap().sequence(), r.sequence());
+}
+
+fn replace(db: &Database, n: usize, initial: bool) {
+    let held = db.read_durable().unwrap();
+    let position = held.durable_position().unwrap();
+    let members = held.store("members").unwrap();
+    let groups = held.store("groups").unwrap();
+    let journal = held.store("changes").unwrap();
+    let mut options = MaintenanceOptions::default();
+    options.expected = Some(position);
+    let mut tx = db.maintenance(options).unwrap();
+    let start = Instant::now();
+    let mut high = 0;
+    let mut charge = 0;
+    for i in 0..n {
+        if !initial {
+            let (a, b) = pair(i);
+            tx.remove(&members, a).unwrap();
+            tx.remove(&groups, b).unwrap();
+        }
+        let (a, b) = pair(if initial { i } else { n + i });
+        tx.put(&members, a, []).unwrap();
+        tx.put(&groups, b, []).unwrap();
+        if (i + 1).is_multiple_of(BATCH) || i + 1 == n {
+            charge = charge.max(tx.staged_bytes());
+            tx.stage().unwrap();
+            high = high.max(tx.scratch_bytes());
+            assert!(tx.contains_key(&members, a).unwrap());
+            assert!(tx.contains_key(&groups, b).unwrap());
+            assert!(!held.contains_key(&members, a).unwrap());
+            assert!(!held.contains_key(&groups, b).unwrap());
+            if !initial {
+                assert!(!tx.contains_key(&members, pair(i).0).unwrap());
+                assert!(held.contains_key(&members, pair(i).0).unwrap());
+            }
+        }
+    }
+    let message = if initial { "created" } else { "replaced" };
+    let ordinal = tx.append(&journal, message).unwrap();
+    assert!(matches!(tx.try_publish(), Err(Error::Busy)));
+    let count = tx.staged_edits();
+    assert_eq!(count, n as u64 * if initial { 2 } else { 4 } + 1);
+    drop(held);
+    let stamp = tx.try_publish().unwrap();
+    assert_eq!(stamp.sequence(), position.sequence() + 1);
+    assert_eq!(stamp.durability(), Durability::Durable);
+    let r = db.read_durable().unwrap();
+    let entries = r
+        .since(&journal, position)
+        .unwrap()
+        .collect::<alder::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        entries,
+        vec![(
+            stamp.stamp(ordinal).unwrap().encode().to_vec(),
+            message.as_bytes().to_vec()
+        )]
+    );
+    let stats = db.stats();
+    assert_eq!(stats.staging_bytes, 0);
+    eprintln!(
+        "{message} n={n} edits={count} elapsed_ms={} max_stage_charge={charge} max_live_scratch={high} data_bytes={} log_bytes={} live_pages={} cache={} bitmap={}",
+        start.elapsed().as_millis(),
+        stats.data_file_bytes,
+        stats.log_file_bytes,
+        stats.live_pages,
+        stats.cache_bytes,
+        stats.allocator_bytes
+    );
+}
+
+fn exercise(n: usize) {
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
+    std::fs::create_dir_all(&target).unwrap();
+    let dir = tempfile::tempdir_in(target).unwrap();
+    let path = dir.path().join("source");
+    let mut options = Options::default();
+    options.cache_bytes = 8 << 20;
+    options.dirty_bytes = 8 << 20;
+    options.staging_bytes = 8 << 20;
+    options.history_bytes = 8 << 20;
+    let db = options.create(&path).unwrap();
+    let mut tx = db.write().unwrap();
+    tx.create_store("members").unwrap();
+    tx.create_store("groups").unwrap();
+    tx.create_journal("changes").unwrap();
+    tx.commit().unwrap();
+    replace(&db, n, true);
+    verify(&db, n, 0, b"created");
+    replace(&db, n, false);
+    let cut = db.read_durable().unwrap().durable_position().unwrap();
+    drop(db);
+    let db = options.open(&path).unwrap();
+    verify(&db, n, n, b"replaced");
+    assert_eq!(db.read_durable().unwrap().durable_position().unwrap(), cut);
+    #[cfg(target_os = "linux")]
+    let copied = db.backup(dir.path().join("copy")).unwrap();
+    #[cfg(target_os = "linux")]
+    let instances = [db, copied];
+    #[cfg(not(target_os = "linux"))]
+    let instances = [db];
+    for db in instances {
+        let journal = db.store("changes").unwrap();
+        let boundary = db.read_durable().unwrap().durable_position().unwrap();
+        assert_eq!(boundary.sequence(), cut.sequence());
+        let mut tx = db.write().unwrap();
+        tx.append(&journal, "continued").unwrap();
+        let published = tx.commit().unwrap();
+        assert_eq!(published.sequence(), cut.sequence() + 1);
+        let r = db.read_durable().unwrap();
+        assert_eq!(
+            r.since(&journal, boundary)
+                .unwrap()
+                .collect::<alder::Result<Vec<_>>>()
+                .unwrap()
+                .len(),
+            1
+        );
+        verify(&db, n, n, b"continued");
+    }
+}
+
+#[test]
+fn bounded_batches() {
+    exercise(513)
+}
+
+#[test]
+#[ignore = "explicit large maintenance qualification"]
+fn edit_count_boundary() {
+    exercise(65_536)
+}
+
+#[test]
+#[ignore = "explicit million-member maintenance qualification"]
+fn one_million_members() {
+    exercise(1_000_000)
+}

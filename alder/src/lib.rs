@@ -4,6 +4,7 @@
 
 #![deny(unsafe_code)]
 
+mod backup;
 mod commit;
 mod device;
 mod engine;

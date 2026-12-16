@@ -188,7 +188,7 @@ impl ReadTransaction {
         f(&current.tree, &db.pager, history)
     }
 
-    fn chunk(&self, range: &Interval, chunk: Chunk) -> Result<Batch> {
+    pub(crate) fn chunk(&self, range: &Interval, chunk: Chunk) -> Result<Batch> {
         let own: Option<&Changes> = self
             .pending
             .as_ref()

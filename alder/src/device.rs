@@ -4,7 +4,7 @@
 //! byte format, anchors, identity or the log protocol. Its guarantees are:
 //!
 //! - **Names.** A database is a directory containing exactly the files
-//!   [`DATA_FILE_NAME`] and [`LOG_FILE_NAME`]. [`Files::create`] makes a new
+//!   [`DATA_FILE_NAME`] and [`LOG_FILE_NAME`]. `Files::create` makes a new
 //!   directory under an existing parent and both files, exclusively, and makes
 //!   those names durable before returning (on Unix). [`Files::open`] never
 //!   creates anything.
@@ -142,6 +142,26 @@ struct Opened {
 }
 
 impl Files {
+    /// On Linux build both files under a temporary name and publish the
+    /// populated directory without ever replacing a destination. A crash
+    /// before publication can leave a hidden staging directory.
+    pub(crate) fn build<T>(
+        path: &Path,
+        initialize: impl FnOnce(std::sync::Arc<dyn Device>) -> crate::Result<T>,
+    ) -> crate::Result<T> {
+        #[cfg(target_os = "linux")]
+        {
+            let (parent, name) = split_path(path)?;
+            sys::build(parent, name, initialize)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            initialize(std::sync::Arc::new(
+                Self::create(path).map_err(crate::Error::opening)?,
+            ))
+        }
+    }
+
     /// Creates a new database directory at `path` with empty data and log
     /// files, exclusively owned by the returned value.
     ///
@@ -150,6 +170,7 @@ impl Files {
     /// this returns. If a later step fails while this call still owns the new
     /// directory, it makes a best-effort attempt to remove what it created and
     /// returns the original error.
+    #[cfg(any(test, not(target_os = "linux")))]
     pub(crate) fn create(path: &Path) -> io::Result<Self> {
         let (parent, name) = split_path(path)?;
         Self::from_opened(sys::create(parent, name)?)
@@ -382,11 +403,65 @@ mod sys {
         )?))
     }
 
+    #[cfg(any(test, not(target_os = "linux")))]
     pub(super) fn create(parent: &Path, name: &OsStr) -> io::Result<Opened> {
         let parent = open_dir(parent)?;
-        rustix::fs::mkdirat(&parent, name, Mode::RWXU)?;
+        create_at(&parent, name)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn build<T>(
+        parent: &Path,
+        name: &OsStr,
+        initialize: impl FnOnce(std::sync::Arc<dyn super::Device>) -> crate::Result<T>,
+    ) -> crate::Result<T> {
+        use crate::Error;
+        use rustix::fs::{RenameFlags, renameat_with, statat};
+        use std::sync::Arc;
+
+        let parent = open_dir(parent)?;
+        match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Err(Error::AlreadyExists),
+            Err(rustix::io::Errno::NOENT) => (),
+            Err(e) => return Err(io::Error::from(e).into()),
+        }
+        let nonce = u128::from_le_bytes(crate::format::fresh_id()?);
+        let temp = format!(".alder-build-{nonce:032x}");
+        let temp = OsStr::new(&temp);
+        let files = Arc::new(super::Files::from_opened(create_at(&parent, temp)?)?);
+        let dir = files._directory.as_ref().unwrap();
+        let source = rustix::fs::fstat(dir).map_err(io::Error::from)?;
+        let made = initialize(files.clone());
+        let current = statat(&parent, temp, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+        if source.st_dev != current.st_dev || source.st_ino != current.st_ino {
+            return Err(Error::Io(io::Error::other("staging directory changed")));
+        }
+        let published = made.and_then(|value| {
+            renameat_with(&parent, temp, &parent, name, RenameFlags::NOREPLACE)
+                .map_err(|e| Error::opening(e.into()))?;
+            Ok(value)
+        });
+        match published {
+            Ok(value) => {
+                // A failed parent barrier cannot promise the final name
+                // survived. Never remove a potentially published database.
+                parent.sync_all().map_err(Error::Indeterminate)?;
+                Ok(value)
+            }
+            Err(e) => {
+                for f in [DATA_FILE_NAME, LOG_FILE_NAME] {
+                    let _ = rustix::fs::unlinkat(dir, f, AtFlags::empty());
+                }
+                let _ = rustix::fs::unlinkat(&parent, temp, AtFlags::REMOVEDIR);
+                Err(e)
+            }
+        }
+    }
+
+    fn create_at(parent: &File, name: &OsStr) -> io::Result<Opened> {
+        rustix::fs::mkdirat(parent, name, Mode::RWXU)?;
         let directory = File::from(rustix::fs::openat(
-            &parent,
+            parent,
             name,
             DIR_FLAGS | OFlags::NOFOLLOW,
             Mode::empty(),
@@ -396,7 +471,7 @@ mod sys {
         // this call fails with `WouldBlock` after trying to remove the
         // directory, which succeeds only while it is still empty.
         if let Err(error) = lock(&directory) {
-            let _ = rustix::fs::unlinkat(&parent, name, AtFlags::REMOVEDIR);
+            let _ = rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR);
             return Err(error);
         }
 
@@ -421,7 +496,7 @@ mod sys {
                 for file in created {
                     let _ = rustix::fs::unlinkat(&directory, file, AtFlags::empty());
                 }
-                let _ = rustix::fs::unlinkat(&parent, name, AtFlags::REMOVEDIR);
+                let _ = rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR);
                 Err(error)
             }
         }
