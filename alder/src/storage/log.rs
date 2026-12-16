@@ -70,6 +70,21 @@ impl Log {
             }));
         }
         let mut next = self.proof;
+        // Reserve the exact paired requirement first. Speculative growth
+        // of one file must not consume the other file's last available page.
+        for (file, old, minimum) in [
+            (FileId::Data, next.data_len, data),
+            (FileId::Log, next.log_len, log),
+        ] {
+            if minimum > old {
+                d.grow(file, minimum).map_err(|e| match e.kind() {
+                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+                        Error::Pressure("storage is full")
+                    }
+                    _ => Error::Io(e),
+                })?;
+            }
+        }
         next.data_len = grow(d, FileId::Data, next.data_len, data, limits.data)?;
         next.log_len = grow(d, FileId::Log, next.log_len, log, limits.log)?;
         if next != self.proof {

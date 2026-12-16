@@ -38,8 +38,8 @@
 //!   sync, or a failed grow that could not be rolled back) the instance is
 //!   poisoned: every later read, write, grow and sync fails. A retried sync can
 //!   falsely report success after the kernel has dropped the failed pages, so
-//!   the only safe continuation is to drop this instance and recover by
-//!   reopening.
+//!   stop and verify the storage outside this instance. Discard failed
+//!   cached data before recovery. Reopening alone is unsafe.
 //!
 //! Not qualified: network filesystems (lock semantics and `fallocate` vary),
 //! copy-on-write filesystems (a successful reservation does not guarantee a
@@ -183,7 +183,7 @@ impl Files {
     fn check_usable(&self) -> io::Result<()> {
         if self.failed.load(Ordering::Acquire) {
             return Err(io::Error::other(
-                "database files are unusable after an earlier I/O failure; reopen to recover",
+                "database stopped after I/O failure, verify storage and discard suspect cached data before recovery",
             ));
         }
         Ok(())

@@ -10,11 +10,13 @@ use crate::pager::Pager;
 use crate::tree::Tree;
 use crate::{Error, Result};
 use std::io;
+use std::sync::Arc;
 
 /// An allocation map for the private tree and a count of the original pages
 /// removed so far. Together with Storage::arena this covers exactly the union
 /// of both live roots without retaining a list of operations or changed keys.
 pub(crate) struct Private {
+    lease: Arc<()>,
     origin: Anchor,
     arena: Arena,
     removed: u64,
@@ -37,14 +39,17 @@ impl Private {
 impl Storage {
     /// Hold the exclusive maintenance lease until this value is committed or
     /// dropped. No other writer or outstanding private read may overlap stage.
-    pub(crate) fn begin_private(&self, extra_bytes: u64) -> Result<Private> {
+    pub(crate) fn begin_private(&mut self, extra_bytes: u64) -> Result<Private> {
         if self.stopped {
             return Err(Error::Stopped);
         }
-        if self.pending() {
+        if self.pending() || self.private.strong_count() != 0 {
             return Err(Error::Busy);
         }
+        let lease = Arc::new(());
+        self.private = Arc::downgrade(&lease);
         Ok(Private {
+            lease,
             origin: self.anchor,
             arena: self.arena.clone(),
             removed: 0,
@@ -57,7 +62,10 @@ impl Storage {
         if self.stopped {
             return Err(Error::Stopped);
         }
-        if work.origin != self.anchor || self.pending() {
+        if work.origin != self.anchor
+            || self.pending()
+            || !self.private.ptr_eq(&Arc::downgrade(&work.lease))
+        {
             return Err(Error::StaleHandle);
         }
         Ok(())
@@ -83,7 +91,13 @@ impl Storage {
         }
         let needed = work.origin.live + additional;
         let d = self.device.as_ref();
-        match self.log.ensure(d, self.limits, needed, 0) {
+        let mut limits = self.limits;
+        limits.data = limits.data.min(
+            (work.origin.live + work.extra_slots)
+                .saturating_mul(super::BLOCK)
+                .saturating_add(super::DATA_START),
+        );
+        match self.log.ensure(d, limits, needed, 0) {
             Ok(()) => (),
             Err(e @ Error::Pressure(_)) => return Err(e),
             Err(e) => {
@@ -112,6 +126,16 @@ impl Storage {
         self.check_origin(&work)?;
         if last <= self.seq() || last == u64::MAX {
             return Err(Error::Limit("maintenance sequence"));
+        }
+        if work.arena.live > self.anchor.live {
+            let needed = work.arena.live + work.tree().height();
+            self.log
+                .ensure(self.device.as_ref(), self.limits, needed, 0)
+                .inspect_err(|e| {
+                    if !matches!(e, Error::Pressure(_)) {
+                        self.stopped = true
+                    }
+                })?;
         }
         let tip = Tip {
             seq: last,
@@ -146,6 +170,7 @@ impl Storage {
         self.anchor = anchor;
         self.log.tip = tip;
         self.peak = anchor.live;
-        Ok(Tree::from_disk(anchor.root))
+        self.current = Tree::from_disk(anchor.root);
+        Ok(self.current.clone())
     }
 }

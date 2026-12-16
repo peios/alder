@@ -246,12 +246,27 @@ impl Tree {
         self.root.as_ref().map_or(0, |x| x.cost().0)
     }
 
+    pub(crate) fn height(&self) -> u64 {
+        self.root
+            .as_ref()
+            .map_or(0, |link| u64::from(link.height()))
+    }
+
     pub(crate) fn memory(&self) -> usize {
         self.root.as_ref().map_or(0, |x| x.cost().1)
     }
 
-    pub(crate) fn get_into(&self, src: &Pager, mut key: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+    pub(crate) fn get_into(&self, src: &Pager, key: &[u8], out: &mut Vec<u8>) -> Result<bool> {
         out.clear();
+        self.lookup(src, key, Some(out))
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        src: &Pager,
+        mut key: &[u8],
+        out: Option<&mut Vec<u8>>,
+    ) -> Result<bool> {
         let Some(mut link) = self.root.clone() else {
             return Ok(false);
         };
@@ -267,7 +282,9 @@ impl Tree {
                     key = &key[SEGMENT..];
                     continue;
                 }
-                leaf.load(i, src, out)?;
+                if let Some(out) = out {
+                    leaf.load(i, src, out)?;
+                }
                 return Ok(true);
             }
             let child = frame.child(frame.route(key))?;

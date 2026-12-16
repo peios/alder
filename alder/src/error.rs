@@ -25,12 +25,20 @@ pub enum Error {
     /// A managed store cannot be written through an ordinary handle.
     #[error("store is managed by another interface")]
     Managed,
-    /// Another process or database instance has the files open.
-    #[error("database is already open")]
+    /// Another instance owns the files or a conflicting maintenance or
+    /// transaction lease must finish first.
+    #[error("database is busy")]
     Busy,
     /// A configured or format limit prevents this operation.
     #[error("limit exceeded: {0}")]
     Limit(&'static str),
+    /// At least this many dirty bytes are needed to replay a single group.
+    /// A later group can require more.
+    #[error("recovery needs at least {required} bytes of dirty tree memory")]
+    RecoveryBudget {
+        /// Minimum charged tree size of the group that could not be replayed.
+        required: usize,
+    },
     /// A smaller transaction, releasing an old snapshot, or increasing a budget may help.
     #[error("resource pressure: {0}")]
     Pressure(&'static str),

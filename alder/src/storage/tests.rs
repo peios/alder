@@ -57,14 +57,12 @@ fn batch(n: u8) -> Changes {
 
 impl Trial {
     fn append(&mut self, changes: &Changes, last: u64, durable: bool) -> Result<()> {
-        let plan = self.tree.edit(&self.pager, changes)?;
-        self.disk.commit(&plan, changes, last, durable)?;
-        self.tree = plan.tree;
+        self.tree = self.disk.commit(&self.pager, changes, last, durable)?;
         Ok(())
     }
 
     fn seal(&mut self) -> Result<()> {
-        self.tree = self.disk.checkpoint(&self.tree)?;
+        self.tree = self.disk.checkpoint()?;
         Ok(())
     }
 
@@ -365,6 +363,130 @@ fn maintenance_pressure_preserves_the_original_and_private_view() {
     t.append(&batch(3), 3, true).unwrap();
     t.seal().unwrap();
     open(t.dev.image()).unwrap().check(3);
+}
+
+#[test]
+fn old_plans_cannot_be_submitted_across_commits_or_checkpoints() {
+    let mut t = open(initial_database()).unwrap();
+    let first = Changes::from([(key(8), Some(vec![9; 6020].into()))]);
+    let second = Changes::from([(key(9), Some(vec![8; 30].into()))]);
+    let obsolete = t.tree.edit(&t.pager, &second).unwrap();
+    t.append(&first, 2, true).unwrap();
+    t.seal().unwrap();
+    // The public storage submission accepts only logical edits. Holding
+    // an obsolete physical plan cannot cause it to be logged or installed.
+    drop(obsolete);
+    t.append(&second, 3, true).unwrap();
+    t.seal().unwrap();
+    let t = open(t.dev.image()).unwrap();
+    assert_eq!(t.tree.get(&t.pager, &key(8)).unwrap(), Some(vec![9; 6020]));
+    assert_eq!(t.tree.get(&t.pager, &key(9)).unwrap(), Some(vec![8; 30]));
+}
+
+#[test]
+fn overlapping_private_writers_cannot_obtain_the_same_free_slots() {
+    let image = initial_database();
+    let mut a = open(image.clone()).unwrap();
+    let mut b = open(image).unwrap();
+    let mut first = a.disk.begin_private(16 * BLOCK).unwrap();
+    assert!(matches!(a.disk.begin_private(16 * BLOCK), Err(Error::Busy)));
+    assert!(matches!(a.append(&batch(2), 2, true), Err(Error::Busy)));
+    assert!(matches!(a.seal(), Err(Error::Busy)));
+    assert!(matches!(
+        b.disk.stage(&mut first, &b.pager, &batch(2)),
+        Err(Error::StaleHandle)
+    ));
+    a.disk.stage(&mut first, &a.pager, &batch(2)).unwrap();
+    drop(first);
+    let mut second = a.disk.begin_private(16 * BLOCK).unwrap();
+    a.disk.stage(&mut second, &a.pager, &batch(3)).unwrap();
+    a.tree = a.disk.finish_private(second, 3).unwrap();
+    open(a.dev.image()).unwrap().check(3);
+}
+
+#[test]
+fn previous_replay_cut_cannot_make_one_group_exceed_its_old_budget() {
+    let mut t = open(empty()).unwrap();
+    let mut updates = batch(1);
+    let dirty = t.tree.edit(&t.pager, &updates).unwrap().tree.memory();
+    t.disk.limits.dirty = dirty;
+    t.append(&updates, 1, true).unwrap();
+    let continuation = t.disk.log.tip;
+    let after_first = t.tree.clone();
+    updates = batch(3);
+    t.append(&updates, 3, true).unwrap();
+    let mut original = open(empty()).unwrap();
+    original.append(&batch(1), 1, true).unwrap();
+    original.seal().unwrap();
+    assert!(
+        original
+            .disk
+            .dirty_cost(&original.tree.edit(&original.pager, &updates).unwrap())
+            > dirty
+    );
+    // Simulate a restart that has established the intermediate anchor,
+    // retaining the still-verified suffix, then fails immediately.
+    let dev = FaultDevice::new(t.dev.image());
+    let mut storage = t.disk;
+    storage.device = Arc::new(dev.clone());
+    storage.log.tip = continuation;
+    storage.seal(&after_first, false).unwrap();
+    let too_small = FaultDevice::new(dev.image());
+    assert!(
+        matches!(start(too_small,Limits{dirty:dirty-1,..LIMITS}), Err(Error::RecoveryBudget{required}) if required==dirty)
+    );
+    start(dev, Limits { dirty, ..LIMITS }).unwrap().check(3);
+}
+
+#[test]
+fn bounded_durable_growth_leaves_space_for_a_delete() {
+    let d = FaultDevice::new(empty());
+    let mut t = start(
+        d,
+        Limits {
+            data: DATA_START + 2 * BLOCK,
+            ..LIMITS
+        },
+    )
+    .unwrap();
+    let inserts = Changes::from([
+        (key(7), Some(vec![0; 20].into())),
+        (key(8), Some(vec![1; 30].into())),
+    ]);
+    t.append(&inserts, 1, true).unwrap();
+    t.seal().unwrap();
+    let delete = Changes::from([(key(7), None)]);
+    t.append(&delete, 2, true).unwrap();
+    t.seal().unwrap();
+    let after = open(t.dev.image()).unwrap();
+    assert_eq!(after.tree.get(&after.pager, &key(7)).unwrap(), None);
+    assert_eq!(
+        after.tree.get(&after.pager, &key(8)).unwrap(),
+        Some(vec![1; 30])
+    );
+}
+
+#[test]
+fn exact_paired_growth_precedes_speculation_and_invalid_sequences_do_no_io() {
+    for budget in 3..=17 {
+        let mut t = open(empty()).unwrap();
+        let change = Changes::from([(key(7), Some(vec![0; 20].into()))]);
+        t.dev.set_capacity(DATA_START + LOG_START + budget * BLOCK);
+        let start = t.dev.position();
+        assert!(matches!(t.append(&change, 0, true), Err(Error::Limit(_))));
+        assert!(matches!(
+            t.append(&change, u64::MAX, true),
+            Err(Error::Limit(_))
+        ));
+        assert_eq!(start, t.dev.position());
+        t.append(&change, 1, true).unwrap();
+        t.seal().unwrap();
+        let recovered = open(t.dev.image()).unwrap();
+        assert_eq!(
+            recovered.tree.get(&recovered.pager, &key(7)).unwrap(),
+            Some(vec![0; 20])
+        );
+    }
 }
 
 #[test]

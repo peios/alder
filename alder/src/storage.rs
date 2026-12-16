@@ -1,6 +1,7 @@
 //! Single ordered disk publisher. Read calls only need Pager. The publisher
-//! must exclude all old physical readers before starting its next checkpoint.
-//! Logical snapshots survive the rebind via the transaction history.
+//! must drain prior physical readers before its next checkpoint or private
+//! stage. Ordinary checkpoints retain logical snapshots through history.
+//! A maintenance switch instead requires every old snapshot to finish first.
 //!
 //! The data file contains two anchors and immutable blocks. The log file
 //! contains two alternating length/flush witnesses and complete redo frames.
@@ -21,7 +22,7 @@ use crate::format::{BLOCK_SIZE, Changes, Id, fresh_id};
 use crate::pager::Pager;
 use crate::tree::{Plan, Tree};
 use crate::{Error, Result, redo};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 const BLOCK: u64 = BLOCK_SIZE as u64;
 pub(crate) const DATA_START: u64 = 2 * BLOCK;
@@ -54,6 +55,8 @@ pub(crate) struct Storage {
     device: Arc<dyn Device>,
     limits: Limits,
     anchor: Anchor,
+    current: Tree,
+    private: Weak<()>,
     log: Log,
     arena: Arena,
     retired: Vec<u64>,
@@ -98,6 +101,8 @@ impl Storage {
             device,
             limits,
             anchor,
+            current: Tree::default(),
+            private: Weak::new(),
             log: Log::new(proof, 1, tip),
             arena: Arena::default(),
             retired: Vec::new(),
@@ -141,6 +146,8 @@ impl Storage {
             device,
             limits,
             anchor,
+            current: Tree::default(),
+            private: Weak::new(),
             log,
             arena,
             retired: Vec::new(),
@@ -158,10 +165,14 @@ impl Storage {
                 tree = storage.seal(&tree, false)?;
                 plan = tree.edit(pager, &changes)?;
             }
-            if storage.dirty_cost(&plan) > limits.dirty {
-                return Err(Error::Limit(
-                    "one replay group exceeds the dirty memory budget",
-                ));
+            // A more recent recovery checkpoint turns some former dirty
+            // pages into charged retirements. The retirement vector for
+            // this one group is replay scratch, independent of the tree
+            // budget under which the group was originally accepted.
+            if plan.tree.memory() > limits.dirty {
+                return Err(Error::RecoveryBudget {
+                    required: plan.tree.memory(),
+                });
             }
             let (required, live) = storage.requirements(&plan)?;
             if required > storage.log.slots() {
@@ -176,6 +187,7 @@ impl Storage {
             // Even where the first frame was torn, never reuse its seed.
             tree = storage.seal(&tree, true)?;
         }
+        storage.current = tree.clone();
         Ok((storage, tree))
     }
 
@@ -203,8 +215,8 @@ impl Storage {
     pub(crate) fn overhead(&self) -> usize {
         self.arena.bytes() + 8 * self.retired.capacity()
     }
-    pub(crate) fn live(&self, tree: &Tree) -> u64 {
-        self.anchor.live - self.retired.len() as u64 + tree.dirty_count()
+    pub(crate) fn live(&self) -> u64 {
+        self.anchor.live - self.retired.len() as u64 + self.current.dirty_count()
     }
 
     fn dirty_cost(&self, plan: &Plan) -> usize {
@@ -231,19 +243,40 @@ impl Storage {
 
     pub(crate) fn commit(
         &mut self,
-        plan: &Plan,
+        pager: &Pager,
         changes: &Changes,
         last: u64,
         durable: bool,
-    ) -> Result<()> {
+    ) -> Result<Tree> {
         if self.stopped {
             return Err(Error::Stopped);
         }
-        if self.dirty_cost(plan) > self.limits.dirty {
-            return Err(Error::Pressure("dirty memory budget"));
+        if self.private.strong_count() != 0 {
+            return Err(Error::Busy);
+        }
+        if last <= self.seq() || last == u64::MAX {
+            return Err(Error::Limit("commit sequence"));
         }
         let bytes = redo::encoded_len(changes)? as u64;
-        let (slots, live) = self.requirements(plan)?;
+        if bytes > self.limits.log - LOG_START {
+            return Err(Error::Limit("frame exceeds log capacity"));
+        }
+        // One plan, from the exact current physical root, in exactly the
+        // grouping the replay engine will see. Never accept a caller's plan.
+        let plan = self.current.edit(pager, changes)?;
+        if self.dirty_cost(&plan) > self.limits.dirty {
+            return Err(if self.pending() {
+                Error::Pressure("dirty memory budget")
+            } else {
+                Error::Limit("dirty memory budget")
+            });
+        }
+        let (mut slots, live) = self.requirements(&plan)?;
+        if live > self.live() {
+            // Keep space for a later copy of one route even if the host
+            // cannot grow the file again. This is independent of replay.
+            slots = slots.max(live + plan.tree.height());
+        }
         self.retired
             .try_reserve(plan.retired.len())
             .map_err(|_| Error::Pressure("retired slots"))?;
@@ -266,8 +299,9 @@ impl Storage {
             return Err(e);
         }
         self.peak = self.peak.max(live);
-        self.retired.extend_from_slice(&plan.retired);
-        Ok(())
+        self.retired.extend(plan.retired);
+        self.current = plan.tree;
+        Ok(self.current.clone())
     }
 
     pub(crate) fn sync(&mut self) -> Result<()> {
@@ -281,18 +315,23 @@ impl Storage {
 
     /// The caller must publish the returned disk tree in place of all
     /// current references before allowing another storage operation.
-    pub(crate) fn checkpoint(&mut self, tree: &Tree) -> Result<Tree> {
+    pub(crate) fn checkpoint(&mut self) -> Result<Tree> {
         if self.stopped {
             return Err(Error::Stopped);
         }
-        if !self.pending() {
-            return Ok(tree.clone());
+        if self.private.strong_count() != 0 {
+            return Err(Error::Busy);
         }
-        self.seal(tree, true).inspect_err(|_| self.stopped = true)
+        if self.pending() {
+            self.current = self
+                .seal(&self.current.clone(), true)
+                .inspect_err(|_| self.stopped = true)?;
+        }
+        Ok(self.current.clone())
     }
 
     fn seal(&mut self, tree: &Tree, reset: bool) -> Result<Tree> {
-        let live = self.live(tree);
+        let live = self.anchor.live - self.retired.len() as u64 + tree.dirty_count();
         let tip = if reset {
             Tip {
                 seq: self.seq(),
