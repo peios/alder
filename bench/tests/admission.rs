@@ -55,6 +55,51 @@ fn initialized() -> Arc<Readers> {
     slots
 }
 
+/// A registration arriving during a tight commit either sees the released
+/// root itself, or joins the current publisher's finite list. A panic can
+/// disconnect that list without acquiring publication access. Model the
+/// queue lock, the recheck under it and the single reply slot explicitly.
+#[test]
+fn a_paused_registration_cannot_miss_its_handoff() {
+    use loom::sync::Mutex;
+    for panic in [false, true] {
+        loom::model(move || {
+            let paused = Arc::new(RwLock::new(true));
+            let queue = Arc::new(Mutex::new((false, false))); // stopped, registered
+            let replies = Arc::new(atomic::AtomicUsize::new(0));
+            let reader = {
+                let (paused, queue, replies) = (paused.clone(), queue.clone(), replies.clone());
+                thread::spawn(move || {
+                    let view = paused.read().unwrap();
+                    if *view {
+                        let mut line = queue.lock().unwrap();
+                        if !line.0 {
+                            line.1 = true;
+                            return;
+                        }
+                    }
+                    replies.fetch_add(1, atomic::Ordering::Relaxed);
+                })
+            };
+            if !panic {
+                *paused.write().unwrap() = false;
+            }
+            let arrived = {
+                let mut line = queue.lock().unwrap();
+                line.0 = panic;
+                std::mem::take(&mut line.1)
+            };
+            if arrived {
+                assert!(panic || !*paused.read().unwrap());
+                replies.fetch_add(1, atomic::Ordering::Relaxed);
+            }
+            reader.join().unwrap();
+            assert!(!queue.lock().unwrap().1);
+            assert_eq!(replies.load(atomic::Ordering::Relaxed), 1);
+        });
+    }
+}
+
 // Model a single stripe of Pager's physical read pins. The same stripe
 // must be safe after a wrap back to bank 0. The old checkpoint's slots
 // may be reused once the publisher has drained its bank. A reader never

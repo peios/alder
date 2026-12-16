@@ -55,7 +55,8 @@ pub(crate) struct Inner {
 
 /// Snapshot admission, physical pin acquisition and history share this barrier.
 /// Lock order is writer -> visible -> registry. There are no database locks
-/// across user code. The queue lock is only for electing and handing off.
+/// across user code. The queue lock is innermost and is never held while
+/// acquiring publication access, registering a view or doing I/O.
 pub(crate) struct Published {
     disk: Option<Box<DiskUsage>>,
     pub(crate) bank: usize,
@@ -155,17 +156,15 @@ impl Inner {
         if durable && !self.persistent {
             return Err(Error::MemoryOnly);
         }
-        let view = loop {
-            let view = self.visible.read().map_err(|_| Error::Stopped)?;
-            self.check()?;
-            if !view.admission_paused {
-                break view;
-            }
+        let view = self.visible.read().map_err(|_| Error::Stopped)?;
+        self.check()?;
+        if view.admission_paused {
             // A tight history reservation covers only pre-existing views.
-            // Wait for its owning publisher without holding any other lock.
+            // This publisher will register us before handing off the queue.
+            let rx = self.queue.defer_view(self, writer, durable)?;
             drop(view);
-            drop(self.lock_writer()?);
-        };
+            return rx.recv().unwrap_or(Err(Error::Stopped));
+        }
         let seq = if durable { view.durable } else { view.seq };
         let lease = Lease::acquire(self, seq, writer)?;
         Ok(self.registered_view(&view, lease, writer, durable))

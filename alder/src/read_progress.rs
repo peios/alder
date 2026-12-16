@@ -108,10 +108,10 @@ impl Device for Trap {
         self.inner.recover_length(f, t)
     }
     fn sync(&self, f: FileId) -> io::Result<()> {
-        assert!(!PANIC_SYNC.replace(false), "injected publisher panic");
         if f == FileId::Log && HOLD_SYNC.replace(false) {
             self.hold(0);
         }
+        assert!(!PANIC_SYNC.replace(false), "injected publisher panic");
         self.inner.sync(f)
     }
 }
@@ -291,6 +291,65 @@ fn a_tight_history_reservation_only_pauses_new_views() {
         assert_eq!(stats.sequence + 1, receipt.sequence());
         assert_eq!(stats.active_writers, 1);
     });
+}
+
+#[test]
+fn tight_publication_admits_waiters_before_the_next_leader() {
+    for panic in [false, true] {
+        let (db, dev, s, _) = fixture(Options {
+            history_bytes: 4096,
+            group_size: 1,
+            ..cached()
+        });
+        let mut next = db.write().unwrap();
+        next.put(&s, key(1201), b"next").unwrap();
+        let mut tx = db.write().unwrap();
+        tx.put(&s, key(1200), big(1)).unwrap();
+        let base = tx.commit().unwrap().sequence();
+        let mut tx = db.write().unwrap();
+        tx.put(&s, key(1200), b"first").unwrap();
+        let db = &db;
+        scope(|sc| {
+            let (entered, release) = dev.episode();
+            let current = bg(sc, move || {
+                HOLD_SYNC.set(true);
+                PANIC_SYNC.set(panic);
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.commit()))
+            });
+            within(&entered, SAFETY, "paused commit").unwrap();
+            let later = bg(sc, move || next.commit());
+            let readers = [
+                bg(sc, || db.read().map(|v| v.sequence())),
+                bg(sc, || db.read_durable().map(|v| v.sequence())),
+                bg(sc, || db.write().map(|v| v.sequence())),
+            ];
+            let deadline = Instant::now() + SAFETY;
+            while db.inner.queue.waiting_views() < 3 || db.stats().queued_writers == 0 {
+                assert!(Instant::now() < deadline, "callers failed to queue");
+                std::thread::yield_now();
+            }
+            drop(release);
+            let first = within(&current, SAFETY, "first writer").unwrap();
+            let second = within(&later, SAFETY, "queued writer").unwrap();
+            for rx in readers {
+                let result = within(&rx, SAFETY, "queued view").unwrap();
+                if panic {
+                    assert!(matches!(result, Err(Error::Stopped)));
+                } else {
+                    assert_eq!(result.unwrap(), base + 1);
+                }
+            }
+            if panic {
+                assert!(first.is_err());
+                assert!(matches!(second, Err(Error::Indeterminate(_))));
+                assert!(db.stats().stopped);
+            } else {
+                assert_eq!(first.unwrap().unwrap().sequence(), base + 1);
+                assert_eq!(second.unwrap().sequence(), base + 2);
+            }
+            assert_eq!(db.inner.queue.waiting_views(), 0);
+        });
+    }
 }
 
 #[test]

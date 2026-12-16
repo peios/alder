@@ -22,6 +22,37 @@ use std::time::{Duration, Instant};
 pub(crate) struct Queue(Mutex<Line>);
 
 impl Queue {
+    /// Called under shared publication access when the publisher has
+    /// closed admission. It cannot reopen admission before we enqueue.
+    pub(crate) fn defer_view(
+        &self,
+        db: &Inner,
+        writer: bool,
+        durable: bool,
+    ) -> Result<std::sync::mpsc::Receiver<Result<ReadTransaction>>> {
+        let mut line = self.0.lock().map_err(|_| Error::Stopped)?;
+        // A panicking publisher can disconnect the line while this
+        // caller is waiting for it. Never enqueue after that disconnect.
+        db.check()?;
+        debug_assert!(line.active);
+        let limit = db.options.max_views;
+        if line.views.len() >= limit {
+            return Err(Error::Pressure(Pressure::Views { limit }));
+        }
+        let (reply, rx) = sync_channel(1);
+        line.views.push(Arrival {
+            writer,
+            durable,
+            reply,
+        });
+        Ok(rx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_views(&self) -> usize {
+        self.0.lock().unwrap().views.len()
+    }
+
     pub(crate) fn status(&self) -> (bool, usize, Option<Duration>) {
         let q = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let wait = q
@@ -33,10 +64,17 @@ impl Queue {
     }
 }
 
+struct Arrival {
+    writer: bool,
+    durable: bool,
+    reply: SyncSender<Result<ReadTransaction>>,
+}
+
 #[derive(Default)]
 struct Line {
     active: bool,
     ready: VecDeque<(Request, SyncSender<Reply>)>,
+    views: Vec<Arrival>,
     conflicts: u64,
     backoff: u8,
 }
@@ -114,6 +152,7 @@ impl Drop for Turn<'_> {
         if std::thread::panicking() {
             self.0.stop();
             q.ready.clear();
+            q.views.clear();
         }
         while let Some((next, reply)) = q.ready.pop_front() {
             if reply.send(Reply::Lead(Box::new(next))).is_ok() {
@@ -354,7 +393,17 @@ impl Inner {
             }
         }
         match self.lock_writer() {
-            Ok(mut writer) => self.process(&mut jobs, &mut writer),
+            Ok(mut writer) => {
+                self.process(&mut jobs, &mut writer);
+                // Admission has reopened. Serve the finite set of callers
+                // paused by this turn before the next publisher takes over.
+                // Never hold the queue or require a receiver to be scheduled
+                // while registering a view. Each channel has one free slot.
+                let arrivals = std::mem::take(&mut self.queue.0.lock().unwrap().views);
+                for a in arrivals {
+                    let _ = a.reply.send(self.snapshot(a.writer, a.durable));
+                }
+            }
             Err(_) => {
                 for job in &mut jobs {
                     job.result = Some(Err(Error::Stopped));
