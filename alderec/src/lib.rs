@@ -14,6 +14,7 @@ mod error;
 mod join;
 mod key;
 mod layout;
+mod migrate;
 mod query;
 
 pub use alder::Scan;
