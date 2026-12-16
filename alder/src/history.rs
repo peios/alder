@@ -37,6 +37,9 @@ pub(crate) struct History {
     bytes: usize,
     versions: usize,
     last: Option<u64>,
+    // Only views before the latest retained group can read a preimage.
+    // Repeated refusals with the same readers need no second full walk.
+    pruned_for: Vec<u64>,
 }
 
 type Versions = VecDeque<(u64, Option<Bytes>)>;
@@ -191,6 +194,7 @@ impl History {
             group.push(key);
         }
         if !group.is_empty() {
+            self.pruned_for.clear();
             self.bytes += GROUP_COST;
             self.groups.insert(end, group);
         }
@@ -238,11 +242,17 @@ impl History {
     /// Drop every version that no view in `protected` reads. A version is
     /// read by the views from its predecessor's end up to before its own.
     pub(crate) fn prune(&mut self, protected: &BTreeSet<u64>) {
-        if protected.is_empty() {
+        let Some((&end, _)) = self.groups.last_key_value() else {
+            return;
+        };
+        if protected.first().is_none_or(|&s| s >= end) {
             *self = Self {
                 last: self.last,
                 ..Self::default()
             };
+            return;
+        }
+        if self.pruned_for.iter().eq(protected.range(..end)) {
             return;
         }
         let mut groups = BTreeMap::<u64, Vec<Bytes>>::new();
@@ -271,6 +281,10 @@ impl History {
         self.bytes = bytes + groups.len() * GROUP_COST;
         self.versions = count;
         self.groups = groups;
+        self.pruned_for.clear();
+        if let Some((&end, _)) = self.groups.last_key_value() {
+            self.pruned_for.extend(protected.range(..end).copied());
+        }
     }
 
     /// Forget all history.
@@ -282,6 +296,31 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_prunes_ignore_newer_views_but_react_to_new_writes_and_releases() {
+        let mut history = History::default();
+        let key = Bytes::from(&b"key"[..]);
+        let publish = |h: &mut History, s, value: &[u8]| {
+            h.publish(
+                Some(s),
+                s + 1,
+                Changes::from([(key.clone(), Some(value.into()))]),
+            );
+        };
+        publish(&mut history, 1, b"old");
+        history.prune(&BTreeSet::from([1, 2]));
+        let ptr = history.groups[&2].as_ptr();
+        history.prune(&BTreeSet::from([1, 2, 4]));
+        assert_eq!(history.groups[&2].as_ptr(), ptr);
+        publish(&mut history, 2, b"new");
+        history.prune(&BTreeSet::from([1, 3]));
+        assert_eq!(history.versions(), 1);
+        assert_eq!(history.before(1, &key), Some(Some(b"old".as_slice())));
+        history.prune(&BTreeSet::from([2, 3]));
+        assert_eq!(history.versions(), 0);
+        assert_eq!(history.bytes(), 0);
+    }
     use std::ops::Bound;
     use std::sync::Arc;
 
