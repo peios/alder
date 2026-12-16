@@ -1,0 +1,134 @@
+use crate::format::{MAX_EDITS, MAX_GROUP};
+use crate::storage::Limits;
+use crate::{Database, Error, Result};
+use std::path::Path;
+use std::time::Duration;
+
+/// What a successful commit must have reached before it returns.
+///
+/// A stronger guarantee can cover weaker requests in the same group. A later
+/// durable commit also covers earlier weak commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Durability {
+    /// Visible to callers. No survival guarantee. The only mode in memory.
+    Volatile,
+    /// Accepted by the host operating system. An ordinary process crash
+    /// preserves it on a qualified host. A host crash may lose it.
+    Process,
+    /// Also covered by the storage barriers for the complete prefix.
+    #[default]
+    Durable,
+}
+
+/// Conflict policy for all writers in one open instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Isolation {
+    /// Check all observed keys and intervals, including gaps, and write targets.
+    /// Accepted transactions behave as if executed one at a time.
+    #[default]
+    Serializable,
+    /// Only overlapping writes and catalog changes conflict. Two transactions
+    /// may both act on stale facts when their writes are disjoint.
+    Snapshot,
+}
+
+/// Per-opening host controls. File and memory sizes are in bytes.
+///
+/// Memory budgets bound charged data structures. They exclude temporary
+/// working space, allocator overhead and buffers returned to the application.
+/// An in-memory database keeps its entire tree in the dirty budget.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Options {
+    /// Capacity of the clean page cache. Zero disables caching.
+    pub cache_bytes: usize,
+    /// Budget for the current tree's resident dirty pages and retirement log.
+    pub dirty_bytes: usize,
+    /// Budget for overwritten values needed by snapshots and conflict checks.
+    pub history_bytes: usize,
+    /// Combined charge for private transaction data and observations.
+    pub staging_bytes: usize,
+    /// Per-transaction charge for data and observations.
+    pub transaction_bytes: usize,
+    /// Maximum outstanding transactions, including queued writers.
+    pub max_views: usize,
+    /// Optional maximum lifetime of ordinary views. Expiration is cooperative.
+    pub view_lifetime: Option<Duration>,
+    /// Maximum edits and unresolved appends in one ordinary transaction.
+    pub max_edits: usize,
+    /// Upper bound on ready transactions sharing one publication.
+    pub group_size: usize,
+    /// Target staging charge per group. A single larger legal transaction can run alone.
+    pub group_bytes: usize,
+    /// Total data-file cap including the two 4096-byte headers.
+    pub data_file_bytes: u64,
+    /// Total log-file cap including the two 4096-byte headers.
+    pub log_file_bytes: u64,
+    /// Conflict policy. Keep the default when depending on predicate checks.
+    pub isolation: Isolation,
+    /// Default for persistent writes. Memory transactions always default to volatile.
+    pub durability: Durability,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            cache_bytes: 64 << 20,
+            dirty_bytes: 64 << 20,
+            history_bytes: 32 << 20,
+            staging_bytes: 128 << 20,
+            transaction_bytes: 64 << 20,
+            max_views: 8192,
+            view_lifetime: None,
+            max_edits: MAX_EDITS,
+            group_size: 128,
+            group_bytes: 4 << 20,
+            data_file_bytes: (i64::MAX as u64) & !4095,
+            log_file_bytes: 256 << 20,
+            isolation: Isolation::Serializable,
+            durability: Durability::Durable,
+        }
+    }
+}
+
+impl Options {
+    /// Start an empty memory-only database.
+    pub fn memory(&self) -> Result<Database> {
+        Database::start(self.clone(), None)
+    }
+
+    /// Create a database in a new directory. The parent must already exist.
+    pub fn create(&self, path: impl AsRef<Path>) -> Result<Database> {
+        Database::start(self.clone(), Some((path.as_ref(), true)))
+    }
+
+    /// Open an existing database exclusively. This includes crash recovery.
+    pub fn open(&self, path: impl AsRef<Path>) -> Result<Database> {
+        Database::start(self.clone(), Some((path.as_ref(), false)))
+    }
+
+    pub(crate) fn limits(&self) -> Result<Limits> {
+        if self.max_views == 0
+            || self.group_size == 0
+            || self.group_bytes == 0
+            || self.max_edits == 0
+            || self.max_edits > MAX_EDITS
+            || self.staging_bytes == 0
+            || self.transaction_bytes == 0
+            || self.dirty_bytes == 0
+        {
+            return Err(Error::Invalid("invalid transaction or memory limits"));
+        }
+        let limits = Limits {
+            data: self.data_file_bytes,
+            log: self.log_file_bytes,
+            dirty: self.dirty_bytes,
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+
+    pub(crate) fn batch_bytes(&self) -> usize {
+        self.group_bytes.min(MAX_GROUP)
+    }
+}

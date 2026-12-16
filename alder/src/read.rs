@@ -1,0 +1,314 @@
+use crate::format::{Bytes, Changes};
+use crate::history::History;
+use crate::lease::Lease;
+use crate::merge::{self, Batch};
+use crate::pager::Pager;
+use crate::pending::Pending;
+use crate::range::Interval;
+use crate::store::Catalog;
+use crate::tree::{Chunk, Tree};
+use crate::{DatabaseId, Error, Position, Result, Scan, Store, StoreKind};
+use std::sync::Arc;
+
+/// A key and its value, both owned by the caller.
+pub type Row = (Vec<u8>, Vec<u8>);
+
+/// A stable snapshot across all stores. Writers use this same read interface
+/// with their pending edits layered on top. Cursors borrow their transaction.
+#[must_use = "a read transaction protects its snapshot until dropped or expired"]
+pub struct ReadTransaction {
+    pub(crate) lease: Lease,
+    pub(crate) seq: u64,
+    pub(crate) stable: bool,
+    pub(crate) catalog: Arc<Catalog>,
+    pub(crate) catalog_epoch: u64,
+    pub(crate) pending: Option<Box<Pending>>,
+    pub(crate) private: Option<Tree>,
+    pub(crate) closed: bool,
+}
+
+impl ReadTransaction {
+    /// Identity of this database.
+    pub fn database_id(&self) -> DatabaseId {
+        self.lease.db.id
+    }
+    /// The last sequence included in the original snapshot, before private edits.
+    pub fn sequence(&self) -> u64 {
+        self.seq
+    }
+
+    /// A position suitable for restarting a durable export. Only present on
+    /// a committed read snapshot known to be durable at registration.
+    pub fn durable_position(&self) -> Option<Position> {
+        self.stable.then_some(Position {
+            database: self.database_id(),
+            sequence: self.seq,
+        })
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.closed {
+            return Err(Error::Invalid("closed transaction"));
+        }
+        self.lease.check()
+    }
+
+    /// Get a byte store or journal by name at this snapshot.
+    pub fn store(&self, name: &str) -> Result<Store> {
+        self.check()?;
+        self.catalog.get(name, None)
+    }
+
+    /// Open a store belonging to an extension. This deliberate escape hatch
+    /// is a format guard for cooperating libraries, not an access check.
+    pub fn managed_store(&self, name: &str, owner: &str) -> Result<Store> {
+        self.check()?;
+        self.catalog.get(name, Some(owner))
+    }
+
+    /// Names and roles of all stores, sorted by name.
+    pub fn stores(&self) -> Result<impl Iterator<Item = (&str, StoreKind)>> {
+        self.check()?;
+        Ok(self.catalog.list())
+    }
+
+    pub(crate) fn checked_key(&self, store: &Store, key: &[u8]) -> Result<Bytes> {
+        self.check()?;
+        self.catalog.check(store)?;
+        store.key(key)
+    }
+
+    /// Read an exact key. A present zero-length value differs from absence.
+    pub fn get(&self, store: &Store, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>> {
+        let mut value = Vec::new();
+        Ok(self.get_into(store, key, &mut value)?.then_some(value))
+    }
+
+    /// Read a key into caller-provided storage. Clears the vector on absence.
+    pub fn get_into(
+        &self,
+        store: &Store,
+        key: impl AsRef<[u8]>,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        self.lookup(store, key.as_ref(), Some(out))
+    }
+
+    /// Test presence without copying a value or reading overflow data.
+    pub fn contains_key(&self, store: &Store, key: impl AsRef<[u8]>) -> Result<bool> {
+        self.lookup(store, key.as_ref(), None)
+    }
+
+    /// Look up keys in input order, retaining duplicates and misses.
+    pub fn get_many<I, K>(&self, store: &Store, keys: I) -> Result<Vec<Option<Vec<u8>>>>
+    where
+        I: IntoIterator<Item = K>,
+        K: AsRef<[u8]>,
+    {
+        self.check()?;
+        self.catalog.check(store)?;
+        keys.into_iter().map(|k| self.get(store, k)).collect()
+    }
+
+    fn lookup(&self, store: &Store, key: &[u8], mut out: Option<&mut Vec<u8>>) -> Result<bool> {
+        if let Some(buf) = &mut out {
+            buf.clear()
+        }
+        let key = self.checked_key(store, key)?;
+        if let Some(p) = &self.pending {
+            if let Some(value) = p.changes.get(&key) {
+                return Ok(copy(value.as_deref(), out));
+            }
+            p.observe(&key)?;
+        }
+        self.with_tree(|tree, pager, history| {
+            if let Some(old) = history.and_then(|h| h.before(self.seq, &key)) {
+                return Ok(copy(old, out));
+            }
+            tree.lookup(pager, &key, out)
+        })
+    }
+
+    /// Return the first pair in the requested direction, respecting a zero limit.
+    pub fn seek(&self, store: &Store, mut scan: Scan) -> Result<Option<Row>> {
+        scan.limit = Some(scan.limit.unwrap_or(1).min(1));
+        self.cursor(store, scan)?.next().transpose()
+    }
+
+    /// Stream pairs in a bounded, restartable cursor. The database holds no
+    /// page latch or borrowed frame while the application processes a row.
+    pub fn cursor(&self, store: &Store, scan: Scan) -> Result<Cursor<'_>> {
+        Cursor::new(self, store, scan, false)
+    }
+
+    /// Stream only keys. Overflow values are skipped.
+    pub fn key_cursor(&self, store: &Store, scan: Scan) -> Result<KeyCursor<'_>> {
+        Ok(KeyCursor(Cursor::new(self, store, scan, true)?))
+    }
+
+    /// Collect the selected pairs. Use [Self::cursor] for a large result.
+    pub fn scan(&self, store: &Store, scan: Scan) -> Result<Vec<Row>> {
+        self.cursor(store, scan)?.collect()
+    }
+
+    /// Collect only the keys. Use [Self::key_cursor] for a large result.
+    pub fn keys(&self, store: &Store, scan: Scan) -> Result<Vec<Vec<u8>>> {
+        self.key_cursor(store, scan)?.collect()
+    }
+
+    /// Read a journal strictly after an earlier durable boundary. Checks the
+    /// database and sequence. The application owns journal identity, retention
+    /// and detection of trimmed history.
+    pub fn since(&self, journal: &Store, position: Position) -> Result<Cursor<'_>> {
+        if self.durable_position().is_none()
+            || self.database_id() != position.database()
+            || self.seq < position.sequence()
+            || journal.kind() != StoreKind::Journal
+        {
+            return Err(Error::Invalid("journal resume position"));
+        }
+        self.cursor(journal, Scan::range(position.after()..))
+    }
+
+    // Every raw physical read occurs under this guard or the private
+    // maintenance lease. Recheck expiry after acquiring the publication
+    // guard, since acquisition can span expiry and history reclamation.
+    fn with_tree<T>(
+        &self,
+        f: impl FnOnce(&Tree, &Pager, Option<&History>) -> Result<T>,
+    ) -> Result<T> {
+        let db = &self.lease.db;
+        if let Some(tree) = &self.private {
+            self.check()?;
+            return f(tree, &db.pager, None);
+        }
+        let current = db.visible.read().unwrap();
+        self.check()?;
+        let history = (current.seq != self.seq).then_some(&current.history);
+        f(&current.tree, &db.pager, history)
+    }
+
+    fn chunk(&self, range: &Interval, chunk: Chunk) -> Result<Batch> {
+        let own: Option<&Changes> = self
+            .pending
+            .as_ref()
+            .map(|p| &p.changes)
+            .filter(|c| !c.is_empty());
+        self.with_tree(|tree, pager, history| {
+            merge::batch(
+                tree,
+                pager,
+                history.map(|h| (h, self.seq)),
+                own,
+                range,
+                chunk,
+            )
+        })
+    }
+}
+
+fn copy(bytes: Option<&[u8]>, out: Option<&mut Vec<u8>>) -> bool {
+    if let (Some(buf), Some(bytes)) = (out, bytes) {
+        buf.extend_from_slice(bytes)
+    }
+    bytes.is_some()
+}
+
+/// Ordered snapshot iterator. Once exhausted or failed, stays exhausted.
+#[must_use = "the range is read only as the cursor advances"]
+pub struct Cursor<'a> {
+    txn: &'a ReadTransaction,
+    original: Interval,
+    range: Interval,
+    reverse: bool,
+    keys_only: bool,
+    remaining: usize,
+    buffer: std::vec::IntoIter<Row>,
+    exhausted: bool,
+    observation: Option<usize>,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(txn: &'a ReadTransaction, store: &Store, scan: Scan, keys_only: bool) -> Result<Self> {
+        txn.check()?;
+        txn.catalog.check(store)?;
+        let range = scan.internal(&store.id())?;
+        Ok(Self {
+            txn,
+            original: range.clone(),
+            range,
+            reverse: scan.reversed,
+            keys_only,
+            remaining: scan.limit.unwrap_or(usize::MAX),
+            buffer: Vec::new().into_iter(),
+            exhausted: false,
+            observation: None,
+        })
+    }
+
+    fn take_next(&mut self) -> Result<Option<Row>> {
+        self.txn.check()?;
+        let tracker = self.txn.pending.as_ref().filter(|p| p.tracks());
+        loop {
+            if let Some((key, value)) = self.buffer.next() {
+                if let Some(p) = tracker {
+                    let span = self.original.through(key.as_slice().into(), self.reverse);
+                    p.observe_span(&mut self.observation, span)?;
+                }
+                self.remaining -= 1;
+                return Ok(Some((key[16..].to_vec(), value)));
+            }
+            if self.exhausted {
+                if let Some(p) = tracker {
+                    p.observe_span(&mut self.observation, self.original.clone())?
+                }
+                return Ok(None);
+            }
+            let chunk = Chunk {
+                reverse: self.reverse,
+                keys_only: self.keys_only,
+                rows: self.remaining.min(128),
+                bytes: 128 << 10,
+            };
+            let batch = self.txn.chunk(&self.range, chunk)?;
+            self.buffer = batch.rows.into_iter();
+            if let Some(last) = batch.resume {
+                self.range.advance(last, self.reverse);
+            } else {
+                self.exhausted = true
+            }
+        }
+    }
+}
+
+impl Iterator for Cursor<'_> {
+    type Item = Result<Row>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        match self.take_next() {
+            Ok(Some(row)) => Some(Ok(row)),
+            Ok(None) => {
+                self.remaining = 0;
+                None
+            }
+            Err(e) => {
+                self.remaining = 0;
+                Some(Err(e))
+            }
+        }
+    }
+}
+impl std::iter::FusedIterator for Cursor<'_> {}
+
+/// Ordered keys without the value payload.
+#[must_use = "the range is read only as the cursor advances"]
+pub struct KeyCursor<'a>(Cursor<'a>);
+impl Iterator for KeyCursor<'_> {
+    type Item = Result<Vec<u8>>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|r| r.map(|(k, _)| k))
+    }
+}
+impl std::iter::FusedIterator for KeyCursor<'_> {}

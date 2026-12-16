@@ -4,21 +4,39 @@
 
 #![deny(unsafe_code)]
 
+mod commit;
 mod device;
+mod engine;
 mod error;
 #[cfg(test)]
 mod fault;
 mod format;
 mod history;
+mod lease;
+mod maintenance;
+mod merge;
+mod options;
 mod page;
 mod pager;
+mod pending;
+mod position;
 mod range;
+mod read;
 mod redo;
 mod storage;
+mod store;
 mod tree;
+mod write;
 
+pub use engine::{Database, Stats};
 pub use error::{Error, Result};
+pub use maintenance::{Maintenance, MaintenanceOptions};
+pub use options::{Durability, Isolation, Options};
+pub use position::{DatabaseId, Position, Receipt, Stamp};
 pub use range::Scan;
+pub use read::{Cursor, KeyCursor, ReadTransaction, Row};
+pub use store::{Store, StoreKind};
+pub use write::{Transaction, WriteTransaction};
 
 /// Maximum length of an application key, excluding the internal store identity.
 pub const MAX_KEY_SIZE: usize = format::INTERNAL_KEY - 16;

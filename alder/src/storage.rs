@@ -24,7 +24,7 @@ use crate::tree::{Plan, Tree};
 use crate::{Error, Result, redo};
 use std::sync::{Arc, Weak};
 
-const BLOCK: u64 = BLOCK_SIZE as u64;
+pub(crate) const BLOCK: u64 = BLOCK_SIZE as u64;
 pub(crate) const DATA_START: u64 = 2 * BLOCK;
 pub(crate) const LOG_START: u64 = 2 * BLOCK;
 

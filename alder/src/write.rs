@@ -1,0 +1,235 @@
+//! Mutations shared by ordinary and explicit maintenance transactions.
+use crate::engine::Inner;
+use crate::format::{Bytes, Changes, MAX_VALUE};
+use crate::pending::Pending;
+use crate::read::ReadTransaction;
+use crate::store::{Store, StoreKind};
+use crate::{Durability, Error, Receipt, Result, Scan};
+use std::ops::Deref;
+use std::sync::Arc;
+
+/// The write interface. Both modes also provide all [ReadTransaction] methods.
+/// An ordinary transaction publishes through [WriteTransaction::commit].
+/// Maintenance publishes all its batches through [crate::Maintenance::try_publish].
+#[must_use = "dropping a transaction aborts its pending edits"]
+pub struct Transaction<M> {
+    pub(crate) read: ReadTransaction,
+    pub(crate) mode: M,
+}
+
+/// Ordinary write mode. Construct through [crate::Database::write].
+#[doc(hidden)]
+pub struct Ordinary;
+
+/// A private patch over a stable read snapshot. No database lock is held
+/// during application work. Call [Self::commit] or drop it to abort.
+pub type WriteTransaction = Transaction<Ordinary>;
+
+impl<M> Deref for Transaction<M> {
+    type Target = ReadTransaction;
+    fn deref(&self) -> &Self::Target {
+        &self.read
+    }
+}
+
+impl<M> Transaction<M> {
+    pub(crate) fn edits(&mut self) -> &mut Pending {
+        self.read.pending.as_mut().unwrap()
+    }
+
+    /// Current per-transaction charge, including tracked observations.
+    pub fn staged_bytes(&self) -> usize {
+        self.read.pending.as_ref().map_or(0, |p| p.bytes())
+    }
+
+    /// Create a store with arbitrary byte keys and values.
+    pub fn create_store(&mut self, name: &str) -> Result<Store> {
+        self.create(name, StoreKind::Bytes, None)
+    }
+
+    /// Create a store whose keys are assigned by [Self::append].
+    pub fn create_journal(&mut self, name: &str) -> Result<Store> {
+        self.create(name, StoreKind::Journal, None)
+    }
+
+    /// Create a store for an extension with a stable format name. Ordinary
+    /// store lookup will refuse it. A matching [ReadTransaction::managed_store]
+    /// call opts in to the extension's maintenance obligations.
+    pub fn create_managed(&mut self, name: &str, owner: &str) -> Result<Store> {
+        self.create(name, StoreKind::Managed, Some(owner))
+    }
+
+    fn create(&mut self, name: &str, kind: StoreKind, owner: Option<&str>) -> Result<Store> {
+        self.check()?;
+        if self.catalog.has(name) {
+            return Err(Error::AlreadyExists);
+        }
+        let store = Store::fresh(name, kind, owner)?;
+        self.edits()
+            .set(store.catalog_key(), Some(store.encoded()))?;
+        Arc::make_mut(&mut self.read.catalog).insert(store.clone());
+        self.edits().catalog_changed = true;
+        Ok(store)
+    }
+
+    /// Delete a store and its rows in this transaction. This operation must
+    /// fit the ordinary edit limits. Clear a very large store in explicit
+    /// maintenance batches before dropping its empty catalog entry.
+    pub fn drop_store(&mut self, store: &Store) -> Result<()> {
+        self.check()?;
+        self.catalog.check(store)?;
+        if self.edits().appends.iter().any(|(id, _)| *id == store.id()) {
+            return Err(Error::Invalid("store has pending appends"));
+        }
+        let mut changes = Changes::from([(store.catalog_key(), None)]);
+        let budget = &self.lease.db.options;
+        let mut charge = 0usize;
+        for key in self.key_cursor(store, Scan::all())? {
+            let k = store.key(&key?)?;
+            charge = charge.saturating_add(k.len() + 96);
+            if changes.len() >= budget.max_edits || charge > budget.transaction_bytes {
+                return Err(Error::Limit("drop store batch"));
+            }
+            changes.insert(k, None);
+        }
+        self.edits().apply(changes)?;
+        Arc::make_mut(&mut self.read.catalog).remove(store);
+        self.edits().catalog_changed = true;
+        Ok(())
+    }
+
+    /// Insert or replace a row. Concurrent changes to this key conflict even
+    /// when the application did not read the old value.
+    pub fn put(
+        &mut self,
+        store: &Store,
+        key: impl AsRef<[u8]>,
+        value: impl AsRef<[u8]>,
+    ) -> Result<()> {
+        check_put(store)?;
+        let k = self.checked_key(store, key.as_ref())?;
+        self.edits().set(k, Some(bytes(value.as_ref())?))
+    }
+
+    /// Stage a put only if the key is absent. The test is part of the transaction.
+    pub fn insert(
+        &mut self,
+        store: &Store,
+        key: impl AsRef<[u8]>,
+        value: impl AsRef<[u8]>,
+    ) -> Result<bool> {
+        check_put(store)?;
+        let k = key.as_ref();
+        if self.contains_key(store, k)? {
+            return Ok(false);
+        }
+        self.put(store, k, value)?;
+        Ok(true)
+    }
+
+    /// Delete a key, including from a journal. Deleting an absent key still
+    /// counts as a write for conflicts.
+    pub fn remove(&mut self, store: &Store, key: impl AsRef<[u8]>) -> Result<()> {
+        let k = self.checked_key(store, key.as_ref())?;
+        self.edits().set(k, None)
+    }
+
+    /// Compare against a value (or absence) and stage a replacement (or
+    /// deletion) on success. A true result is provisional until commit.
+    pub fn compare_exchange(
+        &mut self,
+        store: &Store,
+        key: impl AsRef<[u8]>,
+        expected: Option<&[u8]>,
+        replacement: Option<&[u8]>,
+    ) -> Result<bool> {
+        let key = key.as_ref();
+        if self.get(store, key)?.as_deref() != expected {
+            return Ok(false);
+        }
+        match replacement {
+            Some(value) => self.put(store, key, value)?,
+            None => self.remove(store, key)?,
+        }
+        Ok(true)
+    }
+
+    /// Stage a bounded set of puts and deletes together. None deletes a key.
+    /// Later edits of the same key override earlier ones. A failed batch
+    /// leaves the previous patch intact, useful for maintaining indexes.
+    pub fn apply<I, K, V>(&mut self, store: &Store, edits: I) -> Result<()>
+    where
+        I: IntoIterator<Item = (K, Option<V>)>,
+        K: AsRef<[u8]>,
+        V: AsRef<[u8]>,
+    {
+        self.check()?;
+        self.catalog.check(store)?;
+        let mut patch = Changes::new();
+        let mut charge = 0usize;
+        let budget = &self.lease.db.options;
+        for (key, value) in edits {
+            let k = store.key(key.as_ref())?;
+            let value = match value {
+                Some(value) => {
+                    check_put(store)?;
+                    Some(bytes(value.as_ref())?)
+                }
+                None => None,
+            };
+            charge = charge.saturating_add(k.len() + 96 + value.as_ref().map_or(0, |v| v.len()));
+            if charge > budget.transaction_bytes {
+                return Err(Error::Limit("edit batch"));
+            }
+            patch.insert(k, value);
+            if patch.len() > budget.max_edits {
+                return Err(Error::Limit("edit count"));
+            }
+        }
+        self.edits().apply(patch)
+    }
+
+    /// Queue a journal entry. Returns a transaction-wide ordinal for use
+    /// with [Receipt::stamp]. Unresolved appends are invisible to a scan.
+    pub fn append(&mut self, store: &Store, value: impl AsRef<[u8]>) -> Result<u32> {
+        self.check()?;
+        self.catalog.check(store)?;
+        if store.kind() != StoreKind::Journal {
+            return Err(Error::Invalid("append requires a journal"));
+        }
+        self.edits().append(store.id(), bytes(value.as_ref())?)
+    }
+}
+
+fn check_put(store: &Store) -> Result<()> {
+    if store.kind() == StoreKind::Journal {
+        return Err(Error::Invalid("journal keys are assigned at commit"));
+    }
+    Ok(())
+}
+
+fn bytes(v: &[u8]) -> Result<Bytes> {
+    if v.len() > MAX_VALUE {
+        return Err(Error::Limit("value size"));
+    }
+    Ok(Arc::from(v))
+}
+
+impl Transaction<Ordinary> {
+    /// Validate and publish using the database's default durability.
+    pub fn commit(self) -> Result<Receipt> {
+        let durability = self.lease.db.durability();
+        self.commit_with(durability)
+    }
+
+    /// Validate and publish with a requested durability. A conflict requires
+    /// a fresh transaction. Do not blindly retry an [Error::Indeterminate].
+    pub fn commit_with(self, durability: Durability) -> Result<Receipt> {
+        self.check()?;
+        let db = self.lease.db.clone();
+        if !db.persistent && durability != Durability::Volatile {
+            return Err(Error::MemoryOnly);
+        }
+        Inner::submit(&db, self.read, durability)
+    }
+}
