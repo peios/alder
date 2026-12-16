@@ -3,7 +3,7 @@
 use super::blob::{self, Blob, DESCRIPTOR};
 use super::{Child, INLINE_LIMIT, Leaf, Link, MAX_DEPTH, NodeKind, SEGMENT, Tree};
 use crate::format::{Block, INTERNAL_KEY};
-use crate::page::{Entry, Kind, Page, SplitEntry};
+use crate::page::{Kind, Page, SplitEntry};
 use crate::pager::{Pager, Sink};
 use crate::{Error, Result};
 
@@ -70,8 +70,9 @@ fn emit_branch(
     let items: Vec<_> = edges
         .iter()
         .zip(pointers)
-        .map(|(edge, v)| Entry {
-            key: &edge.minimum,
+        .map(|(edge, v)| SplitEntry {
+            key_head: &edge.minimum,
+            key_tail: &[],
             value: v,
             overflow: false,
         })
@@ -80,8 +81,9 @@ fn emit_branch(
 }
 
 #[inline(never)]
-fn put_page(sink: &mut impl Sink, kind: Kind, items: &[Entry<'_>]) -> Result<Block> {
-    let page = Page::pack(kind, items).ok_or(Error::Corrupt("checkpoint page layout changed"))?;
+fn put_page(sink: &mut impl Sink, kind: Kind, items: &[SplitEntry<'_>]) -> Result<Block> {
+    let page =
+        Page::pack_split(kind, items).ok_or(Error::Corrupt("checkpoint page layout changed"))?;
     sink.put(page.bytes())
 }
 
@@ -138,9 +140,7 @@ impl Leaf {
         if children.next().is_some() || values.next().is_some() {
             return Err(Error::Corrupt("unreferenced pending payload"));
         }
-        let page = Page::pack_split(Kind::Leaf, &entries)
-            .ok_or(Error::Corrupt("checkpoint page layout changed"))?;
-        sink.put(page.bytes())
+        put_page(sink, Kind::Leaf, &entries)
     }
 }
 

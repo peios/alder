@@ -10,6 +10,23 @@ use std::sync::Arc;
 // Reference implementation (simple, textbook copy-on-write, no fast paths)
 // ---------------------------------------------------------------------------
 
+fn group_len(entries: &[Entry<'_>]) -> usize {
+    if Page::fits(entries) {
+        return entries.len();
+    }
+    let mut lo = 1;
+    let mut hi = entries.len().min(1025);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if Page::fits(&entries[..mid]) {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    (lo * 4 / 5).max(2).min(lo)
+}
+
 struct RefPatch<'a> {
     src: &'a Pager,
     retired: Vec<u64>,

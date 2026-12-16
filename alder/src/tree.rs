@@ -162,6 +162,7 @@ impl Frame<'_> {
         }
     }
 
+    #[cfg(test)]
     fn edges(&self) -> Result<Vec<Child>> {
         match self {
             Self::Fetched(p) => (0..p.len())

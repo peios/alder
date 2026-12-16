@@ -5,7 +5,7 @@ use super::{
     Child, Frame, INLINE_LIMIT, Leaf, LeafView, Link, MAX_DEPTH, Node, NodeKind, SEGMENT, Tree,
 };
 use crate::format::{Block, Bytes, Changes, INTERNAL_KEY, MAX_VALUE};
-use crate::page::{Entry, Kind, Page, SplitEntry};
+use crate::page::{Kind, Page, SplitEntry};
 use crate::pager::Pager;
 use crate::{Error, Result};
 use std::cmp::Ordering;
@@ -201,99 +201,63 @@ impl Patch<'_> {
         }
         let frame = old.frame(self.src)?;
         match &frame {
-            Frame::Resident(node) => match &node.kind {
-                NodeKind::Leaf(leaf) => self.merge_source(
-                    SourceLeaf::Resident(node, leaf.as_ref()),
-                    known_min,
-                    edits,
-                    depth,
-                ),
-                NodeKind::Branch(edges) => {
-                    self.rewrite_resident_branch(node, edges.as_ref(), edits, depth)
-                }
-            },
-            Frame::Fetched(page) => {
-                if page.kind() == Kind::Leaf {
-                    self.merge_source(SourceLeaf::Fetched(page), known_min, edits, depth)
-                } else {
-                    let edges = frame.edges()?;
-                    self.rewrite_fetched_branch(edges, edits, depth)
+            Frame::Resident(node) => {
+                if let NodeKind::Leaf(leaf) = &node.kind {
+                    return self.merge_source(
+                        SourceLeaf::Resident(node, leaf),
+                        known_min,
+                        edits,
+                        depth,
+                    );
                 }
             }
+            Frame::Fetched(page) if page.kind() == Kind::Leaf => {
+                return self.merge_source(SourceLeaf::Fetched(page), known_min, edits, depth);
+            }
+            Frame::Fetched(_) => {}
         }
+        self.rewrite_branch(&frame, edits, depth)
     }
 
-    fn rewrite_resident_branch(
+    // Both representations route the same ordered sub-batches. Copy a
+    // resident edge only if untouched. Decode a fetched edge directly into
+    // the result instead of allocating and then editing a second branch.
+    fn rewrite_branch(
         &mut self,
-        node: &Node,
-        edges: &[Child],
+        frame: &Frame<'_>,
         mut edits: &[Edit<'_>],
         depth: usize,
     ) -> Result<Rewritten> {
-        if edges.is_empty() {
+        if frame.count() == 0 {
             return Err(Error::Corrupt("empty branch"));
         }
-        if edits.len() == 1 {
-            let idx = edges
-                .partition_point(|e| e.minimum.as_ref() <= edits[0].0)
-                .saturating_sub(1);
-            return match self.rewrite(
-                &edges[idx].target,
-                Some(&edges[idx].minimum),
-                edits,
-                depth + 1,
-            )? {
-                Rewritten::One(child) if same_key(&child.minimum, &edges[idx].minimum) => {
-                    Ok(Rewritten::One(replace_resident_branch_child(
-                        node,
-                        edges,
-                        idx,
-                        child,
-                        &mut self.remaining,
-                    )?))
-                }
-                other => {
-                    let mut out = Vec::with_capacity(edges.len() + 1);
-                    out.extend_from_slice(&edges[..idx]);
-                    other.extend_into(&mut out);
-                    out.extend_from_slice(&edges[idx + 1..]);
-                    parents(out, &mut self.remaining)
-                }
-            };
-        }
-        let mut out = Vec::with_capacity(edges.len());
+        let mut out = Vec::with_capacity(frame.count());
         let mut cursor = 0;
         let mut same_shape = true;
         while !edits.is_empty() {
-            let rel = edges[cursor..]
-                .partition_point(|e| e.minimum.as_ref() <= edits[0].0)
-                .saturating_sub(1);
-            let idx = cursor + rel;
-            out.extend_from_slice(&edges[cursor..idx]);
-            let n = match edges.get(idx + 1) {
-                None => edits.len(),
-                Some(next) => edits.partition_point(|(k, _)| *k < next.minimum.as_ref()),
+            let index = frame.route(edits[0].0);
+            frame.copy_edges(cursor..index, &mut out)?;
+            let n = if index + 1 == frame.count() {
+                edits.len()
+            } else {
+                edits.partition_point(|(k, _)| frame.after(index + 1, k))
             };
             debug_assert!(n > 0);
-            match self.rewrite(
-                &edges[idx].target,
-                Some(&edges[idx].minimum),
-                &edits[..n],
-                depth + 1,
-            )? {
-                Rewritten::One(child) => {
-                    same_shape &= same_key(&child.minimum, &edges[idx].minimum);
-                    out.push(child);
+            let replacement = match frame {
+                Frame::Resident(_) => {
+                    let edge = &frame.branch()[index];
+                    self.rewrite(&edge.target, Some(&edge.minimum), &edits[..n], depth + 1)?
                 }
-                other => {
-                    same_shape = false;
-                    other.extend_into(&mut out);
+                Frame::Fetched(_) => {
+                    self.rewrite(&frame.child(index)?, None, &edits[..n], depth + 1)?
                 }
-            }
+            };
+            same_shape &= matches!(&replacement, Rewritten::One(child) if frame.same_edge(index,&child.minimum));
+            replacement.extend_into(&mut out);
             edits = &edits[n..];
-            cursor = idx + 1;
+            cursor = index + 1;
         }
-        out.extend_from_slice(&edges[cursor..]);
+        frame.copy_edges(cursor..frame.count(), &mut out)?;
         if same_shape {
             Ok(Rewritten::One(build_single_branch(
                 out,
@@ -301,73 +265,6 @@ impl Patch<'_> {
             )?))
         } else {
             parents(out, &mut self.remaining)
-        }
-    }
-
-    fn rewrite_fetched_branch(
-        &mut self,
-        mut edges: Vec<Child>,
-        mut edits: &[Edit<'_>],
-        depth: usize,
-    ) -> Result<Rewritten> {
-        if edges.is_empty() {
-            return Err(Error::Corrupt("empty branch"));
-        }
-        let mut cursor = 0;
-        let mut same_shape = true;
-        let mut out: Option<Vec<Child>> = None;
-        while !edits.is_empty() {
-            let rel = edges[cursor..]
-                .partition_point(|e| e.minimum.as_ref() <= edits[0].0)
-                .saturating_sub(1);
-            let idx = cursor + rel;
-            let n = match edges.get(idx + 1) {
-                None => edits.len(),
-                Some(next) => edits.partition_point(|(k, _)| *k < next.minimum.as_ref()),
-            };
-            debug_assert!(n > 0);
-            let repl = self.rewrite(
-                &edges[idx].target,
-                Some(&edges[idx].minimum),
-                &edits[..n],
-                depth + 1,
-            )?;
-            if let Some(ref mut vec) = out {
-                vec.extend_from_slice(&edges[cursor..idx]);
-                repl.extend_into(vec);
-                same_shape = false;
-            } else {
-                match repl {
-                    Rewritten::One(child) => {
-                        same_shape &= same_key(&child.minimum, &edges[idx].minimum);
-                        edges[idx] = child;
-                    }
-                    other => {
-                        same_shape = false;
-                        let mut vec = Vec::with_capacity(edges.len() + 4);
-                        vec.extend_from_slice(&edges[..idx]);
-                        other.extend_into(&mut vec);
-                        out = Some(vec);
-                    }
-                }
-            }
-            edits = &edits[n..];
-            cursor = idx + 1;
-        }
-        let final_edges = match out {
-            Some(mut vec) => {
-                vec.extend_from_slice(&edges[cursor..]);
-                vec
-            }
-            None => edges,
-        };
-        if same_shape {
-            Ok(Rewritten::One(build_single_branch(
-                final_edges,
-                &mut self.remaining,
-            )?))
-        } else {
-            parents(final_edges, &mut self.remaining)
         }
     }
 
@@ -679,8 +576,39 @@ impl<'a> LeafView<'a> {
     }
 }
 
-fn same_key(a: &Bytes, b: &Bytes) -> bool {
-    Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
+impl Frame<'_> {
+    fn after(&self, i: usize, key: &[u8]) -> bool {
+        match self {
+            Self::Resident(_) => self.branch()[i].minimum.as_ref() > key,
+            Self::Fetched(page) => page.compare(i, key).is_gt(),
+        }
+    }
+
+    fn same_edge(&self, i: usize, key: &Bytes) -> bool {
+        match self {
+            Self::Resident(_) => {
+                let old = &self.branch()[i].minimum;
+                Arc::ptr_eq(old, key) || old == key
+            }
+            Self::Fetched(page) => page.compare(i, key).is_eq(),
+        }
+    }
+
+    fn copy_edges(&self, range: std::ops::Range<usize>, out: &mut Vec<Child>) -> Result<()> {
+        match self {
+            Self::Resident(_) => out.extend_from_slice(&self.branch()[range]),
+            Self::Fetched(page) => {
+                for i in range {
+                    let (head, tail) = page.key_parts(i);
+                    out.push(Child {
+                        minimum: key_bytes(head, tail),
+                        target: self.child(i)?,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn key_bytes(head: &[u8], tail: &[u8]) -> Bytes {
@@ -706,24 +634,7 @@ fn key_bytes(head: &[u8], tail: &[u8]) -> Bytes {
 // Test logical size using the exact same compression rule as the encoder.
 // The longest fitting prefix is monotone in the number of ordered entries.
 // Leave room for future inserts on nonterminal pages.
-fn group_len(entries: &[Entry<'_>]) -> usize {
-    if Page::fits(entries) {
-        return entries.len();
-    }
-    let mut lo = 1;
-    let mut hi = entries.len().min(1025);
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2;
-        if Page::fits(&entries[..mid]) {
-            lo = mid
-        } else {
-            hi = mid
-        }
-    }
-    (lo * 4 / 5).max(2).min(lo)
-}
-
-fn group_len_split(entries: &[SplitEntry<'_>]) -> usize {
+fn group_len(entries: &[SplitEntry<'_>]) -> usize {
     if Page::fits_split(entries) {
         return entries.len();
     }
@@ -745,14 +656,6 @@ fn charge(remaining: &mut usize, n: usize) -> Result<()> {
         .checked_sub(n)
         .ok_or(Error::Pressure("tree planning memory"))?;
     Ok(())
-}
-
-fn branch_shallow_memory(edges: &[Child]) -> usize {
-    let mut shallow = size_of::<Node>() + 16;
-    for c in edges {
-        shallow += size_of::<Child>() + 16 + c.minimum.len();
-    }
-    shallow
 }
 
 fn build_single_branch(edges: Vec<Child>, remaining: &mut usize) -> Result<Child> {
@@ -781,56 +684,6 @@ fn build_single_branch(edges: Vec<Child>, remaining: &mut usize) -> Result<Child
     })
 }
 
-fn replace_resident_branch_child(
-    old_node: &Node,
-    edges: &[Child],
-    idx: usize,
-    child: Child,
-    remaining: &mut usize,
-) -> Result<Child> {
-    charge(remaining, branch_shallow_memory(edges))?;
-    let (old_dirty, old_heap) = edges[idx].target.cost();
-    let (new_dirty, new_heap) = child.target.cost();
-    let dirty = old_node.dirty - old_dirty + new_dirty;
-    let memory = old_node.memory - old_heap + new_heap;
-    let old_height = edges[idx].target.height();
-    let new_height = child.target.height();
-    let height = if new_height == old_height {
-        old_node.height
-    } else if new_height > old_height {
-        old_node.height.max(new_height.saturating_add(1))
-    } else {
-        edges
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                if i == idx {
-                    new_height
-                } else {
-                    c.target.height()
-                }
-            })
-            .max()
-            .unwrap_or_default()
-            .saturating_add(1)
-    };
-    let mut out = Vec::with_capacity(edges.len());
-    out.extend_from_slice(&edges[..idx]);
-    out.push(child);
-    out.extend_from_slice(&edges[idx + 1..]);
-    let minimum = edges[0].minimum.clone();
-    let node = Node {
-        height,
-        kind: NodeKind::Branch(out.into_boxed_slice()),
-        memory,
-        dirty,
-    };
-    Ok(Child {
-        minimum,
-        target: Link::Dirty(Arc::new(node)),
-    })
-}
-
 fn parents(edges: Vec<Child>, remaining: &mut usize) -> Result<Rewritten> {
     if edges.is_empty() {
         return Ok(Rewritten::Empty);
@@ -838,13 +691,14 @@ fn parents(edges: Vec<Child>, remaining: &mut usize) -> Result<Rewritten> {
     let dummy = [0; Block::WIDTH];
     let entries: Vec<_> = edges
         .iter()
-        .map(|c| Entry {
-            key: &c.minimum,
+        .map(|c| SplitEntry {
+            key_head: &c.minimum,
+            key_tail: &[],
             value: &dummy,
             overflow: false,
         })
         .collect();
-    if Page::fits(&entries) {
+    if Page::fits_split(&entries) {
         drop(entries);
         return Ok(Rewritten::One(build_single_branch(edges, remaining)?));
     }
@@ -891,7 +745,7 @@ fn leaves(items: Vec<Item<'_>>, remaining: &mut usize) -> Result<Rewritten> {
     let mut first_child: Option<Child> = None;
     let mut result: Vec<Child> = Vec::new();
     while start < entries.len() {
-        let n = group_len_split(&entries[start..]);
+        let n = group_len(&entries[start..]);
         let mut memory = size_of::<Leaf>() + size_of::<Node>() + 16;
         let mut shared = 0;
         let mut dirty = 1;
