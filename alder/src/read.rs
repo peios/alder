@@ -74,7 +74,7 @@ impl ReadTransaction {
         if self.closed {
             return Err(Error::Invalid("closed transaction"));
         }
-        self.lease.check()
+        self.lease.check(self.seq)
     }
 
     /// Get a byte store or journal by name at this snapshot.

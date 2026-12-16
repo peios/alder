@@ -9,6 +9,86 @@ use std::thread;
 use std::time::Duration;
 
 #[test]
+fn revocation_returns_slots_but_staged_edits_still_have_an_owner() -> alder::Result<()> {
+    for lifetime in [None, Some(Duration::from_secs(120))] {
+        let mut options = Options::default();
+        options.view_lifetime = lifetime;
+        options.max_views = 66;
+        let db = options.memory()?;
+        let store = db.create_store("rows")?;
+        let mut w = db.write()?;
+        w.put(&store, [1], b"a")?;
+        w.put(&store, [2], b"b")?;
+        w.commit()?;
+        let old = (0..64)
+            .map(|_| db.read())
+            .collect::<alder::Result<Vec<_>>>()?;
+        let mut cursor = old[0].cursor(&store, alder::Scan::all())?;
+        assert_eq!(cursor.next().unwrap()?.1, b"a");
+        let mut pending = db.write()?;
+        pending.put(&store, [2], b"pending")?;
+        let charge = pending.staged_bytes();
+        let mut current = db.write()?;
+        assert!(matches!(db.read(), Err(Error::Pressure(_))));
+        current.put(&store, [1], b"new")?;
+        let boundary = current.commit()?.sequence();
+        let keep = db.read()?;
+        assert_eq!(db.revoke_before(boundary - 1)?, 0);
+        assert_eq!(old[0].get(&store, [1])?.unwrap(), b"a");
+        assert_eq!(db.revoke_before(boundary)?, 65);
+        assert_eq!(db.revoke_before(boundary)?, 0);
+        let stats = db.stats();
+        assert_eq!(stats.active_views, 1);
+        assert_eq!(stats.active_writers, 0);
+        assert_eq!(stats.history_bytes, 0);
+        assert_eq!(stats.staging_bytes, charge);
+        assert!(matches!(cursor.next(), Some(Err(Error::Expired))));
+        drop(cursor);
+        let fresh = (0..65)
+            .map(|_| db.read())
+            .collect::<alder::Result<Vec<_>>>()?;
+        for view in old {
+            assert!(matches!(view.get(&store, [1]), Err(Error::Expired)));
+        }
+        assert!(matches!(pending.commit(), Err(Error::Expired)));
+        assert_eq!(db.stats().staging_bytes, 0);
+        assert_eq!(db.stats().active_views, 66);
+        assert!(matches!(db.read(), Err(Error::Pressure(_))));
+        for view in fresh.into_iter().chain([keep]) {
+            assert_eq!(view.get(&store, [1])?.unwrap(), b"new");
+            assert_eq!(view.get(&store, [2])?.unwrap(), b"b");
+        }
+        assert_eq!(db.stats().active_views, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn revocation_cannot_remove_the_durable_boundary() -> alder::Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let db = Database::create(dir.path().join("db"))?;
+    let s = db.create_store("values")?;
+    let old = db.read_durable()?;
+    let mut tx = db.write()?;
+    tx.put(&s, [], b"new")?;
+    let seq = tx.commit_with(alder::Durability::Process)?.sequence();
+    assert!(matches!(db.revoke_before(seq), Err(Error::Invalid(_))));
+    assert!(old.get(&s, [])?.is_none());
+    assert!(db.read_durable()?.get(&s, [])?.is_none());
+    let latest = db.read()?;
+    db.sync()?;
+    assert_eq!(db.revoke_before(seq)?, 1);
+    assert!(matches!(old.get(&s, []), Err(Error::Expired)));
+    assert_eq!(latest.get(&s, [])?.unwrap(), b"new");
+    drop(latest);
+    let mut m = db.maintenance(MaintenanceOptions::default())?;
+    assert!(matches!(db.revoke_before(seq), Err(Error::Busy)));
+    m.try_publish()?;
+    assert!(matches!(old.get(&s, []), Err(Error::Expired)));
+    Ok(())
+}
+
+#[test]
 fn statistics_follow_the_earliest_sequence_even_if_it_registered_later() -> alder::Result<()> {
     use alder::Durability;
     let dir = tempfile::tempdir().unwrap();

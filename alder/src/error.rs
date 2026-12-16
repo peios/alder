@@ -141,7 +141,7 @@ pub enum Error {
     /// A smaller transaction, releasing an old snapshot, or increasing a budget may help.
     #[error("resource pressure: {0}")]
     Pressure(Pressure),
-    /// The host's snapshot lifetime was exceeded.
+    /// The snapshot reached its deadline or the host revoked its sequence.
     #[error("transaction snapshot expired")]
     Expired,
     /// A persistent operation was requested from an in-memory database.

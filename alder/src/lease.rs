@@ -251,7 +251,7 @@ fn deadline(started: Instant, lifetime: Option<Duration>) -> Result<Option<Insta
 pub(crate) struct Registration(Arc<Readers>);
 
 enum Kind {
-    Fast(usize),
+    Fast(readers::Token),
     Tracked(u64),
     Inactive,
 }
@@ -288,9 +288,9 @@ impl Lease {
             until: None,
         }
     }
-    pub(crate) fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self, seq: u64) -> Result<()> {
         self.db.check()?;
-        if expired(self.until) {
+        if expired(self.until) || self.db.registration.0.revoked(seq) {
             Err(Error::Expired)
         } else {
             Ok(())
@@ -308,5 +308,52 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         self.release()
+    }
+}
+
+impl crate::Database {
+    /// Revoke ordinary read and write transactions whose snapshots precede
+    /// `sequence`. Returns the number of newly revoked registrations.
+    /// A transaction at the boundary remains valid. This is an explicit
+    /// host decision and is never triggered by an ordinary write or resize.
+    ///
+    /// The boundary cannot exceed the durable sequence on disk, or the
+    /// current sequence in memory. Call [Self::sync] first to include weak
+    /// publications. During maintenance the call returns [Error::Busy].
+    ///
+    /// Waits for the current publisher. An operation that has already
+    /// captured its data can finish, but subsequent reads, cursor steps
+    /// and commit validation return [Error::Expired]. Revocation reclaims
+    /// history and admission slots. Private edits remain charged until
+    /// their owners drop the transactions.
+    pub fn revoke_before(&self, sequence: u64) -> Result<usize> {
+        let db = &self.inner;
+        let _publisher = db.lock_writer()?;
+        db.check()?;
+        let mut view = db.visible.write().map_err(|_| Error::Stopped)?;
+        let mut reg = db.registry.lock().map_err(|_| Error::Stopped)?;
+        if reg.gate != Gate::Open {
+            return Err(Error::Busy);
+        }
+        let limit = if db.persistent {
+            view.durable
+        } else {
+            view.seq
+        };
+        if sequence > limit {
+            return Err(Error::Invalid("revocation beyond readable boundary"));
+        }
+        reg.expire();
+        let tracked: Vec<_> = reg
+            .leases
+            .iter()
+            .filter_map(|(&id, e)| (e.seq < sequence).then_some(id))
+            .collect();
+        let count = reg.fast.revoke_before(sequence) + tracked.len();
+        for id in tracked {
+            reg.remove(id);
+        }
+        view.prune(&reg, db.persistent);
+        Ok(count)
     }
 }

@@ -746,6 +746,45 @@ fn checkpoints_may_reuse_blocks_under_a_held_reader() {
 /// A view that expires while its read waits for storage either returns its snapshot or
 /// reports expiry, even after history it needed has been reclaimed.
 #[test]
+fn revoking_a_held_read_releases_history_but_keeps_its_physical_pin() {
+    let (db, dev, s, _) = fixture(cached());
+    let old = db.read().unwrap();
+    cold(&db, &s);
+    scope(|sc| {
+        let (entered, release) = dev.episode();
+        let reader = bg(sc, || {
+            ARM.set(Some(0));
+            old.get(&s, key(1200))
+        });
+        within(&entered, SAFETY, "held read").unwrap();
+        let changed = bg(sc, || {
+            let mut tx = db.write().unwrap();
+            tx.put(&s, key(1200), b"replacement").unwrap();
+            let position = tx.commit().unwrap().sequence();
+            db.revoke_before(position).unwrap()
+        });
+        let revoked = within(
+            &changed,
+            SAFETY,
+            "revocation without waiting on a disk read",
+        );
+        drop(release);
+        assert_eq!(revoked.unwrap(), 1);
+        assert_eq!(db.stats().history_versions, 0);
+        let result = within(&reader, SAFETY, "original reader").unwrap();
+        match result {
+            Ok(v) => assert_eq!(v, Some(val(1200, 0))),
+            Err(e) => assert!(matches!(e, Error::Expired)),
+        }
+    });
+    assert!(matches!(old.get(&s, key(1200)), Err(Error::Expired)));
+    assert_eq!(
+        db.read().unwrap().get(&s, key(1200)).unwrap().unwrap(),
+        b"replacement"
+    );
+}
+
+#[test]
 fn expiry_during_a_held_read_never_returns_newer_data() {
     // A slow host can expire the view before its read reaches storage: retry longer.
     for secs in [1, 2, 4] {

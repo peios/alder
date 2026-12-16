@@ -295,6 +295,34 @@ fn an_ordinary_writer_and_a_reader_share_the_last_place() {
 }
 
 #[test]
+fn a_late_drop_after_revocation_cannot_free_a_reused_slot() {
+    loom::model(|| {
+        let slots = initialized();
+        let old = slots.register(10, 1).unwrap().unwrap();
+        let release = {
+            let slots = slots.clone();
+            thread::spawn(move || slots.unregister(old))
+        };
+        let count = slots.revoke_before(11);
+        assert!(count <= 1);
+        assert!(slots.revoked(10));
+        assert!(!slots.revoked(11));
+        // A concurrent drop can still be returning its count credit.
+        let fresh = slots.register(11, 1);
+        release.join().unwrap();
+        let new = match fresh {
+            Err(Error::Pressure(_)) => slots.register(11, 1).unwrap().unwrap(),
+            Ok(Some(id)) => id,
+            other => panic!("unexpected registration {other:?}"),
+        };
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots.positions().collect::<Vec<_>>(), [11]);
+        slots.unregister(new);
+        assert_eq!(slots.len(), 0);
+    });
+}
+
+#[test]
 fn closed_gate_survives_concurrent_release_and_reopens() {
     loom::model(|| {
         let slots = initialized();

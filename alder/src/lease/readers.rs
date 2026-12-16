@@ -36,7 +36,14 @@ struct Slots {
 #[derive(Default)]
 pub(super) struct Readers {
     admission: AtomicUsize,
+    floor: AtomicU64,
     slots: OnceLock<Slots>,
+}
+
+#[derive(Debug)]
+pub(super) struct Token {
+    slot: usize,
+    seq: u64,
 }
 
 static NEXT: Hint = Hint::new(0);
@@ -81,7 +88,8 @@ impl Readers {
         self.admission.fetch_and(!CLOSED, Release);
     }
 
-    pub(super) fn register(&self, seq: u64, max: usize) -> Result<Option<usize>> {
+    pub(super) fn register(&self, seq: u64, max: usize) -> Result<Option<Token>> {
+        debug_assert!(!self.revoked(seq));
         let slots = self.slots.get_or_init(|| Slots {
             epoch: Instant::now(),
             entries: (0..SLOTS)
@@ -103,18 +111,54 @@ impl Readers {
             {
                 slot.started_ns
                     .store(slots.epoch.elapsed().as_nanos() as u64, Relaxed);
-                return Ok(Some(i));
+                return Ok(Some(Token { slot: i, seq }));
             }
         }
         self.release();
         Ok(None)
     }
 
-    pub(super) fn unregister(&self, slot: usize) {
-        self.slots.get().unwrap().entries[slot]
+    pub(super) fn unregister(&self, token: Token) {
+        self.remove(&self.slots.get().unwrap().entries[token.slot], token.seq);
+    }
+
+    // A drop can race revocation, including long after a slot was reused.
+    // Only the winner returns the credit. The publication guard prevents
+    // any later registration at a revoked sequence, ruling out ABA.
+    fn remove(&self, slot: &Slot, seq: u64) -> bool {
+        if slot
             .seq
-            .store(EMPTY, Release);
+            .compare_exchange(seq, EMPTY, AcqRel, Acquire)
+            .is_err()
+        {
+            return false;
+        }
         self.release();
+        true
+    }
+
+    pub(super) fn revoked(&self, seq: u64) -> bool {
+        seq < self.floor.load(Acquire)
+    }
+
+    /// Caller holds exclusive publication access. No slot can be installed
+    /// until the new floor is visible to the next registration.
+    pub(super) fn revoke_before(&self, seq: u64) -> usize {
+        if seq <= self.floor.load(Relaxed) {
+            return 0;
+        }
+        self.floor.store(seq, Release);
+        let Some(slots) = self.slots.get() else {
+            return 0;
+        };
+        slots
+            .entries
+            .iter()
+            .filter(|slot| {
+                let s = slot.seq.load(Acquire);
+                s < seq && self.remove(slot, s)
+            })
+            .count()
     }
 
     pub(super) fn positions(&self) -> impl Iterator<Item = u64> + '_ {
