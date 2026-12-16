@@ -7,10 +7,15 @@ publish = false
 
 # Keep reference engines and their dependencies out of library builds.
 [workspace]
+exclude = ["wiredtiger"]
+
+[features]
+wiredtiger = ["dep:alder-wiredtiger"]
 
 [dependencies]
 alder = { path = "../alder" }
 alderec = { path = "../alderec" }
+alder-wiredtiger = { path = "wiredtiger", optional = true }
 redb = "=5.0.1"
 fjall = "=3.1.13"
 tempfile = "3.27"

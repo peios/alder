@@ -13,6 +13,8 @@ fn main() {
     if std::env::args().len() == 1 {
         eprintln!("usage: alder-bench ENGINE [name=value ...]");
         eprintln!("ENGINE is alder, memory, redb, redb-group, fjall or fjall-group");
+        #[cfg(feature = "wiredtiger")]
+        eprintln!("also available with this build are wiredtiger and wiredtiger-group");
         eprintln!("defaults: {}", Config::USAGE);
         return;
     }

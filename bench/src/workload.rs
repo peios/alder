@@ -324,6 +324,13 @@ fn issue_write(run: &Run<'_>, op: Op, out: &mut Timing) {
         while !db.write(cfg.durable, |tx| op.apply(tx, cfg)) {
             retries += 1;
             assert!(retries < 10000, "no progress under contention");
+            // Some engines reject overlapping writes immediately, even
+            // while a winner waits for storage. Charge the same backoff
+            // to the caller's end-to-end latency for all engines.
+            if retries > 2 {
+                let delay = 1u64 << (retries - 3).min(10);
+                std::thread::sleep(Duration::from_micros(delay));
+            }
         }
         out.retries += retries;
         out.commits += 1;

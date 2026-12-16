@@ -26,12 +26,20 @@ name = "alder-bench"
 version = "0.1.0"
 dependencies = [
  "alder",
+ "alder-wiredtiger",
  "alderec",
  "fjall",
  "loom",
  "redb",
  "rustix",
  "tempfile",
+]
+
+[[package]]
+name = "alder-wiredtiger"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-//! Deliberately copy results out of all three engines. The query must
+//! Deliberately copy results out of every engine. The query must
 //! supply the same owned bytes to the same consumer in each case.
 use crate::workload::Config;
 use alder::{Database, Durability, Options, ReadTransaction, Scan, Store, WriteTransaction};
@@ -31,6 +31,8 @@ pub enum Backend {
     Alder(Database, Store),
     Red(Box<Red>),
     Fjall(Fj, Space),
+    #[cfg(feature = "wiredtiger")]
+    WiredTiger(alder_wiredtiger::Database),
 }
 
 impl Backend {
@@ -112,7 +114,17 @@ impl Backend {
                 let store = db.keyspace("directory", || options).unwrap();
                 Self::Fjall(db, store)
             }
-            _ => panic!("unknown engine"),
+            #[cfg(feature = "wiredtiger")]
+            "wiredtiger" | "wiredtiger-group" => {
+                // WiredTiger shares one budget across clean and dirty data.
+                let bytes = if cfg.aligned {
+                    cfg.cache + cfg.dirty
+                } else {
+                    cfg.cache
+                };
+                Self::WiredTiger(alder_wiredtiger::Database::start(path, create, bytes))
+            }
+            _ => panic!("unknown or disabled engine {}", cfg.engine),
         }
     }
 
@@ -130,6 +142,8 @@ impl Engine for Backend {
             Self::Alder(db, s) => f(&(db.read().unwrap(), s)),
             Self::Red(db) => f(&db.begin_read().unwrap().open_table(TABLE).unwrap()),
             Self::Fjall(db, s) => f(&(db.read_tx(), s)),
+            #[cfg(feature = "wiredtiger")]
+            Self::WiredTiger(db) => db.read(|tx| f(tx)),
         }
     }
 
@@ -171,6 +185,8 @@ impl Engine for Backend {
                 f(&mut (&mut tx, s));
                 tx.commit().unwrap().is_ok()
             }
+            #[cfg(feature = "wiredtiger")]
+            Self::WiredTiger(db) => db.write(durable, |tx| f(tx)),
         }
     }
 
@@ -197,7 +213,32 @@ impl Engine for Backend {
                 }
                 db.persist(PersistMode::SyncAll).unwrap();
             }
+            #[cfg(feature = "wiredtiger")]
+            Self::WiredTiger(db) => db.drain(durable, compact),
         }
+    }
+}
+
+#[cfg(feature = "wiredtiger")]
+impl Read for alder_wiredtiger::Read<'_> {
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.get(key)
+    }
+    fn scan(&self, start: &[u8], end: &[u8], rows: usize, keys: bool) -> Vec<alder::Row> {
+        self.scan(start, end, rows, keys)
+    }
+}
+
+#[cfg(feature = "wiredtiger")]
+impl Write for alder_wiredtiger::Write<'_> {
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.get(key)
+    }
+    fn put(&mut self, key: &[u8], value: &[u8]) {
+        self.put(key, value)
+    }
+    fn remove(&mut self, key: &[u8]) {
+        self.remove(key)
     }
 }
 
