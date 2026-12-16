@@ -31,6 +31,8 @@ impl Entries<'_> {
 
     /// Include a record and a small value a query can read without a
     /// second lookup. Repeating an identical entry in one record is benign.
+    /// Two projections for the same key of one record fail with
+    /// [Error::Definition], even on a unique index.
     pub fn cover(&mut self, key: impl AsRef<[u8]>, projection: impl AsRef<[u8]>) -> Result<()> {
         let (key, value) = self
             .path
@@ -38,7 +40,9 @@ impl Entries<'_> {
         if let Some((_, existing)) = self.output.rows.get(&key) {
             return if *existing == value {
                 Ok(())
-            } else if self.path.unique {
+            } else if self.path.unique && !existing.starts_with(&value[..2 + self.primary.len()]) {
+                // Unique entries start with the length-prefixed primary
+                // key. A distinct record already claimed this key.
                 Err(Error::Unique(self.path.name))
             } else {
                 Err(Error::Definition(

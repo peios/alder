@@ -107,6 +107,7 @@ impl<R: Record> Query<'_, R> {
     }
 
     /// Select all rows with this exact logical key, replacing earlier bounds.
+    /// A key too large for the index has no matches.
     #[must_use]
     pub fn equal(self, key: impl AsRef<[u8]>) -> Self {
         self.select(Scan::exact(key))
@@ -136,7 +137,7 @@ impl<R: Record> Query<'_, R> {
     }
 
     fn execute<'t>(&self, tx: &'t ReadTransaction, projections: bool) -> Result<IndexCursor<'t>> {
-        let scan = self.path.scan(&self.scan)?;
+        let scan = self.path.scan(&self.scan);
         let store = &self.collection.store;
         let source = if self.path.id == 0 || (!self.path.unique && !projections) {
             Source::Keys(tx.key_cursor(store, scan)?)
@@ -156,7 +157,7 @@ impl<R: Record> Query<'_, R> {
     /// use ordinary Rust iteration on these results.
     pub fn records<'t>(&self, tx: &'t ReadTransaction) -> Result<Records<'t, R>> {
         let source = if self.path.id == 0 {
-            Rows::Primary(tx.cursor(&self.collection.store, self.path.scan(&self.scan)?)?)
+            Rows::Primary(tx.cursor(&self.collection.store, self.path.scan(&self.scan))?)
         } else {
             Rows::Secondary(self.keys(tx)?)
         };

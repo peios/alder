@@ -15,7 +15,7 @@ pub enum Error {
     /// The collection belongs to another mapping.
     #[error("incompatible collection format")]
     WrongFormat,
-    /// A record or index declaration is invalid.
+    /// Invalid declaration or an extractor result inconsistent with it.
     #[error("invalid record definition: {0}")]
     Definition(&'static str),
     /// Application encoding or decoding failed.

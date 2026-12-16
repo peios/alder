@@ -120,14 +120,14 @@ pub(crate) const PRIMARY: Path = Path {
 };
 
 impl Path {
-    fn key(self, value: &[u8]) -> Result<Vec<u8>> {
-        if value.len() > MAX_KEY_SIZE - 2 {
-            return Err(Error::Limit("index key"));
-        }
-        let mut key = self.id.to_be_bytes().to_vec();
+    /// Include enough of an oversized probe to compare it to any storable
+    /// key, without expanding an arbitrarily large search bound.
+    fn key(self, value: &[u8]) -> Vec<u8> {
+        let value = &value[..value.len().min(MAX_KEY_SIZE - 1)];
+        let mut key = Vec::with_capacity(value.len() + 4);
+        key.extend(self.id.to_be_bytes());
         if !self.unique && self.width.is_none() {
             // The delimiter sorts before every extension, including zero.
-            key.reserve(value.len() + 2);
             for &b in value {
                 key.push(b);
                 if b == 0 {
@@ -138,10 +138,7 @@ impl Path {
         } else {
             key.extend(value);
         }
-        if key.len() > MAX_KEY_SIZE {
-            return Err(Error::Limit("encoded index key"));
-        }
-        Ok(key)
+        key
     }
 
     pub(crate) fn encode(
@@ -153,7 +150,10 @@ impl Path {
         if self.width.is_some_and(|w| w != value.len()) {
             return Err(Error::Definition("index key has the wrong width"));
         }
-        let mut key = self.key(value)?;
+        let mut key = self.key(value);
+        if key.len() > MAX_KEY_SIZE {
+            return Err(Error::Limit("encoded index key"));
+        }
         if self.unique {
             if projection.len() > MAX_VALUE_SIZE - 2 - primary.len() {
                 return Err(Error::Limit("unique projection"));
@@ -175,21 +175,14 @@ impl Path {
     /// Map bounds on a *logical* key to every row with that key. An
     /// excluded lower bound skips the entire equal group. A bound on part
     /// of a fixed key sorts before every full key with that prefix.
-    fn bound(self, b: Bound<&[u8]>, lower: bool) -> Result<Bound<Vec<u8>>> {
+    fn bound(self, b: Bound<&[u8]>, lower: bool) -> Bound<Vec<u8>> {
         let v = match b {
-            Unbounded if lower => return Ok(Included(self.id.to_be_bytes().to_vec())),
-            Unbounded => return Ok(Excluded((self.id + 1).to_be_bytes().to_vec())),
+            Unbounded if lower => return Included(self.id.to_be_bytes().to_vec()),
+            Unbounded => return Excluded((self.id + 1).to_be_bytes().to_vec()),
             Included(v) | Excluded(v) => v,
         };
-        if self.unique {
-            return Ok(if matches!(b, Included(_)) {
-                Included(self.key(v)?)
-            } else {
-                Excluded(self.key(v)?)
-            });
-        }
         let mut after = matches!(b, Excluded(_)) == lower;
-        let probe = if let Some(w) = self.width {
+        let probe = if let Some(w) = self.width.filter(|_| !self.unique) {
             if v.len() != w {
                 after = v.len() > w;
             }
@@ -197,7 +190,17 @@ impl Path {
         } else {
             v
         };
-        let mut key = self.key(probe)?;
+        let mut key = self.key(probe);
+        if key.len() > MAX_KEY_SIZE {
+            // A stored key can equal the truncated prefix but cannot
+            // extend it. The original bound falls just after that prefix
+            // for both inclusive and exclusive comparisons.
+            key.truncate(MAX_KEY_SIZE);
+            return if lower { Excluded(key) } else { Included(key) };
+        }
+        if self.unique {
+            return b.map(|_| key);
+        }
         if after {
             // There is always a successor because the index number cannot be 65535.
             while key.last() == Some(&255) {
@@ -205,19 +208,19 @@ impl Path {
             }
             *key.last_mut().unwrap() += 1;
         }
-        Ok(if lower { Included(key) } else { Excluded(key) })
+        if lower { Included(key) } else { Excluded(key) }
     }
 
-    pub(crate) fn scan(self, requested: &Scan) -> Result<Scan> {
+    pub(crate) fn scan(self, requested: &Scan) -> Scan {
         let (start, end) = requested.bounds();
-        let mut scan = Scan::range((self.bound(start, true)?, self.bound(end, false)?));
+        let mut scan = Scan::range((self.bound(start, true), self.bound(end, false)));
         if requested.is_reversed() {
             scan = scan.reverse()
         }
         if let Some(n) = requested.row_limit() {
             scan = scan.limit(n)
         }
-        Ok(scan)
+        scan
     }
 
     /// Split a non-unique key in place and return the primary key.

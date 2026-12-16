@@ -25,7 +25,7 @@ impl<R: Record> Collection<R> {
     pub fn verify(&self, tx: &ReadTransaction) -> Result<Verification> {
         let mut records = 0;
         let mut expected = vec![0u64; R::INDEXES.len()];
-        for row in tx.cursor(&self.store, PRIMARY.scan(&Scan::all())?)? {
+        for row in tx.cursor(&self.store, PRIMARY.scan(&Scan::all()))? {
             let (key, value) = row?;
             let pk = &key[2..];
             let record = decode::<R>(pk, &value)?;

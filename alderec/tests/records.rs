@@ -349,10 +349,10 @@ fn conflicting_projections_for_one_key_are_rejected() {
     let db = memory(Isolation::Serializable);
     let mut tx = db.write().unwrap();
     let coll = Collection::<Doubled>::create(&mut tx, "doubled").unwrap();
-    // Observed: the unique index fails first, with Unique although only one record is involved.
+    // Only one record is involved, so there is no competing claim.
     fails!(
         coll.put(&mut tx, &Doubled(b"k".to_vec())),
-        Error::Unique("unique")
+        Error::Definition(_)
     );
     assert!(!coll.contains(&tx, "k").unwrap());
     tx.commit().unwrap();
@@ -1718,8 +1718,5 @@ fn oversized_keys_are_limits_not_corruption() {
         .equal(vec![0; max / 2 + 8])
         .keys(&tx)
         .map(|c| c.count());
-    match bound {
-        Ok(0) | Err(Error::Limit(_)) | Err(Error::Storage(alder::Error::Limit(_))) => {}
-        other => panic!("long bound: {other:?}"),
-    }
+    assert_eq!(bound.unwrap(), 0);
 }
