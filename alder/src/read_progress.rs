@@ -248,6 +248,36 @@ fn a_tight_history_reservation_only_pauses_new_views() {
 }
 
 #[test]
+fn exclusive_turn_waits_for_an_expired_writer_already_past_validation() {
+    let (db, dev, s, _) = fixture(cached());
+    let (db, s) = (&db, &s);
+    let expires = Instant::now() + Duration::from_millis(250);
+    let mut prior = db.write_exclusive_until(expires).unwrap();
+    prior.put(s, key(800), b"after").unwrap();
+    scope(|sc| {
+        let (entered, release) = dev.episode();
+        let in_flight = bg(sc, move || {
+            HOLD_SYNC.set(true);
+            prior.commit()
+        });
+        within(&entered, SAFETY, "commit at flush").unwrap();
+        sleep(expires.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
+        let blocked = bg(sc, || {
+            db.write_exclusive_until(Instant::now() + Duration::from_millis(10))
+        });
+        let refusal = within(&blocked, SAFETY, "turn timeout");
+        drop(release);
+        let receipt = within(&in_flight, SAFETY, "prior publication")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(refusal.unwrap(), Err(Error::Busy)));
+        let turn = db.write_exclusive_until(Instant::now() + SAFETY).unwrap();
+        assert_eq!(turn.sequence(), receipt.sequence());
+        assert_eq!(turn.get(s, key(800)).unwrap().unwrap(), b"after");
+    });
+}
+
+#[test]
 fn stats_report_a_queue_when_the_publisher_is_waiting_for_io() {
     let (db, dev, s, _) = fixture(cached());
     let held = db.read().unwrap();

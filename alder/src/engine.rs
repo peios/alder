@@ -159,19 +159,30 @@ impl Inner {
             drop(view);
             drop(self.writer.lock().map_err(|_| Error::Stopped)?);
         };
+        let seq = if durable { view.durable } else { view.seq };
+        let lease = Lease::acquire(self, seq, writer)?;
+        Ok(self.registered_view(&view, lease, writer, durable))
+    }
+
+    pub(crate) fn registered_view(
+        self: &Arc<Self>,
+        view: &Published,
+        lease: Lease,
+        writer: bool,
+        durable: bool,
+    ) -> ReadTransaction {
         let (seq, catalog) = if durable {
             (view.durable, view.stable_catalog.clone())
         } else {
             (view.seq, view.catalog.clone())
         };
-        let lease = Lease::acquire(self, seq, writer)?;
         let pending = writer.then(|| {
             Box::new(Pending::new(
                 self.clone(),
                 self.options.isolation == Isolation::Serializable,
             ))
         });
-        Ok(ReadTransaction {
+        ReadTransaction {
             lease,
             seq,
             catalog,
@@ -180,7 +191,7 @@ impl Inner {
             stable: self.persistent && !writer && seq <= view.durable,
             private: None,
             closed: false,
-        })
+        }
     }
 }
 

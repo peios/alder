@@ -2,11 +2,12 @@
 //! publication read guard before reserving a slot. This also protects the
 //! handoff of a read to a physical pin and an owned set of history rows.
 mod readers;
+mod turn;
 use self::readers::Readers;
 use crate::engine::Inner;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, atomic};
+use std::sync::{Arc, Weak, atomic};
 use std::time::{Duration, Instant};
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
@@ -31,6 +32,8 @@ pub(crate) struct Registry {
     leases: BTreeMap<u64, Entry>,
     positions: BTreeMap<u64, usize>,
     writers: usize,
+    waiting: Weak<turn::Ticket>,
+    exclusive: Option<u64>,
     gate: Gate,
 }
 
@@ -40,18 +43,39 @@ impl Registry {
     }
 
     pub(crate) fn acquire(&mut self, db: &Arc<Inner>, seq: u64, writer: bool) -> Result<Lease> {
-        if self.gate == Gate::Draining || (writer && self.gate != Gate::Open) {
+        self.expire();
+        if self.gate == Gate::Draining
+            || (writer && (self.gate != Gate::Open || self.exclusive_writer()))
+        {
             return Err(Error::Busy);
         }
-        self.expire();
+        self.register(db, seq, writer, None)
+    }
+
+    fn register(
+        &mut self,
+        db: &Arc<Inner>,
+        seq: u64,
+        writer: bool,
+        exclusive: Option<Instant>,
+    ) -> Result<Lease> {
         let started = Instant::now();
-        let until = deadline(started, db.options.view_lifetime)?;
+        let mut until = deadline(started, db.options.view_lifetime)?;
+        if let Some(end) = exclusive {
+            if started >= end {
+                return Err(Error::Busy);
+            }
+            until = Some(until.map_or(end, |t| t.min(end)));
+        }
         let id = self.next;
         let next = self
             .next
             .checked_add(1)
             .ok_or(Error::Limit("transaction registrations"))?;
         self.fast.reserve(db.options.max_views)?;
+        if exclusive.is_some() {
+            self.exclusive = Some(id);
+        }
         self.next = next;
         self.leases.insert(
             id,
@@ -143,8 +167,13 @@ impl Registry {
     }
 
     pub(crate) fn expire(&mut self) {
-        // The lifetime is instance-wide and deadlines are allocated under
-        // this lock, in registration order.
+        // The one exclusive writer can have a shorter deadline. All
+        // other leases expire in registration order.
+        if let Some(id) = self.exclusive
+            && expired(self.leases[&id].until)
+        {
+            self.remove(id);
+        }
         while let Some((&id, entry)) = self.leases.first_key_value() {
             if !expired(entry.until) {
                 break;
@@ -161,13 +190,22 @@ impl Registry {
                 self.positions.remove(&entry.seq);
             }
             self.writers -= usize::from(entry.writer);
+            if self.exclusive == Some(id) {
+                self.exclusive = None;
+            }
+            if entry.writer
+                && self.writers == 0
+                && let Some(ticket) = self.waiting.upgrade()
+            {
+                ticket.ready.notify_one();
+            }
             self.fast.release();
         }
     }
 
     pub(crate) fn begin(&mut self) -> Result<()> {
         self.expire();
-        if self.gate != Gate::Open || self.writers != 0 {
+        if self.gate != Gate::Open || self.writers != 0 || self.exclusive_writer() {
             return Err(Error::Busy);
         }
         self.gate = Gate::Building;

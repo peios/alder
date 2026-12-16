@@ -66,6 +66,7 @@ impl Database {
             oldest_view: oldest_lease.map(|l| l.sequence),
             oldest_lease,
             active_writers: reg.writers(),
+            exclusive_writer: reg.exclusive_writer(),
             publishing,
             queued_writers,
             oldest_queued_for,
@@ -135,6 +136,9 @@ pub struct Stats {
     pub oldest_lease: Option<ViewInfo>,
     /// Active ordinary write transactions, included in active_views.
     pub active_writers: usize,
+    /// A writer is waiting for or holding an exclusive turn. This blocks
+    /// new ordinary writers while allowing readers and prior writers.
+    pub exclusive_writer: bool,
     /// A caller is leading an ordinary commit group.
     pub publishing: bool,
     /// Writers waiting to join a group, excluding the group being processed.
