@@ -13,7 +13,7 @@ const WORDS: usize = 64;
 const BITS: u64 = WORDS as u64 * 64;
 const START: u64 = DATA_START / BLOCK;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Arena {
     map: BTreeMap<u64, Box<[u64; WORDS]>>,
     free_from: u64,
@@ -51,12 +51,19 @@ impl Arena {
         &mut chunk[((id % BITS) / 64) as usize]
     }
 
-    fn allocate(&mut self, slots: u64) -> Result<u64> {
+    fn occupied(&self, id: u64) -> u64 {
+        self.map
+            .get(&(id / BITS))
+            .map_or(0, |m| m[((id % BITS) / 64) as usize])
+    }
+
+    fn allocate(&mut self, slots: u64, protected: Option<&Self>) -> Result<u64> {
         let mut id = self.free_from;
         while id < slots {
             let word = self.word(id);
-            if *word != u64::MAX {
-                let next = id + u64::from(word.trailing_ones());
+            let unavailable = *word | protected.map_or(0, |old| old.occupied(id));
+            if unavailable != u64::MAX {
+                let next = id + u64::from(unavailable.trailing_ones());
                 if next >= slots {
                     break;
                 }
@@ -71,6 +78,18 @@ impl Arena {
     }
 
     pub(super) fn release(&mut self, slots: &[u64]) -> Result<()> {
+        self.release_except(slots, None).map(|_| ())
+    }
+
+    // During maintenance the original tree is still the only valid root.
+    // Its removed pages drop out of our live count but stay unavailable
+    // for allocation until both anchors switch.
+    pub(super) fn release_except(
+        &mut self,
+        slots: &[u64],
+        protected: Option<&Self>,
+    ) -> Result<u64> {
+        let mut kept = 0;
         for &slot in slots {
             let id = slot
                 .checked_sub(START)
@@ -80,10 +99,18 @@ impl Arena {
                 return Err(Error::Corrupt("retired a free page"));
             }
             *word &= !bit(id);
-            self.free_from = self.free_from.min(id & !63);
+            if protected.is_some_and(|base| base.occupied(id) & bit(id) != 0) {
+                kept += 1;
+            } else {
+                self.free_from = self.free_from.min(id & !63);
+            }
             self.live -= 1;
         }
-        Ok(())
+        Ok(kept)
+    }
+
+    pub(super) fn unprotect(&mut self) {
+        self.free_from = 0;
     }
 
     pub(super) fn bytes(&self) -> usize {
@@ -96,6 +123,16 @@ impl Arena {
         slots: u64,
         tree: &Tree,
     ) -> Result<Option<Block>> {
+        self.seal_except(device, slots, tree, None)
+    }
+
+    pub(super) fn seal_except(
+        &mut self,
+        device: &dyn Device,
+        slots: u64,
+        tree: &Tree,
+        protected: Option<&Self>,
+    ) -> Result<Option<Block>> {
         let expected = self.live + tree.dirty_count();
         if expected > slots {
             return Err(Error::Corrupt("insufficient checkpoint space"));
@@ -104,6 +141,7 @@ impl Arena {
             arena: self,
             device,
             slots,
+            protected,
         })?;
         if self.live != expected {
             return Err(Error::Corrupt("incorrect dirty page count"));
@@ -120,11 +158,12 @@ struct Writer<'a> {
     arena: &'a mut Arena,
     device: &'a dyn Device,
     slots: u64,
+    protected: Option<&'a Arena>,
 }
 
 impl Sink for Writer<'_> {
     fn put(&mut self, bytes: &[u8; BLOCK_SIZE]) -> Result<Block> {
-        let slot = self.arena.allocate(self.slots)?;
+        let slot = self.arena.allocate(self.slots, self.protected)?;
         self.device.write(FileId::Data, slot * BLOCK, bytes)?;
         Ok(Block {
             slot,

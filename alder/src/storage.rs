@@ -8,6 +8,8 @@
 mod arena;
 mod log;
 mod meta;
+mod private;
+pub(crate) use private::Private;
 #[cfg(test)]
 mod tests;
 

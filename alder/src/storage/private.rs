@@ -1,0 +1,151 @@
+//! Exclusive maintenance. All reads use one private root. Only the final
+//! switch becomes public. No frame, reader or checkpoint can refer to a
+//! private page before that switch, so its storage may be reused as soon
+//! as the next private batch no longer needs it.
+use super::meta::{Anchor, Record, Tip};
+use super::{Arena, LOG_START, Storage};
+use crate::device::FileId;
+use crate::format::{Block, Changes, fresh_id};
+use crate::pager::Pager;
+use crate::tree::Tree;
+use crate::{Error, Result};
+use std::io;
+
+/// An allocation map for the private tree and a count of the original pages
+/// removed so far. Together with Storage::arena this covers exactly the union
+/// of both live roots without retaining a list of operations or changed keys.
+pub(crate) struct Private {
+    origin: Anchor,
+    arena: Arena,
+    removed: u64,
+    root: Option<Block>,
+    extra_slots: u64,
+}
+
+impl Private {
+    pub(crate) fn tree(&self) -> Tree {
+        Tree::from_disk(self.root)
+    }
+    pub(crate) fn bytes(&self) -> usize {
+        self.arena.bytes()
+    }
+    pub(crate) fn extra_pages(&self) -> u64 {
+        self.arena.live + self.removed - self.origin.live
+    }
+}
+
+impl Storage {
+    /// Hold the exclusive maintenance lease until this value is committed or
+    /// dropped. No other writer or outstanding private read may overlap stage.
+    pub(crate) fn begin_private(&self, extra_bytes: u64) -> Result<Private> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        if self.pending() {
+            return Err(Error::Busy);
+        }
+        Ok(Private {
+            origin: self.anchor,
+            arena: self.arena.clone(),
+            removed: 0,
+            root: self.anchor.root,
+            extra_slots: extra_bytes / super::BLOCK,
+        })
+    }
+
+    fn check_origin(&self, work: &Private) -> Result<()> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        if work.origin != self.anchor || self.pending() {
+            return Err(Error::StaleHandle);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stage(
+        &mut self,
+        work: &mut Private,
+        pager: &Pager,
+        changes: &Changes,
+    ) -> Result<()> {
+        self.check_origin(work)?;
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let plan = work.tree().edit(pager, changes)?;
+        if self.dirty_cost(&plan) > self.limits.dirty {
+            return Err(Error::Pressure("maintenance batch memory"));
+        }
+        let additional = work.extra_pages() + plan.tree.dirty_count();
+        if additional > work.extra_slots {
+            return Err(Error::Pressure("maintenance scratch space"));
+        }
+        let needed = work.origin.live + additional;
+        let d = self.device.as_ref();
+        match self.log.ensure(d, self.limits, needed, 0) {
+            Ok(()) => (),
+            Err(e @ Error::Pressure(_)) => return Err(e),
+            Err(e) => {
+                self.stopped = true;
+                return Err(e);
+            }
+        }
+        // Up to here any budget rejection leaves the private view unchanged.
+        // A failed emission invalidates the private allocation map and stops
+        // the instance. No durable publication has yet been attempted.
+        let base = Some(&self.arena);
+        work.root = work
+            .arena
+            .seal_except(d, self.log.slots(), &plan.tree, base)
+            .inspect_err(|_| self.stopped = true)?;
+        work.removed += work
+            .arena
+            .release_except(&plan.retired, base)
+            .inspect_err(|_| self.stopped = true)?;
+        Ok(())
+    }
+
+    /// last normally advances by one. A new, independent restored database
+    /// can instead import a complete logical snapshot at its source sequence.
+    pub(crate) fn finish_private(&mut self, mut work: Private, last: u64) -> Result<Tree> {
+        self.check_origin(&work)?;
+        if last <= self.seq() || last == u64::MAX {
+            return Err(Error::Limit("maintenance sequence"));
+        }
+        let tip = Tip {
+            seq: last,
+            offset: LOG_START,
+            previous: fresh_id()?,
+        };
+        let generation = self
+            .anchor
+            .generation
+            .checked_add(1)
+            .ok_or(Error::Limit("checkpoint generations exhausted"))?;
+        let anchor = Anchor {
+            db: self.anchor.db,
+            generation,
+            tip,
+            live: work.arena.live,
+            root: work.root,
+        };
+        let d = self.device.as_ref();
+        d.sync(FileId::Data).inspect_err(|_| self.stopped = true)?;
+        // A valid first anchor can make the entire new tree recoverable
+        // even if the write reports failure. Never promise to roll it back.
+        if let Err(e) = anchor.write(d, 0).and_then(|()| anchor.write(d, 1)) {
+            self.stopped = true;
+            return Err(Error::Indeterminate(match e {
+                Error::Io(e) => e,
+                other => io::Error::other(other),
+            }));
+        }
+        work.arena.unprotect();
+        self.arena = work.arena;
+        self.anchor = anchor;
+        self.log.tip = tip;
+        self.peak = anchor.live;
+        Ok(Tree::from_disk(anchor.root))
+    }
+}

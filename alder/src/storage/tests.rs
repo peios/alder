@@ -293,6 +293,105 @@ fn failed_growth_is_precommit_and_storage_can_continue() {
     open(d).unwrap().check(1);
 }
 
+fn initial_database() -> Image {
+    let mut t = open(empty()).unwrap();
+    t.append(&batch(1), 1, true).unwrap();
+    t.seal().unwrap();
+    t.dev.image().after_power_loss(Survivors::Nothing)
+}
+
+fn staged(t: &mut Trial) -> Private {
+    let mut work = t.disk.begin_private(6 * BLOCK).unwrap();
+    // Each private root occupies three blocks. Preserve all three original
+    // blocks at every step, and restrict scratch to two private versions.
+    for i in 2..=13 {
+        t.disk.stage(&mut work, &t.pager, &batch(i)).unwrap();
+        assert_eq!(work.extra_pages(), 3);
+        assert_eq!(work.tree().get(&t.pager, &key(1)).unwrap(), Some(vec![i]));
+        t.check(1);
+    }
+    work
+}
+
+#[test]
+fn maintenance_reuses_only_unpublished_blocks() {
+    let mut t = open(initial_database()).unwrap();
+    drop(staged(&mut t));
+    t.check(1);
+    open(t.dev.image()).unwrap().check(1);
+    let work = staged(&mut t);
+    let begin = t.dev.position();
+    t.tree = t.disk.finish_private(work, 13).unwrap();
+    let ack = t.dev.position();
+    t.check(13);
+    t.append(&batch(14), 14, true).unwrap();
+    let mut count = 0;
+    for cut in t.dev.trace().crashes(Cuts {
+        stride: 7,
+        ..cuts()
+    }) {
+        let after = open(cut.image).unwrap_or_else(|e| panic!("{:?}: {e}", cut.point));
+        let n = after.disk.seq();
+        assert!(matches!(n, 1 | 13 | 14));
+        if cut.point.cut < begin {
+            assert_eq!(n, 1)
+        }
+        if cut.point.cut >= ack {
+            assert!(n >= 13)
+        }
+        if cut.point.cut >= t.dev.position() {
+            assert_eq!(n, 14)
+        }
+        after.check(n as u8);
+        count += 1;
+    }
+    assert!(count > 100);
+    eprintln!("checked {count} interruptions across maintenance, abort and an ordinary commit");
+}
+
+#[test]
+fn maintenance_pressure_preserves_the_original_and_private_view() {
+    let mut t = open(initial_database()).unwrap();
+    let mut work = t.disk.begin_private(5 * BLOCK).unwrap();
+    t.disk.stage(&mut work, &t.pager, &batch(2)).unwrap();
+    assert!(matches!(
+        t.disk.stage(&mut work, &t.pager, &batch(3)),
+        Err(Error::Pressure(_))
+    ));
+    assert_eq!(work.tree().get(&t.pager, &key(1)).unwrap(), Some(vec![2]));
+    assert!(!t.disk.stopped());
+    drop(work);
+    t.check(1);
+    t.append(&batch(3), 3, true).unwrap();
+    t.seal().unwrap();
+    open(t.dev.image()).unwrap().check(3);
+}
+
+#[test]
+fn maintenance_publication_error_classification() {
+    let image = initial_database();
+    for (call, skip, unknown) in [
+        (Call::Sync, 0, false),
+        (Call::Write, 0, true),
+        (Call::Sync, 1, true),
+        (Call::Write, 1, true),
+        (Call::Sync, 2, true),
+    ] {
+        let mut t = open(image.clone()).unwrap();
+        let work = staged(&mut t);
+        t.dev
+            .inject(Fault::on(call).file(Data).after(skip).partial(109));
+        let result = t.disk.finish_private(work, 13);
+        assert!(t.disk.stopped());
+        assert_eq!(matches!(result, Err(Error::Indeterminate(_))), unknown);
+        let recovered = open(t.dev.image().after_power_loss(Survivors::Nothing)).unwrap();
+        if !unknown {
+            recovered.check(1)
+        }
+        assert!(matches!(recovered.disk.seq(), 1 | 13));
+    }
+}
+
 #[test]
 fn ambiguous_failures_stop_the_writer() {
     let mut t = open(empty()).unwrap();
