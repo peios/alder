@@ -21,6 +21,7 @@ pub(crate) struct Plan {
 struct Patch<'a> {
     src: &'a Pager,
     retired: Vec<u64>,
+    remaining: usize,
 }
 
 enum Cell<'a> {
@@ -37,6 +38,13 @@ struct Item<'a> {
 
 impl Tree {
     pub(crate) fn edit(&self, src: &Pager, edits: &Changes) -> Result<Plan> {
+        self.edit_bounded(src, edits, usize::MAX)
+    }
+
+    /// Cap the builder as pages are produced. Scattered small changes may
+    /// touch a page per key. Counting only after construction can transiently
+    /// materialise orders of magnitude more data than the host permits.
+    pub(crate) fn edit_bounded(&self, src: &Pager, edits: &Changes, bytes: usize) -> Result<Plan> {
         if edits.is_empty() {
             return Ok(Plan {
                 tree: self.clone(),
@@ -46,6 +54,7 @@ impl Tree {
         let mut patch = Patch {
             src,
             retired: Vec::new(),
+            remaining: bytes,
         };
         let mut rows = Vec::with_capacity(edits.len());
         for (k, v) in edits {
@@ -83,7 +92,7 @@ impl Patch<'_> {
             Some(link) => self.rewrite(link, edits, depth)?,
         };
         while children.len() > 1 {
-            children = parents(children)?;
+            children = parents(children, &mut self.remaining)?;
         }
         let Some(child) = children.pop() else {
             return Ok(None);
@@ -100,11 +109,17 @@ impl Patch<'_> {
             }
             let child = frame.child(0)?;
             if let Link::Disk(block) = root {
-                self.retired.push(block.slot);
+                self.retire(block.slot)?;
             }
             root = child;
         }
         Ok(Some(root))
+    }
+
+    fn retire(&mut self, slot: u64) -> Result<()> {
+        charge(&mut self.remaining, 8)?;
+        self.retired.push(slot);
+        Ok(())
     }
 
     fn rewrite(&mut self, old: &Link, mut edits: &[Edit<'_>], depth: usize) -> Result<Vec<Child>> {
@@ -112,7 +127,7 @@ impl Patch<'_> {
             return Err(Error::Limit("tree depth"));
         }
         if let Link::Disk(block) = old {
-            self.retired.push(block.slot);
+            self.retire(block.slot)?;
         }
         let frame = old.frame(self.src)?;
         if let Some(leaf) = frame.leaf() {
@@ -135,7 +150,7 @@ impl Patch<'_> {
                 edits = &edits[n..];
             }
         }
-        parents(out)
+        parents(out, &mut self.remaining)
     }
 
     fn merge<'a>(
@@ -190,10 +205,7 @@ impl Patch<'_> {
                 {
                     let raw = l.page.value(i - 1);
                     if blob::resident(raw, l.pending)?.is_none() {
-                        Blob::decode(raw)?.visit(self.src, |at| {
-                            self.retired.push(at.slot);
-                            Ok(())
-                        })?;
+                        Blob::decode(raw)?.visit(self.src, |at| self.retire(at.slot))?;
                     }
                 }
                 if let Some(bytes) = value {
@@ -210,7 +222,7 @@ impl Patch<'_> {
                 edits = &edits[1..];
             }
         }
-        leaves(out)
+        leaves(out, &mut self.remaining)
     }
 }
 
@@ -251,7 +263,14 @@ fn group_len(entries: &[Entry<'_>]) -> usize {
     (lo * 4 / 5).max(2).min(lo)
 }
 
-fn parents(edges: Vec<Child>) -> Result<Vec<Child>> {
+fn charge(remaining: &mut usize, n: usize) -> Result<()> {
+    *remaining = remaining
+        .checked_sub(n)
+        .ok_or(Error::Pressure("tree planning memory"))?;
+    Ok(())
+}
+
+fn parents(edges: Vec<Child>, remaining: &mut usize) -> Result<Vec<Child>> {
     let mut result = Vec::new();
     let dummy = [0; Block::WIDTH];
     let entries: Vec<_> = edges
@@ -267,12 +286,15 @@ fn parents(edges: Vec<Child>) -> Result<Vec<Child>> {
         let n = group_len(&entries[i..]);
         let group = &edges[i..i + n];
         let mut memory = size_of::<Node>() + 16;
+        let mut shared = 0;
         let mut dirty = 1;
         for c in group {
             let (count, heap) = c.target.cost();
             dirty += count;
+            shared += heap;
             memory += size_of::<Child>() + 16 + c.minimum.len() + heap;
         }
+        charge(remaining, memory - shared)?;
         let node = Node {
             height: group
                 .iter()
@@ -293,7 +315,7 @@ fn parents(edges: Vec<Child>) -> Result<Vec<Child>> {
     Ok(result)
 }
 
-fn leaves(items: Vec<Item<'_>>) -> Result<Vec<Child>> {
+fn leaves(items: Vec<Item<'_>>, remaining: &mut usize) -> Result<Vec<Child>> {
     // Descriptor widths are fixed. Decide all page boundaries before assigning
     // temporary per-leaf indices, which never appear in a persisted image.
     let dummy = [0; DESCRIPTOR];
@@ -318,6 +340,7 @@ fn leaves(items: Vec<Item<'_>>) -> Result<Vec<Child>> {
     while start < entries.len() {
         let n = group_len(&entries[start..]);
         let mut memory = size_of::<Leaf>() + size_of::<Node>() + 16;
+        let mut shared = 0;
         let mut dirty = 1;
         let mut pending = Vec::new();
         let mut suffixes = Vec::new();
@@ -336,6 +359,7 @@ fn leaves(items: Vec<Item<'_>>) -> Result<Vec<Child>> {
                 }
                 Cell::Suffix(target) => {
                     let (count, heap) = target.cost();
+                    shared += heap;
                     memory += size_of::<Link>() + heap;
                     dirty += count;
                     dst[8..16].copy_from_slice(&(suffixes.len() as u64).to_le_bytes());
@@ -343,6 +367,7 @@ fn leaves(items: Vec<Item<'_>>) -> Result<Vec<Child>> {
                 }
             }
         }
+        charge(remaining, memory - shared)?;
         let mut group = entries[start..start + n].to_vec();
         for ((entry, slot), item) in group
             .iter_mut()

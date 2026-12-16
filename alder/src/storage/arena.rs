@@ -113,6 +113,32 @@ impl Arena {
         self.free_from = 0;
     }
 
+    pub(super) fn union(&self, other: &Self) -> Self {
+        let mut result = self.clone();
+        for (k, words) in &other.map {
+            let entry = result.map.entry(*k).or_insert_with(|| Box::new([0; WORDS]));
+            for (dst, &src) in entry.iter_mut().zip(words.iter()) {
+                result.live += u64::from((src & !*dst).count_ones());
+                *dst |= src;
+            }
+        }
+        result
+    }
+
+    pub(super) fn absent_from(&self, other: &Self) -> u64 {
+        self.map
+            .iter()
+            .map(|(k, words)| {
+                let rhs = other.map.get(k);
+                words
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &src)| u64::from((src & !rhs.map_or(0, |b| b[i])).count_ones()))
+                    .sum::<u64>()
+            })
+            .sum()
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.map.len() * (WORDS * 8 + 64)
     }

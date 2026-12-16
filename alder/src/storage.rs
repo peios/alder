@@ -263,7 +263,16 @@ impl Storage {
         }
         // One plan, from the exact current physical root, in exactly the
         // grouping the replay engine will see. Never accept a caller's plan.
-        let plan = self.current.edit(pager, changes)?;
+        let plan = self
+            .current
+            .edit_bounded(pager, changes, self.limits.dirty)
+            .map_err(|e| match e {
+                Error::Pressure("tree planning memory") if !self.pending() => {
+                    Error::Limit("dirty memory budget")
+                }
+                Error::Pressure("tree planning memory") => Error::Pressure("dirty memory budget"),
+                other => other,
+            })?;
         if self.dirty_cost(&plan) > self.limits.dirty {
             return Err(if self.pending() {
                 Error::Pressure("dirty memory budget")

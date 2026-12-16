@@ -305,7 +305,7 @@ impl Inner {
                 group.level == Durability::Durable,
             )?
         } else {
-            let plan = tree.edit(&self.pager, &group.changes)?;
+            let plan = tree.edit_bounded(&self.pager, &group.changes, self.options.dirty_bytes)?;
             if plan.tree.memory() > self.options.dirty_bytes {
                 return Err(Error::Pressure("memory database size"));
             }

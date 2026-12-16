@@ -81,10 +81,59 @@ impl Storage {
         if changes.is_empty() {
             return Ok(());
         }
-        let plan = work.tree().edit(pager, changes)?;
-        if self.dirty_cost(&plan) > self.limits.dirty {
-            return Err(Error::Pressure("maintenance batch memory"));
+        match self.part(work, pager, changes, None) {
+            Err(Error::Pressure("tree planning memory")) if changes.len() > 1 => (),
+            other => return other,
         }
+        // Protect both the committed base and the private root at entry.
+        // Any successfully emitted sub-batches can then be discarded on
+        // error, without retaining their writes or undoing a single page.
+        let frozen = self.arena.union(&work.arena);
+        let mut trial = Private {
+            lease: work.lease.clone(),
+            origin: work.origin,
+            arena: work.arena.clone(),
+            removed: work.removed,
+            root: work.root,
+            extra_slots: work.extra_slots,
+        };
+        self.parts(&mut trial, pager, changes.clone(), &frozen)?;
+        trial.removed = self.arena.absent_from(&trial.arena);
+        trial.arena.unprotect();
+        *work = trial;
+        Ok(())
+    }
+
+    fn parts(
+        &mut self,
+        work: &mut Private,
+        pager: &Pager,
+        mut changes: Changes,
+        frozen: &Arena,
+    ) -> Result<()> {
+        let mid = changes.keys().nth(changes.len() / 2).unwrap().clone();
+        let right = changes.split_off(&mid);
+        for half in [changes, right] {
+            match self.part(work, pager, &half, Some(frozen)) {
+                Err(Error::Pressure("tree planning memory")) if half.len() > 1 => {
+                    self.parts(work, pager, half, frozen)?
+                }
+                other => other?,
+            }
+        }
+        Ok(())
+    }
+
+    fn part(
+        &mut self,
+        work: &mut Private,
+        pager: &Pager,
+        changes: &Changes,
+        frozen: Option<&Arena>,
+    ) -> Result<()> {
+        let plan = work
+            .tree()
+            .edit_bounded(pager, changes, self.limits.dirty)?;
         let additional = work.extra_pages() + plan.tree.dirty_count();
         if additional > work.extra_slots {
             return Err(Error::Pressure("maintenance scratch space"));
@@ -108,7 +157,7 @@ impl Storage {
         // Up to here any budget rejection leaves the private view unchanged.
         // A failed emission invalidates the private allocation map and stops
         // the instance. No durable publication has yet been attempted.
-        let base = Some(&self.arena);
+        let base = Some(frozen.unwrap_or(&self.arena));
         work.root = work
             .arena
             .seal_except(d, self.log.slots(), &plan.tree, base)

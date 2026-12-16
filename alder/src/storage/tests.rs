@@ -405,6 +405,69 @@ fn overlapping_private_writers_cannot_obtain_the_same_free_slots() {
 }
 
 #[test]
+fn failed_internal_split_preserves_the_previous_private_tree() {
+    let mut t = open(initial_database()).unwrap();
+    t.disk.limits.dirty = 12000;
+    let mut work = t.disk.begin_private(10 * BLOCK).unwrap();
+    t.disk.stage(&mut work, &t.pager, &batch(2)).unwrap();
+    let start = t.dev.position();
+    let edits = (4..=18)
+        .map(|n| (key(n), Some(vec![n; 5400].into())))
+        .collect();
+    assert!(matches!(
+        t.disk.stage(&mut work, &t.pager, &edits),
+        Err(Error::Pressure("maintenance scratch space"))
+    ));
+    assert!(t.dev.position() > start);
+    assert_eq!(
+        work.tree().get(&t.pager, &key(2)).unwrap(),
+        Some(vec![2; 4300])
+    );
+    for i in 4..=18 {
+        assert!(work.tree().get(&t.pager, &key(i)).unwrap().is_none())
+    }
+    // Work is still usable after a rejected stage. Publish just the
+    // previously successful batch plus the new change.
+    t.disk.stage(&mut work, &t.pager, &batch(3)).unwrap();
+    t.tree = t.disk.finish_private(work, 3).unwrap();
+    let db = open(t.dev.image()).unwrap();
+    db.check(3);
+    for i in 4..=18 {
+        assert!(db.tree.get(&db.pager, &key(i)).unwrap().is_none())
+    }
+}
+
+#[test]
+fn recursive_private_staging_cannot_steal_old_or_committed_pages() {
+    let mut t = open(initial_database()).unwrap();
+    t.disk.limits.dirty = 12000;
+    let mut work = t.disk.begin_private(256 * BLOCK).unwrap();
+    for round in 1..=3 {
+        let edits = (5..=28)
+            .map(|n| (key(n), Some(vec![round; 4200].into())))
+            .collect();
+        t.disk.stage(&mut work, &t.pager, &edits).unwrap();
+        for n in 5..=28 {
+            assert_eq!(
+                work.tree().get(&t.pager, &key(n)).unwrap(),
+                Some(vec![round; 4200])
+            );
+            assert!(t.tree.get(&t.pager, &key(n)).unwrap().is_none());
+        }
+        assert!(work.extra_pages() < 55);
+        open(t.dev.image()).unwrap().check(1);
+    }
+    t.tree = t.disk.finish_private(work, 2).unwrap();
+    let db = open(t.dev.image()).unwrap();
+    for n in 5..=28 {
+        assert_eq!(
+            db.tree.get(&db.pager, &key(n)).unwrap(),
+            Some(vec![3; 4200])
+        )
+    }
+}
+
+#[test]
 fn previous_replay_cut_cannot_make_one_group_exceed_its_old_budget() {
     let mut t = open(empty()).unwrap();
     let mut updates = batch(1);

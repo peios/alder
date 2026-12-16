@@ -41,7 +41,7 @@ fn verify(db: &Database, n: usize, start: usize, note: &[u8]) {
     assert_eq!(Stamp::decode(&key).unwrap().sequence(), r.sequence());
 }
 
-fn replace(db: &Database, n: usize, initial: bool) {
+fn replace(db: &Database, n: usize, initial: bool, shuffled: bool) {
     let held = db.read_durable().unwrap();
     let position = held.durable_position().unwrap();
     let members = held.store("members").unwrap();
@@ -53,7 +53,20 @@ fn replace(db: &Database, n: usize, initial: bool) {
     let start = Instant::now();
     let mut high = 0;
     let mut charge = 0;
-    for i in 0..n {
+    let mut order: Vec<usize> = if shuffled {
+        (0..n).collect()
+    } else {
+        Vec::new()
+    };
+    if shuffled {
+        let mut seed = 0xabc70965u64;
+        for i in (1..n).rev() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            order.swap(i, ((seed >> 16) as usize) % (i + 1));
+        }
+    }
+    let stream = (0..n).map(|idx| if shuffled { order[idx] } else { idx });
+    for (idx, i) in stream.enumerate() {
         if !initial {
             let (a, b) = pair(i);
             tx.remove(&members, a).unwrap();
@@ -62,7 +75,7 @@ fn replace(db: &Database, n: usize, initial: bool) {
         let (a, b) = pair(if initial { i } else { n + i });
         tx.put(&members, a, []).unwrap();
         tx.put(&groups, b, []).unwrap();
-        if (i + 1).is_multiple_of(BATCH) || i + 1 == n {
+        if (idx + 1).is_multiple_of(BATCH) || idx + 1 == n {
             charge = charge.max(tx.staged_bytes());
             tx.stage().unwrap();
             high = high.max(tx.scratch_bytes());
@@ -111,7 +124,45 @@ fn replace(db: &Database, n: usize, initial: bool) {
     );
 }
 
-fn exercise(n: usize) {
+#[cfg(target_os = "linux")]
+fn headers(path: &Path) -> [u8; 8192] {
+    use std::io::Read;
+    let mut bytes = [0; 8192];
+    std::fs::File::open(path.join("data.alder"))
+        .unwrap()
+        .read_exact(&mut bytes)
+        .unwrap();
+    bytes
+}
+
+// Reconstruct the durable states around the root switch on this disposable
+// database only. No data pages have been reused since the old anchor was live.
+// The small simulator separately covers torn writes before the data barrier.
+#[cfg(target_os = "linux")]
+fn interrupted_switch(path: &Path, options: &Options, n: usize, old: [u8; 8192]) {
+    use std::io::Write;
+    let new = headers(path);
+    assert_ne!(old, new);
+    for cut in [0, 80, 512, 4096, 4253, 8192] {
+        let mut torn = old;
+        torn[..cut].copy_from_slice(&new[..cut]);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path.join("data.alder"))
+            .unwrap();
+        file.write_all(&torn).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let recovered = options.open(path).unwrap();
+        if cut < 4096 {
+            verify(&recovered, n, 0, b"created")
+        } else {
+            verify(&recovered, n, n, b"replaced")
+        }
+    }
+}
+
+fn exercise(n: usize, shuffled: bool) {
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
     std::fs::create_dir_all(&target).unwrap();
     let dir = tempfile::tempdir_in(target).unwrap();
@@ -127,11 +178,15 @@ fn exercise(n: usize) {
     tx.create_store("groups").unwrap();
     tx.create_journal("changes").unwrap();
     tx.commit().unwrap();
-    replace(&db, n, true);
+    replace(&db, n, true, false);
     verify(&db, n, 0, b"created");
-    replace(&db, n, false);
+    #[cfg(target_os = "linux")]
+    let old = headers(&path);
+    replace(&db, n, false, shuffled);
     let cut = db.read_durable().unwrap().durable_position().unwrap();
     drop(db);
+    #[cfg(target_os = "linux")]
+    interrupted_switch(&path, &options, n, old);
     let db = options.open(&path).unwrap();
     verify(&db, n, n, b"replaced");
     assert_eq!(db.read_durable().unwrap().durable_position().unwrap(), cut);
@@ -164,17 +219,23 @@ fn exercise(n: usize) {
 
 #[test]
 fn bounded_batches() {
-    exercise(513)
+    exercise(513, false)
 }
 
 #[test]
 #[ignore = "explicit large maintenance qualification"]
 fn edit_count_boundary() {
-    exercise(65_536)
+    exercise(65_536, false)
+}
+
+#[test]
+#[ignore = "scattered membership updates with a small cache"]
+fn scattered_members() {
+    exercise(65_536, true)
 }
 
 #[test]
 #[ignore = "explicit million-member maintenance qualification"]
 fn one_million_members() {
-    exercise(1_000_000)
+    exercise(1_000_000, false)
 }
