@@ -1,8 +1,9 @@
 //! Two independent 4 KiB records in each file. The two data anchors are
 //! installed one at a time and both must stick before recycling any space.
-//! Log records alternate. A new witness is only submitted *after* the data
-//! it attests to has crossed its barrier. Thus a surviving witness always
-//! defines a required prefix, even if its own barrier was interrupted.
+//! Log records alternate. A surviving witness must always prove a recoverable
+//! prefix, even if interrupted before its own barrier. Either that entire
+//! prefix crossed an earlier barrier, or the only exception is a final
+//! one-block frame stored in full in this witness as well as in the log.
 use super::{BLOCK, DATA_START, LOG_START};
 use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Block, FORMAT, Id, hash};
@@ -10,6 +11,10 @@ use crate::{Error, Result};
 
 const CHECK: usize = BLOCK_SIZE - 16;
 const SPLITS: u32 = 1;
+// Only the log metadata supports v2. Old readers reject it explicitly.
+const WITH_COPY: u32 = 2;
+const COPY_START: usize = 88;
+const CAPACITY: usize = CHECK - COPY_START;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Tip {
@@ -44,7 +49,7 @@ pub(super) trait Record: Sized + Copy + Eq {
     fn body(&self, bytes: &mut [u8]);
     fn parse(db: Id, generation: u64, tip: Tip, body: &[u8]) -> Result<Self>;
 
-    fn bytes(&self) -> [u8; BLOCK_SIZE] {
+    fn header(&self) -> [u8; BLOCK_SIZE] {
         let (db, generation, tip) = self.fields();
         let mut raw = [0; BLOCK_SIZE];
         raw[..8].copy_from_slice(&Self::MAGIC);
@@ -56,6 +61,11 @@ pub(super) trait Record: Sized + Copy + Eq {
         raw[48..56].copy_from_slice(&tip.offset.to_le_bytes());
         raw[56..72].copy_from_slice(&tip.previous);
         self.body(&mut raw[72..CHECK]);
+        raw
+    }
+
+    fn bytes(&self) -> [u8; BLOCK_SIZE] {
+        let mut raw = self.header();
         let seal = hash(&raw[..CHECK]);
         raw[CHECK..].copy_from_slice(&seal);
         raw
@@ -76,7 +86,8 @@ pub(super) trait Record: Sized + Copy + Eq {
         if raw[..8] != Self::MAGIC {
             return Err(Error::Corrupt("unexpected file header"));
         }
-        if raw[8..12] != FORMAT.to_le_bytes() || raw[12..16] != SPLITS.to_le_bytes() {
+        let copied = Self::FILE == FileId::Log && raw[8..12] == WITH_COPY.to_le_bytes();
+        if (!copied && raw[8..12] != FORMAT.to_le_bytes()) || raw[12..16] != SPLITS.to_le_bytes() {
             return Err(Error::UnsupportedFormat);
         }
         let db = raw[16..32].try_into().unwrap();
@@ -95,7 +106,11 @@ pub(super) trait Record: Sized + Copy + Eq {
             return Err(Error::Corrupt("invalid persistent metadata"));
         }
         let record = Self::parse(db, generation, tip, &raw[72..CHECK])?;
-        if record.bytes() != raw {
+        if copied {
+            // All bytes through COPY_START are mandatory witness fields.
+            // Verify the data even when the primary frame happens to be intact.
+            recover_copy(&raw, tip)?;
+        } else if record.header()[..CHECK] != raw[..CHECK] {
             return Err(Error::Corrupt("noncanonical persistent metadata"));
         }
         Ok(Some(record))
@@ -188,4 +203,50 @@ impl Record for Witness {
             log_len,
         })
     }
+}
+
+/// The witness already contains the frame seal as its tip. The remaining
+/// bytes of a small frame are its leading CAPACITY bytes and a run of zeros.
+/// Check the exact bytes, so this also works for values ending in zeros.
+impl Witness {
+    pub(super) fn fits(frame: &[u8]) -> bool {
+        frame.len() == BLOCK_SIZE && frame[CAPACITY..CHECK].iter().all(|b| *b == 0)
+    }
+
+    pub(super) fn write_with_copy(self, d: &dyn Device, slot: usize, frame: &[u8]) -> Result<()> {
+        debug_assert!(Self::fits(frame));
+        debug_assert_eq!(frame[CHECK..], self.tip.previous);
+        let mut raw = self.header();
+        raw[8..12].copy_from_slice(&WITH_COPY.to_le_bytes());
+        raw[COPY_START..CHECK].copy_from_slice(&frame[..CAPACITY]);
+        let seal = hash(&raw[..CHECK]);
+        raw[CHECK..].copy_from_slice(&seal);
+        d.write(Self::FILE, slot as u64 * BLOCK, &raw)?;
+        d.sync(Self::FILE)?;
+        Ok(())
+    }
+
+    pub(super) fn copy(self, d: &dyn Device, slot: usize) -> Result<Option<Box<[u8; BLOCK_SIZE]>>> {
+        let mut raw = [0; BLOCK_SIZE];
+        d.read(Self::FILE, slot as u64 * BLOCK, &mut raw)?;
+        if raw[8..12] != WITH_COPY.to_le_bytes() {
+            return Ok(None);
+        }
+        let mut expected = self.header();
+        expected[8..12].copy_from_slice(&WITH_COPY.to_le_bytes());
+        if raw[..COPY_START] != expected[..COPY_START] || raw[CHECK..] != hash(&raw[..CHECK]) {
+            return Err(Error::Corrupt("log witness changed during recovery"));
+        }
+        Ok(Some(recover_copy(&raw, self.tip)?))
+    }
+}
+
+fn recover_copy(raw: &[u8; BLOCK_SIZE], tip: Tip) -> Result<Box<[u8; BLOCK_SIZE]>> {
+    let mut frame = Box::new([0; BLOCK_SIZE]);
+    frame[..CAPACITY].copy_from_slice(&raw[COPY_START..CHECK]);
+    frame[CHECK..].copy_from_slice(&tip.previous);
+    if tip.offset < LOG_START + BLOCK || hash(&frame[..CHECK]) != tip.previous {
+        return Err(Error::Corrupt("invalid embedded log frame"));
+    }
+    Ok(frame)
 }

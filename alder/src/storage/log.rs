@@ -11,6 +11,12 @@ pub(super) struct Log {
     pub tip: Tip,
 }
 
+pub(super) struct Verified {
+    pub(super) end: Tip,
+    // Only the frame ending exactly at the latest witness can need repair.
+    pub(super) repair: Option<(u64, Box<[u8; BLOCK_SIZE]>)>,
+}
+
 impl Log {
     pub(super) fn new(proof: Witness, slot: usize, tip: Tip) -> Self {
         Self { proof, slot, tip }
@@ -22,14 +28,35 @@ impl Log {
 
     /// No recorded bytes outside the verified chain can influence replay.
     /// Check the entire chain and required witness before repairing either file.
-    pub(super) fn verify(&self, d: &dyn Device, start: Tip) -> Result<Tip> {
+    pub(super) fn verify(&self, d: &dyn Device, start: Tip) -> Result<Verified> {
         if start.offset > self.proof.log_len {
             return Err(Error::Corrupt("checkpoint outside log"));
         }
         let physical = d.len(FileId::Log)?;
         let mut here = start;
+        let mut repair = None;
         let mut proved = here.seq >= self.proof.tip.seq;
-        while let Some((next, _)) = read(d, here, physical)? {
+        loop {
+            let next = if let Some((next, _)) = read(d, here, physical)? {
+                next
+            } else if !proved
+                && here.offset + BLOCK == self.proof.tip.offset
+                && let Some(raw) = self.proof.copy(d, self.slot)?
+            {
+                // Never bridge a gap, hide an I/O error, substitute for
+                // another linked frame, or install a copy from an old epoch.
+                let Some((seq, seal, _)) = redo::decode(&raw[..], here.seq + 1, here.previous)?
+                else {
+                    return Err(Error::Corrupt("unlinked embedded log frame"));
+                };
+                if seq != self.proof.tip.seq || seal != self.proof.tip.previous {
+                    return Err(Error::Corrupt("embedded log frame at wrong position"));
+                }
+                repair = Some((here.offset, raw));
+                self.proof.tip
+            } else {
+                break;
+            };
             if next.offset > self.proof.log_len {
                 return Err(Error::Corrupt("frame outside provisioned log"));
             }
@@ -41,7 +68,7 @@ impl Log {
         if !proved {
             return Err(Error::Corrupt("lost or damaged durable log prefix"));
         }
-        Ok(here)
+        Ok(Verified { end: here, repair })
     }
 
     /// Both the enlarged files and their new reservation must be durable
@@ -88,18 +115,22 @@ impl Log {
         next.data_len = grow(d, FileId::Data, next.data_len, data, limits.data)?;
         next.log_len = grow(d, FileId::Log, next.log_len, log, limits.log)?;
         if next != self.proof {
-            self.install(d, next)?;
+            self.install(d, next, None)?;
         }
         Ok(())
     }
 
-    fn install(&mut self, d: &dyn Device, mut next: Witness) -> Result<()> {
+    fn install(&mut self, d: &dyn Device, mut next: Witness, copy: Option<&[u8]>) -> Result<()> {
         next.generation = self
             .proof
             .generation
             .checked_add(1)
             .ok_or(Error::Limit("log generations exhausted"))?;
-        next.write(d, 1 - self.slot)?;
+        if let Some(frame) = copy {
+            next.write_with_copy(d, 1 - self.slot, frame)?;
+        } else {
+            next.write(d, 1 - self.slot)?;
+        }
         self.slot = 1 - self.slot;
         self.proof = next;
         Ok(())
@@ -119,6 +150,12 @@ impl Log {
         if offset > self.proof.log_len {
             return Err(Error::Corrupt("log append exceeds reservation"));
         }
+        // Log reuse starts at a durable anchor. Otherwise demand an exact
+        // witness of the preceding frame. A weak prefix always needs the
+        // ordinary two barriers, even if its last edit would fit.
+        let copy = durable
+            && (self.tip.offset == LOG_START || self.tip == self.proof.tip)
+            && Witness::fits(&raw);
         d.write(FileId::Log, self.tip.offset, &raw)
             .map_err(Error::Indeterminate)?;
         self.tip = Tip {
@@ -127,23 +164,31 @@ impl Log {
             previous,
         };
         if durable {
-            self.flush(d).map_err(|e| match e {
-                Error::Io(e) => Error::Indeterminate(e),
-                other => Error::Indeterminate(io::Error::other(other)),
-            })?;
+            self.confirm(d, copy.then_some(raw.as_slice()))
+                .map_err(|e| match e {
+                    Error::Io(e) => Error::Indeterminate(e),
+                    other => Error::Indeterminate(io::Error::other(other)),
+                })?;
         }
         Ok(())
     }
 
     pub(super) fn flush(&mut self, d: &dyn Device) -> Result<()> {
+        self.confirm(d, None)
+    }
+
+    fn confirm(&mut self, d: &dyn Device, copy: Option<&[u8]>) -> Result<()> {
         if self.proof.tip.seq < self.tip.seq {
-            d.sync(FileId::Log)?;
+            if copy.is_none() {
+                d.sync(FileId::Log)?;
+            }
             self.install(
                 d,
                 Witness {
                     tip: self.tip,
                     ..self.proof
                 },
+                copy,
             )?;
         }
         Ok(())

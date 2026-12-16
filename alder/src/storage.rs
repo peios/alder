@@ -128,11 +128,17 @@ impl Storage {
         let log = Log::new(proof, slot, anchor.tip);
         let mut tree = Tree::from_disk(anchor.root);
         let arena = Arena::load(&tree, pager, log.slots(), anchor.live)?;
-        let end = log.verify(d, anchor.tip)?;
+        let verified = log.verify(d, anchor.tip)?;
+        let end = verified.end;
 
         // A process crash may have left the winning anchor and log solely in
         // the OS cache. Re-establish them before touching the other anchor
         // or discarding even an apparently unused tail.
+        // Leave the witness untouched. Another crash either leaves its
+        // copy usable again or retains the complete primary frame.
+        if let Some((offset, bytes)) = verified.repair {
+            d.write(FileId::Log, offset, &bytes[..])?;
+        }
         d.sync(FileId::Log)?;
         d.sync(FileId::Data)?;
         d.recover_length(FileId::Log, proof.log_len)?;

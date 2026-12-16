@@ -3,6 +3,8 @@ use crate::device::FileId::{Data, Log as Wal};
 use crate::fault::{Call, Fault, FaultDevice, Image, Plan as Cuts, Survivors};
 use crate::format::Bytes;
 
+mod witness;
+
 const LIMITS: Limits = Limits {
     data: 64 << 20,
     log: 64 << 20,
