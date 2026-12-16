@@ -121,13 +121,15 @@ impl Storage {
         limits.validate()?;
         let d = device.as_ref();
         log::check_lengths(d, DATA_START, LOG_START, limits)?;
-        let (anchor, at) = Anchor::latest(d)?;
-        let (proof, slot) = Witness::latest(d)?;
+        let selected = Anchor::latest(d)?;
+        let (anchor, at) = (selected.record, selected.slot);
+        let witnesses = Witness::latest(d)?;
+        let proof = witnesses.record;
         if proof.db != anchor.db {
             return Err(Error::Corrupt("different database identities"));
         }
         log::check_lengths(d, proof.data_len, proof.log_len, limits)?;
-        let log = Log::new(proof, slot, anchor.tip);
+        let log = Log::new(proof, witnesses.slot, anchor.tip);
         let mut tree = Tree::from_disk(anchor.root);
         let arena = Arena::load(&tree, pager, log.slots(), anchor.live)?;
         let verified = log.verify(d, anchor.tip)?;
@@ -142,6 +144,7 @@ impl Storage {
             d.write(FileId::Log, offset, &bytes[..])?;
         }
         d.sync(FileId::Log)?;
+        witnesses.restore_pair(d)?;
         d.sync(FileId::Data)?;
         d.recover_length(FileId::Log, proof.log_len)?;
         d.recover_length(FileId::Data, proof.data_len)?;

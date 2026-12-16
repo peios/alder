@@ -98,7 +98,7 @@ fn no_gap_no_foreign_frame_and_no_ignored_read_error() {
     assert!(matches!(open(other), Err(Error::Corrupt(_))));
     // A buggy writer with a good outer seal but a damaged copy.
     let mut broken = image.clone();
-    let (_, slot) = Witness::latest(&t.dev).unwrap();
+    let slot = Witness::latest(&t.dev).unwrap().slot;
     let offset = slot as u64 * BLOCK;
     let mut raw = broken.read(Wal, offset, BLOCK_SIZE);
     raw[92] ^= 1;
@@ -164,4 +164,189 @@ fn failed_repair_cannot_destroy_the_only_good_copy() {
             95,
         );
     }
+}
+
+/// A torn header can become checksum-valid again when a later write
+/// changes a sector containing only zeros, without replacing the header.
+#[test]
+fn a_torn_witness_cannot_be_completed_by_a_write_in_a_new_epoch() {
+    let mut t = provision();
+    t.append(&change(1, 3871), 1, true).unwrap();
+    t.append(&change(2, 8), 2, true).unwrap();
+    let mut first = t.dev.image().after_power_loss(Survivors::Nothing);
+    let current = Witness::latest(&t.dev).unwrap().slot;
+    let slot = (1 - current) as u64 * BLOCK;
+    t.append(&change(3, 8), 3, true).unwrap();
+    let lost = t.dev.image().read(Wal, slot, BLOCK_SIZE);
+    // Lose the entire primary. The alternate header survives, except
+    // sector 3 still contains bytes of the first (large) witness.
+    first.overwrite(Wal, slot, &lost[..1536]);
+    first.overwrite(Wal, slot + 2048, &lost[2048..]);
+    let mut reopened = open(first).unwrap();
+    result(&reopened, 2, 8);
+    let mut second = reopened.dev.image().after_power_loss(Survivors::Nothing);
+    reopened.append(&change(3, 19), 3, true).unwrap();
+    // This time only sector 3 lands. It used to resurrect the lost
+    // epoch's witness with the higher generation and make open fail.
+    let replaced = reopened.dev.image().read(Wal, slot + 1536, 512);
+    second.overwrite(Wal, slot + 1536, &replaced);
+    result(&open(second).unwrap(), 2, 8);
+}
+
+fn merge_sectors(old: &[u8], new: &[u8], mask: u8) -> [u8; BLOCK_SIZE] {
+    let mut mixed = [0; BLOCK_SIZE];
+    for (i, bytes) in mixed.chunks_exact_mut(512).enumerate() {
+        let source = if mask & (1 << i) == 0 { old } else { new };
+        bytes.copy_from_slice(&source[i * 512..(i + 1) * 512]);
+    }
+    mixed
+}
+
+#[test]
+#[ignore = "exhaustive two-interruption qualification, run with --release"]
+fn all_sector_subsets_across_a_recovery_and_another_interruption() {
+    // Rewrite a large witness with a small one. Every sector of this
+    // alternate slot changes, including the sectors which become zero.
+    let mut t = provision();
+    t.append(&change(1, 3871), 1, true).unwrap();
+    t.append(&change(2, 8), 2, true).unwrap();
+    let old = t.dev.image();
+    let first_offset = (1 - Witness::latest(&t.dev).unwrap().slot) as u64 * BLOCK;
+    let a = old.read(Wal, first_offset, BLOCK_SIZE);
+    t.append(&change(3, 8), 3, true).unwrap();
+    let new = t.dev.image();
+    let b = new.read(Wal, first_offset, BLOCK_SIZE);
+    let mut checked = 0;
+    for had_primary in [false, true] {
+        for p in 0..=255u8 {
+            let left = merge_sectors(&a, &b, p);
+            let mut first = if had_primary {
+                new.clone()
+            } else {
+                old.clone()
+            };
+            first.overwrite(Wal, first_offset, &left);
+            let n = if had_primary || left[..] == b {
+                3u8
+            } else {
+                2u8
+            };
+            // 0 = second small frame missing, 1 = second small frame
+            // present, 2 = larger frame followed by plain witness,
+            // 3 = file growth followed by plain witness.
+            for mode in 0..4 {
+                let mut restarted = open(first.clone()).unwrap();
+                result(&restarted, n, 8);
+                let before = restarted.dev.image();
+                let width = if mode == 2 { 6400 } else { 13 };
+                if mode == 3 {
+                    let log = &mut restarted.disk.log;
+                    log.ensure(&restarted.dev, LIMITS, log.slots() + 1, 0)
+                        .unwrap();
+                } else {
+                    restarted
+                        .append(&change(n + 1, width), u64::from(n) + 1, true)
+                        .unwrap();
+                }
+                let second_offset = Witness::latest(&restarted.dev).unwrap().slot as u64 * BLOCK;
+                let after = restarted.dev.image();
+                let c = before.read(Wal, second_offset, BLOCK_SIZE);
+                let d = after.read(Wal, second_offset, BLOCK_SIZE);
+                for q in 0..=255u8 {
+                    let right = merge_sectors(&c, &d, q);
+                    let mut second = if mode == 0 {
+                        before.clone()
+                    } else {
+                        after.clone()
+                    };
+                    second.overwrite(Wal, second_offset, &right);
+                    let advanced = (mode != 3) && (mode != 0 || right[..] == d);
+                    let recovered = open(second).unwrap_or_else(|e| {
+                        panic!("first {had_primary} / {p:#x}, next {mode} / {q:#x}: {e}")
+                    });
+                    if advanced {
+                        result(&recovered, n + 1, width)
+                    } else {
+                        result(&recovered, n, 8)
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 524_288);
+    eprintln!("{checked} combinations of interrupted witnesses");
+}
+
+#[test]
+fn upgrade_is_recoverable_and_leaves_no_downgrade_slot() {
+    let mut older = empty();
+    for slot in 0..2 {
+        let offset = slot * BLOCK;
+        let mut raw = older.read(Wal, offset, BLOCK_SIZE);
+        raw[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let seal = hash(&raw[..BLOCK_SIZE - 16]);
+        raw[BLOCK_SIZE - 16..].copy_from_slice(&seal);
+        older.overwrite(Wal, offset, &raw);
+    }
+    let mut upgraded = open(older).unwrap();
+    for crash in upgraded.dev.trace().crashes(cuts()) {
+        let t = open(crash.image).unwrap_or_else(|e| panic!("{:?}: {e}", crash.point));
+        assert_eq!(t.disk.seq(), 0);
+        for offset in [0, BLOCK] {
+            assert_eq!(t.dev.image().read(Wal, offset + 8, 4), 2u32.to_le_bytes());
+        }
+    }
+    upgraded.append(&change(1, 1), 1, true).unwrap();
+    let _ = syncs(&mut upgraded, 2, 4800, true);
+    for offset in [0, BLOCK] {
+        assert_eq!(
+            upgraded.dev.image().read(Wal, offset + 8, 4),
+            2u32.to_le_bytes()
+        );
+    }
+}
+
+#[test]
+fn a_second_interruption_during_header_repair_cannot_poison_the_next_epoch() {
+    let mut t = provision();
+    t.append(&change(1, 3871), 1, true).unwrap();
+    t.append(&change(2, 8), 2, true).unwrap();
+    let mut lost = t.dev.image();
+    let slot = (1 - Witness::latest(&t.dev).unwrap().slot) as u64 * BLOCK;
+    let old = lost.read(Wal, slot, BLOCK_SIZE);
+    t.append(&change(3, 8), 3, true).unwrap();
+    let new = t.dev.image().read(Wal, slot, BLOCK_SIZE);
+    lost.overwrite(Wal, slot, &merge_sectors(&old, &new, 0xf7));
+    let repaired = open(lost).unwrap();
+    result(&repaired, 2, 8);
+    let mut count = 0;
+    for interrupted in repaired.dev.trace().crashes(cuts()) {
+        let mut t =
+            open(interrupted.image).unwrap_or_else(|e| panic!("{:?}: {e}", interrupted.point));
+        let n = t.disk.seq() as u8;
+        assert!((2..=3).contains(&n));
+        result(&t, n, 8);
+        let before = t.dev.position();
+        t.append(&change(n + 1, 17), u64::from(n) + 1, true)
+            .unwrap();
+        let after = t.dev.position();
+        for crash in t
+            .dev
+            .trace()
+            .crashes(cuts())
+            .filter(|c| c.point.cut >= before)
+        {
+            let db = open(crash.image)
+                .unwrap_or_else(|e| panic!("{:?} then {:?}: {e}", interrupted.point, crash.point));
+            if db.disk.seq() == u64::from(n) + 1 {
+                result(&db, n + 1, 17)
+            } else {
+                assert!(crash.point.cut < after);
+                result(&db, n, 8);
+            }
+            count += 1;
+        }
+    }
+    assert!(count > 100);
 }

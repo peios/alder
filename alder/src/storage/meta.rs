@@ -11,8 +11,9 @@ use crate::{Error, Result};
 
 const CHECK: usize = BLOCK_SIZE - 16;
 const SPLITS: u32 = 1;
-// Only the log metadata supports v2. Old readers reject it explicitly.
-const WITH_COPY: u32 = 2;
+// Both log slots use this version, including plain (zero payload) records.
+// A reader which cannot repair interrupted copies must reject both slots.
+const LOG_FORMAT: u32 = 2;
 const COPY_START: usize = 88;
 const CAPACITY: usize = CHECK - COPY_START;
 
@@ -41,9 +42,18 @@ pub(super) struct Witness {
     pub log_len: u64,
 }
 
+pub(super) struct Selected<T> {
+    pub record: T,
+    pub slot: usize,
+    // False for an interrupted write or for a legacy version. A legacy
+    // winner must itself be replaced last, after the other slot is stable.
+    current: [bool; 2],
+}
+
 pub(super) trait Record: Sized + Copy + Eq {
     const FILE: FileId;
     const MAGIC: [u8; 8];
+    const VERSION: u32 = FORMAT;
 
     fn fields(&self) -> (Id, u64, Tip);
     fn body(&self, bytes: &mut [u8]);
@@ -53,7 +63,7 @@ pub(super) trait Record: Sized + Copy + Eq {
         let (db, generation, tip) = self.fields();
         let mut raw = [0; BLOCK_SIZE];
         raw[..8].copy_from_slice(&Self::MAGIC);
-        raw[8..12].copy_from_slice(&FORMAT.to_le_bytes());
+        raw[8..12].copy_from_slice(&Self::VERSION.to_le_bytes());
         raw[12..16].copy_from_slice(&SPLITS.to_le_bytes());
         raw[16..32].copy_from_slice(&db);
         raw[32..40].copy_from_slice(&generation.to_le_bytes());
@@ -78,6 +88,10 @@ pub(super) trait Record: Sized + Copy + Eq {
     }
 
     fn read(device: &dyn Device, slot: usize) -> Result<Option<Self>> {
+        Ok(Self::read_versioned(device, slot)?.map(|(record, _)| record))
+    }
+
+    fn read_versioned(device: &dyn Device, slot: usize) -> Result<Option<(Self, bool)>> {
         let mut raw = [0; BLOCK_SIZE];
         device.read(Self::FILE, slot as u64 * BLOCK, &mut raw)?;
         if raw[CHECK..] != hash(&raw[..CHECK]) {
@@ -86,8 +100,8 @@ pub(super) trait Record: Sized + Copy + Eq {
         if raw[..8] != Self::MAGIC {
             return Err(Error::Corrupt("unexpected file header"));
         }
-        let copied = Self::FILE == FileId::Log && raw[8..12] == WITH_COPY.to_le_bytes();
-        if (!copied && raw[8..12] != FORMAT.to_le_bytes()) || raw[12..16] != SPLITS.to_le_bytes() {
+        let current = raw[8..12] == Self::VERSION.to_le_bytes();
+        if (!current && raw[8..12] != FORMAT.to_le_bytes()) || raw[12..16] != SPLITS.to_le_bytes() {
             return Err(Error::UnsupportedFormat);
         }
         let db = raw[16..32].try_into().unwrap();
@@ -106,24 +120,29 @@ pub(super) trait Record: Sized + Copy + Eq {
             return Err(Error::Corrupt("invalid persistent metadata"));
         }
         let record = Self::parse(db, generation, tip, &raw[72..CHECK])?;
-        if copied {
+        if Self::FILE == FileId::Log && current && has_copy(&raw) {
             // All bytes through COPY_START are mandatory witness fields.
             // Verify the data even when the primary frame happens to be intact.
             recover_copy(&raw, tip)?;
-        } else if record.header()[..CHECK] != raw[..CHECK] {
+        } else if record.header()[12..CHECK] != raw[12..CHECK] {
             return Err(Error::Corrupt("noncanonical persistent metadata"));
         }
-        Ok(Some(record))
+        Ok(Some((record, current)))
     }
 
     /// Returns the latest complete record and its slot. Never retry an I/O
     /// error as a torn write, nor roll back a valid but unsupported record.
-    fn latest(device: &dyn Device) -> Result<(Self, usize)> {
-        match (Self::read(device, 0)?, Self::read(device, 1)?) {
-            (None, None) => Err(Error::Corrupt("no valid file header")),
-            (Some(a), None) => Ok((a, 0)),
-            (None, Some(b)) => Ok((b, 1)),
-            (Some(a), Some(b)) => {
+    fn latest(device: &dyn Device) -> Result<Selected<Self>> {
+        let versions = [
+            Self::read_versioned(device, 0)?,
+            Self::read_versioned(device, 1)?,
+        ];
+        let current = versions.map(|v| v.is_some_and(|(_, current)| current));
+        let (record, slot) = match versions {
+            [None, None] => return Err(Error::Corrupt("no valid file header")),
+            [Some((a, _)), None] => (a, 0),
+            [None, Some((b, _))] => (b, 1),
+            [Some((a, _)), Some((b, _))] => {
                 let (aid, ag, at) = a.fields();
                 let (bid, bg, bt) = b.fields();
                 if aid != bid
@@ -133,9 +152,14 @@ pub(super) trait Record: Sized + Copy + Eq {
                 {
                     return Err(Error::Corrupt("inconsistent file headers"));
                 }
-                Ok(if bg > ag { (b, 1) } else { (a, 0) })
+                if bg > ag { (b, 1) } else { (a, 0) }
             }
-        }
+        };
+        Ok(Selected {
+            record,
+            slot,
+            current,
+        })
     }
 }
 
@@ -178,6 +202,7 @@ impl Record for Anchor {
 impl Record for Witness {
     const FILE: FileId = FileId::Log;
     const MAGIC: [u8; 8] = *b"ALDERLOG";
+    const VERSION: u32 = LOG_FORMAT;
 
     fn fields(&self) -> (Id, u64, Tip) {
         (self.db, self.generation, self.tip)
@@ -217,7 +242,6 @@ impl Witness {
         debug_assert!(Self::fits(frame));
         debug_assert_eq!(frame[CHECK..], self.tip.previous);
         let mut raw = self.header();
-        raw[8..12].copy_from_slice(&WITH_COPY.to_le_bytes());
         raw[COPY_START..CHECK].copy_from_slice(&frame[..CAPACITY]);
         let seal = hash(&raw[..CHECK]);
         raw[CHECK..].copy_from_slice(&seal);
@@ -229,15 +253,40 @@ impl Witness {
     pub(super) fn copy(self, d: &dyn Device, slot: usize) -> Result<Option<Box<[u8; BLOCK_SIZE]>>> {
         let mut raw = [0; BLOCK_SIZE];
         d.read(Self::FILE, slot as u64 * BLOCK, &mut raw)?;
-        if raw[8..12] != WITH_COPY.to_le_bytes() {
+        if raw[8..12] != LOG_FORMAT.to_le_bytes() || !has_copy(&raw) {
             return Ok(None);
         }
-        let mut expected = self.header();
-        expected[8..12].copy_from_slice(&WITH_COPY.to_le_bytes());
+        let expected = self.header();
         if raw[..COPY_START] != expected[..COPY_START] || raw[CHECK..] != hash(&raw[..CHECK]) {
             return Err(Error::Corrupt("log witness changed during recovery"));
         }
         Ok(Some(recover_copy(&raw, self.tip)?))
+    }
+}
+
+fn has_copy(raw: &[u8; BLOCK_SIZE]) -> bool {
+    raw[COPY_START..CHECK].iter().any(|b| *b != 0)
+}
+
+impl Selected<Witness> {
+    /// Run after the selected chain is synced but before trimming files,
+    /// repairing anchors or changing the log seed. A later partial write
+    /// could otherwise complete a torn witness from the previous epoch.
+    /// If this repair itself completes that witness, its chain is still
+    /// available and the next open can recover it in the usual way.
+    pub(super) fn restore_pair(&self, d: &dyn Device) -> Result<()> {
+        if self.current == [true, true] {
+            return Ok(());
+        }
+        let other = 1 - self.slot;
+        if !self.current[self.slot] {
+            self.record.write(d, other)?;
+            self.record.write(d, self.slot)
+        } else if let Some(frame) = self.record.copy(d, self.slot)? {
+            self.record.write_with_copy(d, other, &frame[..])
+        } else {
+            self.record.write(d, other)
+        }
     }
 }
 
