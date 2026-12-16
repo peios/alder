@@ -3,6 +3,7 @@ use crate::device::FileId::{Data, Log as Wal};
 use crate::fault::{Call, Fault, FaultDevice, Image, Plan as Cuts, Survivors};
 use crate::format::Bytes;
 
+mod campaign;
 mod extended;
 mod index;
 #[cfg(target_os = "linux")]
