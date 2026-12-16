@@ -187,6 +187,59 @@ fn torn_area_cannot_be_completed_by_a_later_epoch() {
 }
 
 #[test]
+fn primary_repair_is_durable_before_a_scrub_can_revive_a_later_slot() {
+    use crate::fault::{CrashPoint, Interruption};
+
+    let mut t = trial();
+    t.append(&value(1, 12_000), 1, true).unwrap();
+    let second = t.disk.log.tip.offset;
+    // The second and third frames have the same interior sectors but
+    // different headers and seals. Lose the primary of the second.
+    let change = value(0, 12_000);
+    t.append(&change, 2, true).unwrap();
+    let mut base = cold(&t);
+    base.overwrite(Wal, second, &[0; 512]);
+    let (header, area) = offsets(1 - Witness::latest(&t.dev).unwrap().slot);
+    t.append(&change, 3, true).unwrap();
+    let next = cold(&t);
+    let mut revived = 0;
+    for sector in 0..24 {
+        // Only the third witness reached storage, with one torn sector.
+        let offset = area + 512 * sector;
+        let mut first = base.clone();
+        first.overwrite(Wal, header, &next.read(Wal, header, BLOCK_SIZE));
+        first.overwrite(Wal, area, &next.read(Wal, area, 3 * BLOCK_SIZE));
+        first.overwrite(Wal, offset, &base.read(Wal, offset, 512));
+        let recovered = open(first).unwrap();
+        assert_eq!(recovered.disk.seq(), 2);
+        let trace = recovered.dev.trace();
+        for cut in 0..=trace.len() {
+            // Let this sector of the scrub reach storage before any
+            // other outstanding writes. It can complete the third copy.
+            let live = trace.replay(CrashPoint {
+                cut,
+                interruption: Interruption::Process { applied: 0 },
+            });
+            let mut second = live.after_power_loss(Survivors::Nothing);
+            second.overwrite(Wal, offset, &live.read(Wal, offset, 512));
+            let db =
+                open(second).unwrap_or_else(|e| panic!("sector {sector}, recovery cut {cut}: {e}"));
+            assert!(matches!(db.disk.seq(), 2 | 3));
+            revived += usize::from(db.disk.seq() == 3);
+            assert_eq!(
+                db.tree.get(&db.pager, &key(1)).unwrap(),
+                Some(vec![0; 12_000])
+            );
+            db.disk.verify().unwrap();
+        }
+    }
+    assert!(
+        revived >= 22,
+        "no revival of the third witness during repair"
+    );
+}
+
+#[test]
 fn repair_keeps_weak_successors_and_is_itself_restartable() {
     let mut t = trial();
     t.append(&batch(1), 1, true).unwrap();
