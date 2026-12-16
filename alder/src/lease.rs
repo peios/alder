@@ -20,6 +20,7 @@ pub(crate) enum Gate {
 struct Entry {
     seq: u64,
     writer: bool,
+    started: Instant,
     until: Option<Instant>,
 }
 
@@ -43,7 +44,8 @@ impl Registry {
             return Err(Error::Busy);
         }
         self.expire();
-        let until = deadline(db.options.view_lifetime)?;
+        let started = Instant::now();
+        let until = deadline(started, db.options.view_lifetime)?;
         let id = self.next;
         let next = self
             .next
@@ -51,7 +53,15 @@ impl Registry {
             .ok_or(Error::Limit("transaction registrations"))?;
         self.fast.reserve(db.options.max_views)?;
         self.next = next;
-        self.leases.insert(id, Entry { seq, writer, until });
+        self.leases.insert(
+            id,
+            Entry {
+                seq,
+                writer,
+                started,
+                until,
+            },
+        );
         *self.positions.entry(seq).or_default() += 1;
         self.writers += usize::from(writer);
         Ok(Lease {
@@ -63,6 +73,31 @@ impl Registry {
 
     pub(crate) fn len(&self) -> usize {
         self.fast.len()
+    }
+    pub(crate) fn writers(&self) -> usize {
+        self.writers
+    }
+    pub(crate) fn earliest(&self) -> Option<crate::ViewInfo> {
+        // The earliest sequence need not have been registered first. A
+        // user can open a durable snapshot behind a recent weak commit.
+        let tracked = self.positions.first_key_value().and_then(|(&seq, _)| {
+            self.leases
+                .values()
+                .find(|e| e.seq == seq)
+                .map(|e| (seq, e.started, e.writer, e.until))
+        });
+        let fast = self
+            .fast
+            .earliest()
+            .map(|(seq, start)| (seq, start, false, None));
+        let (sequence, start, writer, until) = tracked.into_iter().chain(fast).min()?;
+        let now = Instant::now();
+        Some(crate::ViewInfo {
+            sequence,
+            age: now.saturating_duration_since(start),
+            writer,
+            expires_in: until.map(|at| at.saturating_duration_since(now)),
+        })
     }
     pub(crate) fn newest(&self) -> Option<u64> {
         self.positions
@@ -165,10 +200,10 @@ impl Registry {
 fn expired(at: Option<Instant>) -> bool {
     at.is_some_and(|t| Instant::now() >= t)
 }
-fn deadline(lifetime: Option<Duration>) -> Result<Option<Instant>> {
+fn deadline(started: Instant, lifetime: Option<Duration>) -> Result<Option<Instant>> {
     lifetime
         .map(|d| {
-            Instant::now()
+            started
                 .checked_add(d)
                 .ok_or(Error::Invalid("view lifetime"))
         })

@@ -16,7 +16,9 @@ use staging::Staging;
 fn initialized() -> Arc<Readers> {
     let slots = Arc::new(Readers::default());
     let slot = slots.register(0, 1).unwrap().unwrap();
+    assert_eq!(slots.earliest().unwrap().0, 0);
     slots.unregister(slot);
+    assert!(slots.earliest().is_none());
     slots
 }
 

@@ -16,9 +16,22 @@ use std::sync::{
     atomic::Ordering::Relaxed,
     mpsc::{SyncSender, sync_channel},
 };
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct Queue(Mutex<Line>);
+
+impl Queue {
+    pub(crate) fn status(&self) -> (bool, usize, Option<Duration>) {
+        let q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let wait = q
+            .ready
+            .front()
+            .and_then(|(r, _)| r.queued)
+            .map(|t| t.elapsed());
+        (q.active, q.ready.len(), wait)
+    }
+}
 
 #[derive(Default)]
 struct Line {
@@ -79,6 +92,7 @@ enum Reply {
 
 struct Request {
     tx: ReadTransaction,
+    queued: Option<Instant>,
     level: Durability,
     spend: bool,
     result: Option<Result<Receipt>>,
@@ -283,6 +297,7 @@ impl Inner {
     ) -> Result<Receipt> {
         let mut request = Request {
             tx,
+            queued: None,
             level,
             spend,
             result: None,
@@ -291,6 +306,7 @@ impl Inner {
         self.check()?;
         if q.active {
             let (send, recv) = sync_channel(1);
+            request.queued = Some(Instant::now());
             q.ready.push_back((request, send));
             drop(q);
             match recv.recv() {
@@ -374,6 +390,10 @@ impl Inner {
             return;
         }
         if let Err(e) = result {
+            // An unsuccessful attempt can still have provisioned space.
+            if let Some(storage) = disk.as_ref().filter(|s| !s.stopped()) {
+                self.visible.write().unwrap().refresh(storage);
+            }
             if disk.as_ref().is_some_and(Storage::stopped)
                 || matches!(
                     e,
@@ -480,6 +500,9 @@ impl Inner {
             built,
             before: ready,
         } = publication;
+        if let Some(storage) = disk {
+            view.refresh(storage);
+        }
         for job in jobs {
             job.tx.lease.release();
             if let Some(Ok(receipt)) = &mut job.result {
@@ -612,6 +635,7 @@ mod tests {
             tx.append(&journal, [])?;
             Ok(Request {
                 tx: tx.read,
+                queued: None,
                 level: Durability::Durable,
                 spend: false,
                 result: None,

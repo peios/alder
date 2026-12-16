@@ -6,6 +6,69 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use std::thread;
+use std::time::Duration;
+
+#[test]
+fn statistics_follow_the_earliest_sequence_even_if_it_registered_later() -> alder::Result<()> {
+    use alder::Durability;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("db"))?;
+    let s = db.create_store("values")?;
+    let mut tx = db.write()?;
+    tx.put(&s, [], b"new")?;
+    tx.commit_with(Durability::Process)?;
+    let writer = db.write()?;
+    let w = db.stats().oldest_lease.unwrap();
+    assert!(w.writer && w.expires_in.is_none());
+    let old = db.read_durable()?;
+    let r = db.stats().oldest_lease.unwrap();
+    assert!(!r.writer && r.sequence < w.sequence);
+    assert_eq!(r.sequence, old.sequence());
+    drop(old);
+    let earlier = db.stats().oldest_lease.unwrap();
+    assert!(earlier.writer && earlier.age >= w.age);
+    drop(writer);
+    let held = db.read()?;
+    let mut maintenance = db.maintenance(MaintenanceOptions::default())?;
+    let before = db.stats();
+    assert!(before.maintenance && !before.admission_paused);
+    assert_eq!(before.checkpoint_sequence, Some(w.sequence));
+    maintenance.put(&s, b"extra", vec![5; 256 * 1024])?;
+    maintenance.stage()?;
+    let staged = db.stats();
+    assert_eq!(before.live_pages, staged.live_pages);
+    assert!(staged.data_file_bytes > before.data_file_bytes);
+    assert!(matches!(maintenance.try_publish(), Err(Error::Busy)));
+    assert!(db.stats().admission_paused);
+    drop(held);
+    let receipt = maintenance.try_publish()?;
+    let published = db.stats();
+    assert!(!published.admission_paused && !published.maintenance);
+    assert_eq!(published.checkpoint_sequence, Some(receipt.sequence()));
+    assert!(published.live_pages > staged.live_pages);
+    assert_eq!(published.oldest_lease, None);
+    Ok(())
+}
+
+#[test]
+fn statistics_include_expiration_for_both_kinds_of_transaction() -> alder::Result<()> {
+    let mut options = Options::default();
+    let lifetime = Duration::from_secs(30);
+    options.view_lifetime = Some(lifetime);
+    let db = options.memory()?;
+    let read = db.read()?;
+    let writer = db.write()?;
+    let info = db.stats().oldest_lease.unwrap();
+    assert!(!info.writer);
+    assert_eq!(info.age + info.expires_in.unwrap(), lifetime);
+    drop(read);
+    let info = db.stats().oldest_lease.unwrap();
+    assert!(info.writer);
+    assert_eq!(info.age + info.expires_in.unwrap(), lifetime);
+    drop(writer);
+    assert_eq!(db.stats().active_views, 0);
+    Ok(())
+}
 
 #[test]
 fn exact_limit_across_threads_and_nested_snapshots() {

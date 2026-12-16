@@ -229,11 +229,7 @@ fn a_tight_history_reservation_only_pauses_new_views() {
         });
         within(&started, SAFETY, "reader startup").unwrap();
         let old = within(&reader, SAFETY, "existing reader during flush");
-        let paused = db
-            .inner
-            .visible
-            .try_read()
-            .is_ok_and(|v| v.admission_paused);
+        let stats = within(&bg(sc, || db.stats()), SAFETY, "stats during slow sync");
         drop(release);
         let receipt = within(&writer, SAFETY, "tight publication")
             .unwrap()
@@ -244,7 +240,57 @@ fn a_tight_history_reservation_only_pauses_new_views() {
             within(&late, SAFETY, "late reader").unwrap().unwrap(),
             Some(val(1200, 2))
         );
-        assert!(paused);
+        let stats = stats.unwrap();
+        assert!(stats.admission_paused && stats.publishing);
+        assert_eq!(stats.sequence + 1, receipt.sequence());
+        assert_eq!(stats.active_writers, 1);
+    });
+}
+
+#[test]
+fn stats_report_a_queue_when_the_publisher_is_waiting_for_io() {
+    let (db, dev, s, _) = fixture(cached());
+    let held = db.read().unwrap();
+    let (db, s) = (&db, &s);
+    scope(|sc| {
+        let (entered, release) = dev.episode();
+        let writer = bg(sc, move || {
+            HOLD_SYNC.set(true);
+            let mut tx = db.write()?;
+            tx.put(s, key(800), b"first")?;
+            tx.commit()
+        });
+        within(&entered, SAFETY, "publisher at flush").unwrap();
+        let follower = bg(sc, move || commit(db, s, &vec![put(key(900), val(900, 1))]));
+        let report = bg(sc, move || {
+            let start = std::time::Instant::now();
+            loop {
+                let stats = db.stats();
+                if stats.queued_writers > 0 || start.elapsed() > SAFETY {
+                    return stats;
+                }
+                std::thread::yield_now();
+            }
+        });
+        let status = within(&report, SAFETY, "stats during a queued commit");
+        drop(release);
+        let first = within(&writer, SAFETY, "first writer").unwrap().unwrap();
+        let last = within(&follower, SAFETY, "queued writer").unwrap().unwrap();
+        let stats = status.unwrap();
+        assert!(stats.publishing && !stats.admission_paused);
+        assert_eq!(stats.queued_writers, 1);
+        assert!(stats.oldest_queued_for.is_some());
+        assert_eq!(stats.active_writers, 2);
+        assert_eq!(stats.active_views, 3);
+        assert_eq!(stats.oldest_view, Some(held.sequence()));
+        assert!(!stats.oldest_lease.unwrap().writer);
+        assert_eq!(stats.sequence + 1, first.sequence());
+        let completed = db.stats();
+        assert_eq!(completed.sequence, last.sequence());
+        assert_eq!(completed.active_views, 1);
+        assert_eq!(completed.queued_writers, 0);
+        assert!(!completed.publishing);
+        assert!(completed.oldest_queued_for.is_none());
     });
 }
 

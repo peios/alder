@@ -1,3 +1,4 @@
+mod stats;
 use crate::budget::Staging;
 use crate::commit::Queue;
 use crate::device::{Device, Files};
@@ -14,12 +15,14 @@ use crate::{
     DatabaseId, Durability, Error, Isolation, Options, Position, ReadTransaction, Receipt, Result,
     SpaceReserve, Store, WriteTransaction,
 };
+use stats::DiskUsage;
+pub use stats::{Stats, ViewInfo};
 use std::path::Path;
 use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{
         AtomicBool, AtomicU64,
-        Ordering::{Acquire, Relaxed, Release},
+        Ordering::{Acquire, Release},
     },
 };
 
@@ -54,6 +57,7 @@ pub(crate) struct Inner {
 /// Lock order is writer -> visible -> registry. There are no database locks
 /// across user code. The queue lock is only for electing and handing off.
 pub(crate) struct Published {
+    disk: Option<Box<DiskUsage>>,
     pub(crate) bank: usize,
     pub(crate) admission_paused: bool,
     built: usize,
@@ -123,6 +127,7 @@ impl Inner {
         let next = storage.checkpoint().inspect_err(|_| self.stop())?;
         let mut view = self.visible.write().unwrap();
         let old = std::mem::replace(&mut view.tree, next);
+        view.refresh(storage);
         let prior = view.rotate();
         view.advance();
         let mut registry = self.registry.lock().unwrap();
@@ -228,6 +233,7 @@ impl Database {
         };
         let catalog = Catalog::load(&tree, &pager)?;
         let state = Published {
+            disk: disk.as_ref().map(|d| Box::new(DiskUsage::sample(d))),
             bank: 0,
             admission_paused: false,
             built: 0,
@@ -392,11 +398,13 @@ impl Database {
         let mut writer = db.writer.lock().unwrap();
         db.check()?;
         let storage = writer.as_mut().ok_or(Error::MemoryOnly)?;
-        storage.set_reserve(reserve).inspect_err(|_| {
-            if storage.stopped() {
-                db.stop();
-            }
-        })
+        let result = storage.set_reserve(reserve);
+        if storage.stopped() {
+            db.stop();
+        } else {
+            db.visible.write().unwrap().refresh(storage);
+        }
+        result
     }
 
     /// Reclaim obsolete history and evict clean pages above the supplied
@@ -413,100 +421,4 @@ impl Database {
         }
         Ok(self.stats())
     }
-
-    /// Inspect current resource use. May wait for the active publisher.
-    pub fn stats(&self) -> Stats {
-        let db = &self.inner;
-        let writer = db.writer.lock().unwrap();
-        let view = db.visible.read().unwrap();
-        let mut reg = db.registry.lock().unwrap();
-        reg.expire();
-        let (cache_bytes, page_reads, cache_hits) = db.pager.stats();
-        let disk = writer.as_ref();
-        let (data_file_bytes, log_file_bytes) = disk.map_or((0, 0), Storage::file_sizes);
-        Stats {
-            used_checkpoint_map: disk.is_some_and(Storage::used_index),
-            sequence: view.seq,
-            durable_sequence: db.persistent.then_some(view.durable),
-            checkpoint_sequence: disk.map(Storage::checkpoint_seq),
-            active_views: reg.len(),
-            oldest_view: reg.oldest(),
-            history_bytes: view.history.bytes(),
-            history_versions: view.history.versions(),
-            budget: view.budget,
-            staging_bytes: db.staging.used(view.budget.staging_bytes),
-            dirty_bytes: view.tree.memory(),
-            live_pages: disk.map_or_else(|| view.tree.dirty_count(), Storage::live),
-            allocator_bytes: disk.map_or(0, Storage::overhead),
-            cache_bytes,
-            page_reads,
-            cache_hits,
-            data_file_bytes,
-            log_file_bytes,
-            space_reserve: disk.map_or_else(SpaceReserve::default, Storage::reserve),
-            space_available: disk.map_or_else(SpaceReserve::default, Storage::available),
-            log_used: disk.map_or(0, Storage::log_used),
-            groups: db.groups.load(Relaxed),
-            commits: db.commits.load(Relaxed),
-            conflicts: db.conflicts.load(Relaxed),
-            stopped: db.stopped.load(Acquire),
-        }
-    }
-}
-
-/// Per-opening activity and estimated charges. This is not an RSS measurement.
-#[derive(Debug, Clone, Copy)]
-#[non_exhaustive]
-pub struct Stats {
-    /// A saved allocation map replaced the full page walk at this open.
-    pub used_checkpoint_map: bool,
-    /// Current host targets. Charges exclude the OS and allocator.
-    pub budget: crate::MemoryBudget,
-    /// Last published sequence.
-    pub sequence: u64,
-    /// End of the latest durable view, if persistent.
-    pub durable_sequence: Option<u64>,
-    /// End of the latest complete checkpoint, if persistent.
-    pub checkpoint_sequence: Option<u64>,
-    /// Registered ordinary snapshots and proposals, excluding expired leases.
-    pub active_views: usize,
-    /// Earliest live transaction position.
-    pub oldest_view: Option<u64>,
-    /// Approximate retained before-values and index overhead.
-    pub history_bytes: usize,
-    /// Number of retained changes.
-    pub history_versions: usize,
-    /// Charged private transaction and observation bytes.
-    pub staging_bytes: usize,
-    /// Estimated current resident tree size excluding clean cache.
-    pub dirty_bytes: usize,
-    /// Number of blocks needed to seal the current tree, including already-clean pages.
-    pub live_pages: u64,
-    /// Approximate slot bitmap and retirement memory.
-    pub allocator_bytes: usize,
-    /// Estimated clean page cache bytes.
-    pub cache_bytes: usize,
-    /// Physical block read requests, including those during open.
-    pub page_reads: u64,
-    /// Hits on validated resident pages.
-    pub cache_hits: u64,
-    /// Provisioned bytes including the data headers.
-    pub data_file_bytes: u64,
-    /// Provisioned bytes including the log headers.
-    pub log_file_bytes: u64,
-    /// Working space protected by policy in this opening.
-    pub space_reserve: SpaceReserve,
-    /// Provisioned space after a checkpoint. Can fall below the requested
-    /// reserve after an explicit commit using it. Excludes both file headers.
-    pub space_available: SpaceReserve,
-    /// Bytes of active redo frames.
-    pub log_used: u64,
-    /// Published ordinary commit groups in this opening.
-    pub groups: u64,
-    /// Published ordinary transactions in this opening.
-    pub commits: u64,
-    /// Transactions that failed conflict checks.
-    pub conflicts: u64,
-    /// This opening requires intervention before any further use.
-    pub stopped: bool,
 }

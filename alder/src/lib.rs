@@ -37,7 +37,7 @@ mod tree;
 mod write;
 
 pub use budget::MemoryBudget;
-pub use engine::{Database, Stats};
+pub use engine::{Database, Stats, ViewInfo};
 pub use error::{Error, Pressure, Result};
 pub use maintenance::{Maintenance, MaintenanceOptions};
 pub use options::{Durability, Isolation, Options, PageChecks, SpaceReserve};

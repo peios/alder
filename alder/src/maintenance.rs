@@ -166,6 +166,8 @@ impl Transaction<Bulk> {
         let result = storage.stage(work, &mode.db.pager, edits);
         if storage.stopped() || matches!(result, Err(Error::Corrupt(_))) {
             mode.db.stop()
+        } else {
+            mode.db.visible.write().unwrap().refresh(storage);
         }
         result?;
         self.read.private = Some(work.tree());
@@ -232,12 +234,14 @@ impl Transaction<Bulk> {
         if storage.stopped() || matches!(result, Err(Error::Corrupt(_))) {
             db.stop()
         } else if let Err(e @ (Error::Pressure(_) | Error::Limit(_))) = result {
+            db.visible.write().unwrap().refresh(storage);
             return Err(e);
         }
         self.read.closed = true;
         self.read.private = None;
         if let Ok(tree) = &result {
             let mut view = db.visible.write().unwrap();
+            view.refresh(storage);
             view.tree = tree.clone();
             view.seq = sequence;
             view.history.clear();

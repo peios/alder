@@ -13,18 +13,30 @@ use super::atomic::{
 };
 use crate::{Error, Result};
 use std::sync::{OnceLock, atomic::AtomicUsize as Hint};
+use std::time::{Duration, Instant};
 
 const CLOSED: usize = 1 << (usize::BITS - 1);
 const EMPTY: u64 = u64::MAX;
 const SLOTS: usize = 32;
 
 #[repr(align(64))]
-struct Slot(AtomicU64);
+struct Slot {
+    seq: AtomicU64,
+    // Relative to Slots::epoch. Used only for diagnostics. Unregistering
+    // clears seq and leaves this timestamp alone. A new registration
+    // cannot reuse the slot while a statistics snapshot holds publication.
+    started_ns: AtomicU64,
+}
+
+struct Slots {
+    epoch: Instant,
+    entries: Box<[Slot]>,
+}
 
 #[derive(Default)]
 pub(super) struct Readers {
     admission: AtomicUsize,
-    slots: OnceLock<Box<[Slot]>>,
+    slots: OnceLock<Slots>,
 }
 
 static NEXT: Hint = Hint::new(0);
@@ -70,18 +82,27 @@ impl Readers {
     }
 
     pub(super) fn register(&self, seq: u64, max: usize) -> Result<Option<usize>> {
-        let slots = self
-            .slots
-            .get_or_init(|| (0..SLOTS).map(|_| Slot(AtomicU64::new(EMPTY))).collect());
+        let slots = self.slots.get_or_init(|| Slots {
+            epoch: Instant::now(),
+            entries: (0..SLOTS)
+                .map(|_| Slot {
+                    seq: AtomicU64::new(EMPTY),
+                    started_ns: AtomicU64::new(0),
+                })
+                .collect(),
+        });
         let start = START.with(|v| *v);
         self.reserve(max)?;
         for step in 0..4 {
             let i = (start + step) % SLOTS;
-            if slots[i]
-                .0
+            let slot = &slots.entries[i];
+            if slot
+                .seq
                 .compare_exchange(EMPTY, seq, AcqRel, Relaxed)
                 .is_ok()
             {
+                slot.started_ns
+                    .store(slots.epoch.elapsed().as_nanos() as u64, Relaxed);
                 return Ok(Some(i));
             }
         }
@@ -90,7 +111,9 @@ impl Readers {
     }
 
     pub(super) fn unregister(&self, slot: usize) {
-        self.slots.get().unwrap()[slot].0.store(EMPTY, Release);
+        self.slots.get().unwrap().entries[slot]
+            .seq
+            .store(EMPTY, Release);
         self.release();
     }
 
@@ -98,8 +121,22 @@ impl Readers {
         self.slots
             .get()
             .into_iter()
-            .flat_map(|s| s.iter())
-            .map(|s| s.0.load(Acquire))
+            .flat_map(|s| s.entries.iter())
+            .map(|s| s.seq.load(Acquire))
             .filter(|s| *s != EMPTY)
+    }
+
+    /// Called under the exclusive publication guard, after registration.
+    pub(super) fn earliest(&self) -> Option<(u64, Instant)> {
+        let slots = self.slots.get()?;
+        let (seq, start) = slots
+            .entries
+            .iter()
+            .filter_map(|s| {
+                let seq = s.seq.load(Acquire);
+                (seq != EMPTY).then(|| (seq, s.started_ns.load(Relaxed)))
+            })
+            .min()?;
+        Some((seq, slots.epoch + Duration::from_nanos(start)))
     }
 }
