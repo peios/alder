@@ -73,7 +73,7 @@ impl Pending {
 
     fn reserve(&self, obs: usize, old: usize, new: usize) -> Result<()> {
         if new <= old {
-            self.db.staging.fetch_sub(old - new, Relaxed);
+            self.db.staging_free.fetch_add(old - new, Relaxed);
             return Ok(());
         }
         let delta = new - old;
@@ -81,12 +81,9 @@ impl Pending {
         {
             return Err(Error::Limit("transaction bytes"));
         }
-        let budget = self.db.options.staging_bytes;
         self.db
-            .staging
-            .fetch_update(Relaxed, Relaxed, |n| {
-                n.checked_add(delta).filter(|&v| v <= budget)
-            })
+            .staging_free
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(delta))
             .map_err(|_| Error::Pressure("total staging budget"))?;
         Ok(())
     }
@@ -214,6 +211,6 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.db.staging.fetch_sub(self.bytes(), Relaxed);
+        self.db.staging_free.fetch_add(self.bytes(), Relaxed);
     }
 }

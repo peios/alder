@@ -218,6 +218,13 @@ impl Storage {
     pub(crate) fn stopped(&self) -> bool {
         self.stopped
     }
+
+    /// A smaller budget must never inherit a log produced under a larger
+    /// one. The host checkpoints under the old limit before reducing it.
+    pub(crate) fn set_dirty_budget(&mut self, bytes: usize) {
+        debug_assert!(bytes >= self.limits.dirty || !self.pending());
+        self.limits.dirty = bytes;
+    }
     pub(crate) fn file_sizes(&self) -> (u64, u64) {
         (self.log.proof.data_len, self.log.proof.log_len)
     }

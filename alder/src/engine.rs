@@ -41,7 +41,8 @@ pub(crate) struct Inner {
     pub(crate) registration: Registration,
     pub(crate) writer: Mutex<Option<Storage>>,
     pub(crate) queue: Queue,
-    pub(crate) staging: AtomicUsize,
+    // Reservations and budget changes both debit this single counter.
+    pub(crate) staging_free: AtomicUsize,
     pub(crate) groups: AtomicU64,
     pub(crate) conflicts: AtomicU64,
     pub(crate) commits: AtomicU64,
@@ -52,6 +53,7 @@ pub(crate) struct Inner {
 /// Lock order is writer -> visible -> registry. There are no database locks
 /// across user code. The queue lock is only for electing and handing off.
 pub(crate) struct Published {
+    pub(crate) budget: crate::MemoryBudget,
     pub(crate) tree: Tree,
     pub(crate) history: History,
     pub(crate) seq: u64,
@@ -194,6 +196,7 @@ impl Database {
         };
         let catalog = Catalog::load(&tree, &pager)?;
         let state = Published {
+            budget: options.memory_budget(),
             tree,
             history: History::default(),
             seq,
@@ -208,13 +211,13 @@ impl Database {
                 id,
                 instance,
                 persistent: disk.is_some(),
+                staging_free: AtomicUsize::new(options.staging_bytes),
                 options,
                 pager,
                 visible: RwLock::new(state),
                 registration: registry.registration(),
                 registry: Mutex::new(registry),
                 writer: Mutex::new(disk),
-                staging: AtomicUsize::new(0),
                 queue: Queue::default(),
                 groups: AtomicU64::new(0),
                 conflicts: AtomicU64::new(0),
@@ -313,12 +316,6 @@ impl Database {
         db.checkpoint(writer.as_mut().ok_or(Error::MemoryOnly)?)
     }
 
-    /// Change the clean page budget and immediately evict excess pages.
-    /// In-flight operations can still own references to evicted frames.
-    pub fn resize_cache(&self, bytes: usize) {
-        self.inner.pager.resize(bytes)
-    }
-
     /// Provision spare file space for bounded cleanup or administration.
     ///
     /// On success the files have room for at least this much work after
@@ -377,7 +374,8 @@ impl Database {
             oldest_view: reg.oldest(),
             history_bytes: view.history.bytes(),
             history_versions: view.history.versions(),
-            staging_bytes: db.staging.load(Relaxed),
+            budget: view.budget,
+            staging_bytes: view.budget.staging_bytes - db.staging_free.load(Relaxed),
             dirty_bytes: view.tree.memory(),
             live_pages: disk.map_or_else(|| view.tree.dirty_count(), Storage::live),
             allocator_bytes: disk.map_or(0, Storage::overhead),
@@ -401,6 +399,8 @@ impl Database {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct Stats {
+    /// Current host targets. Charges exclude the OS and allocator.
+    pub budget: crate::MemoryBudget,
     /// Last published sequence.
     pub sequence: u64,
     /// End of the latest durable view, if persistent.

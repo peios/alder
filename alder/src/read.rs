@@ -43,10 +43,12 @@ impl ReadTransaction {
     /// Per-batch bounds for this database opening. Useful for limiting the
     /// temporary work of encoding records or updating secondary indexes.
     pub fn batch_limits(&self) -> BatchLimits {
-        let options = &self.lease.db.options;
+        let db = &self.lease.db;
+        let options = &db.options;
+        let staging = db.visible.read().unwrap().budget.staging_bytes;
         BatchLimits {
             edits: options.max_edits,
-            bytes: options.transaction_bytes.min(options.staging_bytes),
+            bytes: options.transaction_bytes.min(staging),
         }
     }
 

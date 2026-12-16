@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 mod backup;
+mod budget;
 mod commit;
 mod device;
 mod engine;
@@ -33,6 +34,7 @@ mod store;
 mod tree;
 mod write;
 
+pub use budget::MemoryBudget;
 pub use engine::{Database, Stats};
 pub use error::{Error, Result};
 pub use maintenance::{Maintenance, MaintenanceOptions};

@@ -277,13 +277,14 @@ impl Inner {
             None
         };
         let needs_sync = self.persistent && view.durable < view.seq;
+        let dirty_budget = view.budget.dirty_bytes;
         drop(view);
         // The publisher owns the only install position. A memory-only edit
         // is a private immutable tree until publication, so build it without
         // excluding readers. This also keeps failed plans out of their way.
         let prepared = if disk.is_none() {
-            let plan = tree.edit_bounded(&self.pager, &group.changes, self.options.dirty_bytes)?;
-            if plan.tree.memory() > self.options.dirty_bytes {
+            let plan = tree.edit_bounded(&self.pager, &group.changes, dirty_budget)?;
+            if plan.tree.memory() > dirty_budget {
                 return Err(Error::Pressure("memory database size"));
             }
             Some(plan.tree)
@@ -364,8 +365,8 @@ impl Inner {
         let Some(s) = newest else {
             return Ok(Some(before));
         };
-        let remaining = self
-            .options
+        let remaining = view
+            .budget
             .history_bytes
             .saturating_sub(view.history.bytes());
         let mut n = 0usize;
