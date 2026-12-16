@@ -209,7 +209,7 @@ impl Storage {
                 }
                 // Keep the exact continuation of the old chain in both
                 // anchors. A second crash can resume at this boundary.
-                tree = storage.seal(&tree, false)?;
+                tree = storage.seal(&tree, false, None)?;
             };
             let (required, live) = storage.requirements(&plan)?;
             if required > storage.log.slots() {
@@ -226,7 +226,7 @@ impl Storage {
         }
         if proof.log_len > LOG_START {
             // Even where the first frame was torn, never reuse its seed.
-            tree = storage.seal(&tree, true)?;
+            tree = storage.seal(&tree, true, None)?;
         }
         storage.current = tree.clone();
         Ok((storage, tree))
@@ -467,7 +467,7 @@ impl Storage {
 
     /// The caller must publish the returned disk tree in place of all
     /// current references before allowing another storage operation.
-    pub(crate) fn checkpoint(&mut self) -> Result<Tree> {
+    pub(crate) fn checkpoint(&mut self, pager: &Pager) -> Result<Tree> {
         if self.stopped {
             return Err(Error::Stopped);
         }
@@ -475,14 +475,15 @@ impl Storage {
             return Err(Error::Busy);
         }
         if self.pending() {
+            pager.retire(&self.retired);
             self.current = self
-                .seal(&self.current.clone(), true)
+                .seal(&self.current.clone(), true, Some(pager))
                 .inspect_err(|_| self.stopped = true)?;
         }
         Ok(self.current.clone())
     }
 
-    fn seal(&mut self, tree: &Tree, reset: bool) -> Result<Tree> {
+    fn seal(&mut self, tree: &Tree, reset: bool, seed: Option<&Pager>) -> Result<Tree> {
         let live = self.anchor.live - self.retired.len() as u64 + tree.dirty_count();
         let tip = if reset {
             Tip {
@@ -499,7 +500,7 @@ impl Storage {
             .checked_add(1)
             .ok_or(Error::Limit("checkpoint generations exhausted"))?;
         let d = self.device.as_ref();
-        let root = self.arena.seal(d, self.log.slots(), tree)?;
+        let root = self.arena.seal(d, self.log.slots(), tree, seed)?;
         let mut next = Anchor {
             db: self.anchor.db,
             generation,

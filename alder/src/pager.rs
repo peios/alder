@@ -7,7 +7,7 @@ use crate::format::{Block, hash};
 use crate::page::{Page, SIZE};
 use crate::{Error, Result};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
@@ -18,6 +18,19 @@ const SHARDS: usize = 16;
 
 pub(crate) trait Sink {
     fn put(&mut self, bytes: &[u8; SIZE]) -> Result<Block>;
+
+    /// Record a freshly packed tree page under the exact reference used
+    /// by its parent. Blob writes never enter the page cache here.
+    fn put_page(&mut self, page: &Page, height: u8) -> Result<Block> {
+        let at = Block {
+            height,
+            ..self.put(page.bytes())?
+        };
+        self.sealed(at, page);
+        Ok(at)
+    }
+
+    fn sealed(&self, _at: Block, _page: &Page) {}
 }
 
 /// Separate the allocation containing the bytes from its weak control
@@ -66,13 +79,14 @@ struct Shard {
 
 #[derive(Default)]
 struct Clock {
-    pages: HashMap<Block, Entry>,
-    queue: VecDeque<Block>,
+    // A slot locates a candidate. Only an exact match including the type
+    // and digest is a hit. The hand advances on demand misses only.
+    index: HashMap<u64, usize>,
+    pages: Vec<(Block, Entry)>,
+    hand: usize,
     capacity: usize,
 }
 
-// One replacement policy and charge for both kinds of physical block.
-// Overflow bytes are never exposed through a parsed-page type.
 enum Entry {
     Page(Arc<Cached>),
     Value {
@@ -81,65 +95,111 @@ enum Entry {
     },
 }
 
+impl Drop for Entry {
+    fn drop(&mut self) {
+        if let Self::Page(page) = self {
+            page.resident.store(false, Relaxed);
+        }
+    }
+}
+
 impl Clock {
     fn get(&self, at: Block) -> Option<Arc<Cached>> {
-        let Entry::Page(page) = self.pages.get(&at)? else {
+        let (id, Entry::Page(page)) = &self.pages[*self.index.get(&at.slot)?] else {
             return None;
         };
+        if *id != at {
+            return None;
+        }
         page.touch();
         Some(page.clone())
     }
 
     fn value(&mut self, at: Block) -> Option<Arc<[u8; SIZE]>> {
-        let Entry::Value { bytes, recent } = self.pages.get_mut(&at)? else {
+        let (id, Entry::Value { bytes, recent }) = &mut self.pages[*self.index.get(&at.slot)?]
+        else {
             return None;
         };
+        if *id != at {
+            return None;
+        }
         *recent = true;
         Some(bytes.clone())
     }
 
     fn install(&mut self, at: Block, entry: Entry) {
-        if self.capacity == 0 || self.pages.contains_key(&at) {
+        if self.capacity == 0 {
             return;
         }
-        self.trim(self.capacity - 1);
-        self.queue.push_back(at);
         if let Entry::Page(page) = &entry {
             page.resident.store(true, Relaxed);
         }
-        self.pages.insert(at, entry);
+        if let Some(&i) = self.index.get(&at.slot) {
+            if self.pages[i].0 != at {
+                self.pages[i] = (at, entry);
+            }
+        } else if self.pages.len() < self.capacity {
+            self.index.insert(at.slot, self.pages.len());
+            self.pages.push((at, entry));
+        } else {
+            let i = self.victim();
+            self.index.remove(&self.pages[i].0.slot);
+            self.index.insert(at.slot, i);
+            self.pages[i] = (at, entry);
+        }
     }
 
-    fn trim(&mut self, to: usize) {
-        // Concurrent hint hits can set recent without the shard lock.
-        // Give each entry at most one second chance per trim.
-        let mut chances = self.queue.len();
-        while self.queue.len() > to {
-            let at = self.queue.pop_front().unwrap();
-            let entry = self.pages.get_mut(&at).unwrap();
-            let hit = to != 0
-                && chances != 0
-                && match entry {
-                    Entry::Page(page) => page.recent.swap(false, Relaxed),
-                    Entry::Value { recent, .. } => std::mem::take(recent),
-                };
-            if hit {
-                chances -= 1;
-                self.queue.push_back(at);
-            } else {
-                if let Entry::Page(page) = entry {
-                    page.resident.store(false, Relaxed);
-                }
-                self.pages.remove(&at);
+    /// A checkpoint can take spare capacity or replace a recycled slot.
+    /// Never evict an unrelated page for speculative work.
+    fn offer(&mut self, at: Block, make: impl FnOnce() -> Arc<Cached>) {
+        if self.pages.len() < self.capacity || self.index.contains_key(&at.slot) {
+            self.install(at, Entry::Page(make()));
+        }
+    }
+
+    /// Concurrent hint hits can set recent without the shard lock.
+    /// Give each entry at most one second chance on a miss.
+    fn victim(&mut self) -> usize {
+        for _ in 0..self.pages.len() {
+            let i = self.hand;
+            self.hand = if i + 1 == self.pages.len() { 0 } else { i + 1 };
+            let recent = match &mut self.pages[i].1 {
+                Entry::Page(page) => page.recent.swap(false, Relaxed),
+                Entry::Value { recent, .. } => std::mem::take(recent),
+            };
+            if !recent {
+                return i;
+            }
+        }
+        let i = self.hand;
+        self.hand = if i + 1 == self.pages.len() { 0 } else { i + 1 };
+        i
+    }
+
+    fn retire(&mut self, slot: u64) {
+        if let Some(i) = self.index.remove(&slot) {
+            self.pages.swap_remove(i);
+            if i != self.pages.len() {
+                *self.index.get_mut(&self.pages[i].0.slot).unwrap() = i;
+            }
+            if self.hand >= self.pages.len() {
+                self.hand = 0;
             }
         }
     }
 
     fn resize(&mut self, count: usize) {
         if count < self.capacity {
-            self.trim(count);
+            while self.pages.len() > count {
+                let i = if count == 0 {
+                    self.pages.len() - 1
+                } else {
+                    self.victim()
+                };
+                self.retire(self.pages[i].0.slot);
+            }
             self.pages.shrink_to_fit();
-            self.queue.shrink_to_fit();
+            self.index.shrink_to_fit();
         }
         self.capacity = count;
     }
@@ -251,18 +311,51 @@ impl Pager {
         // Never hold a shard lock while reading. Simultaneous misses for the
         // same block may make redundant reads, but can never publish a stale fill.
         let bytes = self.load(at)?;
-        let page = Arc::new(Cached {
-            page: Box::new(Page::parse(bytes).ok_or(Error::Corrupt("invalid tree page"))?),
-            owner: self.owner.clone(),
-            recent: AtomicBool::new(false),
-            resident: AtomicBool::new(false),
-        });
+        let page = self.frame(Page::parse(bytes).ok_or(Error::Corrupt("invalid tree page"))?);
         shard
             .clock
             .lock()
             .unwrap()
             .install(at, Entry::Page(page.clone()));
         Ok(page)
+    }
+
+    fn frame(&self, page: Page) -> Arc<Cached> {
+        Arc::new(Cached {
+            page: Box::new(page),
+            owner: self.owner.clone(),
+            recent: AtomicBool::new(false),
+            resident: AtomicBool::new(false),
+        })
+    }
+
+    /// This is only a cache eviction. Physical protection is unchanged.
+    /// A concurrent reader can finish using the old frame or refill it.
+    pub(crate) fn retire(&self, slots: &[u64]) {
+        for &slot in slots {
+            let shard = &self.shards[slot as usize % SHARDS];
+            shard.clock.lock().unwrap().retire(slot);
+        }
+    }
+
+    pub(crate) fn frames(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.clock.lock().unwrap().capacity)
+            .sum()
+    }
+
+    /// A cache hit can reuse the exact bytes that were written. The full
+    /// reference includes both the slot and its digest, even on slot reuse.
+    pub(crate) fn seed(&self, at: Block, page: &Page) {
+        debug_assert_ne!(at.height, 0);
+        if let Some(shard) = self.shards.get(at.slot as usize % SHARDS) {
+            shard
+                .clock
+                .lock()
+                .unwrap()
+                .offer(at, || self.frame(page.clone()));
+        }
     }
 
     /// Admit only a one-block value reached by an actual value read.

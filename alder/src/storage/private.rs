@@ -180,7 +180,7 @@ impl Storage {
         let base = Some(frozen.unwrap_or(&self.arena));
         work.root = work
             .arena
-            .seal_except(d, self.log.slots(), &plan.tree, base)
+            .seal_except(d, self.log.slots(), &plan.tree, base, None)
             .inspect_err(|_| self.stopped = true)?;
         work.removed += work
             .arena

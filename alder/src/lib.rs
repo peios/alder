@@ -8,6 +8,8 @@ mod backup;
 mod budget;
 #[cfg(test)]
 mod campaign;
+#[cfg(test)]
+mod checkpoint_cache;
 mod commit;
 mod device;
 mod engine;

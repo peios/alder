@@ -132,7 +132,9 @@ impl Inner {
     /// Hold the writer position until the prior readers have drained. New
     /// readers may already use the new physical root during this wait.
     pub(crate) fn checkpoint(&self, storage: &mut Storage) -> Result<()> {
-        let next = storage.checkpoint().inspect_err(|_| self.stop())?;
+        let next = storage
+            .checkpoint(&self.pager)
+            .inspect_err(|_| self.stop())?;
         let mut view = self.visible.write().unwrap();
         let old = std::mem::replace(&mut view.tree, next);
         view.refresh(storage);

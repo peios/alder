@@ -165,7 +165,7 @@ pub struct Stats {
     pub cache_bytes: usize,
     /// Physical block read requests, including those during open.
     pub page_reads: u64,
-    /// Hits on validated resident pages.
+    /// Hits on resident pages, including those retained from checkpoints.
     pub cache_hits: u64,
     /// Provisioned bytes including the data headers.
     pub data_file_bytes: u64,

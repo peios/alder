@@ -46,18 +46,16 @@ impl Link {
             };
             return Ok(*block);
         };
-        let mut at = match &node.kind {
-            NodeKind::Leaf(leaf) => leaf.seal(sink, depth),
+        match &node.kind {
+            NodeKind::Leaf(leaf) => leaf.seal(sink, depth, node.height),
             NodeKind::Branch(edges) => {
                 let mut addresses = Vec::with_capacity(edges.len());
                 for edge in edges.iter() {
                     addresses.push(edge.target.seal(sink, depth + 1)?.encode());
                 }
-                emit_branch(sink, edges, &addresses)
+                emit_branch(sink, edges, &addresses, node.height)
             }
-        }?;
-        at.height = node.height;
-        Ok(at)
+        }
     }
 }
 
@@ -66,6 +64,7 @@ fn emit_branch(
     sink: &mut impl Sink,
     edges: &Branch,
     pointers: &[[u8; Block::WIDTH]],
+    height: u8,
 ) -> Result<Block> {
     let items: Vec<_> = edges
         .iter()
@@ -77,20 +76,25 @@ fn emit_branch(
             overflow: false,
         })
         .collect();
-    put_page(sink, Kind::Branch, &items)
+    put_page(sink, Kind::Branch, &items, height)
 }
 
 #[inline(never)]
-fn put_page(sink: &mut impl Sink, kind: Kind, items: &[SplitEntry<'_>]) -> Result<Block> {
+fn put_page(
+    sink: &mut impl Sink,
+    kind: Kind,
+    items: &[SplitEntry<'_>],
+    height: u8,
+) -> Result<Block> {
     let page =
         Page::pack_split(kind, items).ok_or(Error::Corrupt("checkpoint page layout changed"))?;
-    sink.put(page.bytes())
+    sink.put_page(&page, height)
 }
 
 impl Leaf {
-    fn seal(&self, sink: &mut impl Sink, depth: usize) -> Result<Block> {
+    fn seal(&self, sink: &mut impl Sink, depth: usize, height: u8) -> Result<Block> {
         if self.pending.is_empty() && self.suffixes.is_empty() {
-            return sink.put(self.page.bytes());
+            return sink.put_page(&self.page, height);
         }
         let mut children = Vec::with_capacity(self.suffixes.len());
         for child in &self.suffixes {
@@ -100,7 +104,7 @@ impl Leaf {
         for v in &self.pending {
             values.push(Blob::write(v, sink)?.encode());
         }
-        self.emit(sink, &children, &values)
+        self.emit(sink, &children, &values, height)
     }
 
     fn emit(
@@ -108,6 +112,7 @@ impl Leaf {
         sink: &mut impl Sink,
         children: &[[u8; Block::WIDTH]],
         values: &[[u8; DESCRIPTOR]],
+        height: u8,
     ) -> Result<Block> {
         let mut children = children.iter();
         let mut values = values.iter();
@@ -140,7 +145,7 @@ impl Leaf {
         if children.next().is_some() || values.next().is_some() {
             return Err(Error::Corrupt("unreferenced pending payload"));
         }
-        put_page(sink, Kind::Leaf, &entries)
+        put_page(sink, Kind::Leaf, &entries, height)
     }
 }
 

@@ -71,7 +71,7 @@ impl Trial {
     }
 
     fn seal(&mut self) -> Result<()> {
-        self.tree = self.disk.checkpoint()?;
+        self.tree = self.disk.checkpoint(&self.pager)?;
         Ok(())
     }
 
@@ -526,7 +526,7 @@ fn previous_replay_cut_cannot_make_one_group_exceed_its_old_budget() {
     let mut storage = t.disk;
     storage.device = Arc::new(dev.clone());
     storage.log.tip = continuation;
-    storage.seal(&after_first, false).unwrap();
+    storage.seal(&after_first, false, None).unwrap();
     let too_small = FaultDevice::new(dev.image());
     assert!(
         matches!(start(too_small,Limits{dirty:dirty-1,..LIMITS}), Err(Error::RecoveryBudget{required}) if required==dirty)

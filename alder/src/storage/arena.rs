@@ -6,6 +6,7 @@ pub(super) mod index;
 use super::{BLOCK, DATA_START};
 use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Block, hash};
+use crate::page::Page;
 use crate::pager::{Pager, Sink};
 use crate::tree::Tree;
 use crate::{Error, Result};
@@ -150,8 +151,16 @@ impl Arena {
         device: &dyn Device,
         slots: u64,
         tree: &Tree,
+        seed: Option<&Pager>,
     ) -> Result<Option<Block>> {
-        self.seal_except(device, slots, tree, None)
+        self.seal_except(
+            device,
+            slots,
+            tree,
+            None,
+            // Never stream a bulk checkpoint through a smaller cache.
+            seed.filter(|p| tree.dirty_count() <= p.frames() as u64),
+        )
     }
 
     pub(super) fn seal_except(
@@ -160,6 +169,7 @@ impl Arena {
         slots: u64,
         tree: &Tree,
         protected: Option<&Self>,
+        seed: Option<&Pager>,
     ) -> Result<Option<Block>> {
         let expected = self.live + tree.dirty_count();
         if expected > slots {
@@ -170,6 +180,7 @@ impl Arena {
             device,
             slots,
             protected,
+            seed,
         })?;
         if self.live != expected {
             return Err(Error::Corrupt("incorrect dirty page count"));
@@ -187,6 +198,7 @@ struct Writer<'a> {
     device: &'a dyn Device,
     slots: u64,
     protected: Option<&'a Arena>,
+    seed: Option<&'a Pager>,
 }
 
 impl Sink for Writer<'_> {
@@ -198,5 +210,11 @@ impl Sink for Writer<'_> {
             height: 0,
             digest: hash(bytes),
         })
+    }
+
+    fn sealed(&self, at: Block, page: &Page) {
+        if let Some(pager) = self.seed {
+            pager.seed(at, page);
+        }
     }
 }

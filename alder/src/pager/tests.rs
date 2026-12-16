@@ -4,6 +4,71 @@ use crate::page::{Entry, Kind};
 use std::sync::Barrier;
 use std::thread;
 
+#[test]
+fn slot_recycling_and_resizing_preserve_the_clock_index_and_hint_lifetime() {
+    let pager = Pager::new(None, 0);
+    let page = Page::pack(Kind::Leaf, &[]).unwrap();
+    let mut clock = Clock::default();
+    let mut seed = 0x587c_f56f_a121_6dcbu64;
+    let mut last = None::<(Block, Arc<Cached>)>;
+    for i in 0..20_000 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let at = Block {
+            slot: seed % 23,
+            height: 1 + (seed / 23 % 4) as u8,
+            digest: [i as u8; 16],
+        };
+        match seed / 100 % 8 {
+            0 => clock.resize((seed / 1000 % 21) as usize),
+            1 => clock.retire(at.slot),
+            2 => {
+                let id = Block { height: 0, ..at };
+                clock.install(
+                    id,
+                    super::Entry::Value {
+                        bytes: Arc::new([i as u8; SIZE]),
+                        recent: true,
+                    },
+                );
+                assert!(clock.get(at).is_none());
+                assert_eq!(clock.value(id).is_some(), clock.capacity != 0);
+            }
+            _ => {
+                let fits = clock.index.contains_key(&at.slot) || clock.pages.len() < clock.capacity;
+                if i % 2 == 0 {
+                    clock.offer(at, || pager.frame(page.clone()));
+                    assert_eq!(clock.get(at).is_some(), fits);
+                } else {
+                    clock.install(at, super::Entry::Page(pager.frame(page.clone())));
+                    assert_eq!(clock.get(at).is_some(), clock.capacity > 0);
+                }
+                if let Some(frame) = clock.get(at) {
+                    last = Some((at, frame));
+                }
+                let stale = Block {
+                    height: at.height + 1,
+                    ..at
+                };
+                assert!(clock.get(stale).is_none());
+            }
+        }
+        assert!(clock.pages.len() <= clock.capacity);
+        assert_eq!(clock.pages.len(), clock.index.len());
+        assert!(clock.hand < clock.pages.len().max(1));
+        for (index, (id, _)) in clock.pages.iter().enumerate() {
+            assert_eq!(clock.index[&id.slot], index);
+        }
+        if let Some((id, frame)) = &last {
+            let present = clock
+                .get(*id)
+                .is_some_and(|active| Arc::ptr_eq(&active, frame));
+            assert_eq!(frame.resident.load(Relaxed), present);
+        }
+    }
+}
+
 fn write(device: &FaultDevice, slot: u64, value: u8) -> Block {
     let page = Page::pack(
         Kind::Branch,
