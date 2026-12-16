@@ -402,6 +402,18 @@ impl Inner {
         if newest.is_none() {
             state.history.clear();
         } else {
+            // Steady traffic can keep a few snapshots open forever,
+            // without any single snapshot actually being old. Retire
+            // obsolete groups as we go, avoiding a full prune at the cap.
+            if state.history.versions() >= 128 {
+                let mut oldest = reg.oldest().unwrap_or(state.seq);
+                if self.persistent && !durable {
+                    oldest = oldest.min(state.durable);
+                }
+                state
+                    .history
+                    .reclaim(oldest, before.len().saturating_mul(2).clamp(16, 256));
+            }
             state.history.publish(newest, g.end, before);
         }
         state.tree = tree;

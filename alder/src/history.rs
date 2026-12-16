@@ -1,6 +1,6 @@
 use crate::format::{Bytes, Changes};
 use crate::range::Interval;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
 /// Billed overhead of a retained key: map slot, key allocation header and the
@@ -32,12 +32,14 @@ const GROUP_COST: usize = 64;
 /// The caller serialises access under its publication lock.
 #[derive(Debug, Default)]
 pub(crate) struct History {
-    keys: BTreeMap<Bytes, Vec<(u64, Option<Bytes>)>>,
+    keys: BTreeMap<Bytes, Versions>,
     groups: BTreeMap<u64, Vec<Bytes>>,
     bytes: usize,
     versions: usize,
     last: Option<u64>,
 }
+
+type Versions = VecDeque<(u64, Option<Bytes>)>;
 
 fn key_cost(key: &[u8]) -> usize {
     KEY_COST + key.len()
@@ -49,9 +51,9 @@ fn version_cost(value: &Option<Bytes>) -> usize {
 
 /// Whether a write must be recorded for the held views up to `newest`. It is
 /// redundant when the key's latest retained version already follows them all.
-fn wanted(versions: Option<&Vec<(u64, Option<Bytes>)>>, newest: u64) -> bool {
+fn wanted(versions: Option<&Versions>, newest: u64) -> bool {
     versions
-        .and_then(|v| v.last())
+        .and_then(|v| v.back())
         .is_none_or(|&(end, _)| end <= newest)
 }
 
@@ -112,7 +114,7 @@ impl History {
         let mut keys = self
             .keys
             .range::<[u8], _>(range.bounds())
-            .map(|(_, v)| v.last().is_some_and(|l| l.0 > s));
+            .map(|(_, v)| v.back().is_some_and(|l| l.0 > s));
         loop {
             for walk in [&mut later as &mut dyn Iterator<Item = bool>, &mut keys] {
                 match walk.next() {
@@ -179,14 +181,53 @@ impl History {
                 .entry(key.clone())
                 .or_insert_with(|| {
                     self.bytes += cost;
-                    Vec::new()
+                    Versions::with_capacity(1)
                 })
-                .push((end, value));
+                .push_back((end, value));
             group.push(key);
         }
         if !group.is_empty() {
             self.bytes += GROUP_COST;
             self.groups.insert(end, group);
+        }
+    }
+
+    /// Bound the work on the normal publication path. The oldest reader
+    /// cannot need a version whose ending group is already in its view.
+    /// Remove from the back of each sorted key list, so a partial pass
+    /// leaves a valid index even for a group of hundreds of thousands.
+    pub(crate) fn reclaim(&mut self, oldest: u64, mut limit: usize) {
+        while limit > 0 {
+            let Some(mut group) = self.groups.first_entry() else {
+                break;
+            };
+            let end = *group.key();
+            if end > oldest {
+                break;
+            }
+            let keys = group.get_mut();
+            let count = limit.min(keys.len());
+            for key in keys.drain(keys.len() - count..) {
+                let std::collections::btree_map::Entry::Occupied(mut entry) = self.keys.entry(key)
+                else {
+                    unreachable!("history group missing key")
+                };
+                let (written, value) = entry.get_mut().pop_front().unwrap();
+                debug_assert_eq!(written, end);
+                self.bytes -= version_cost(&value);
+                self.versions -= 1;
+                if entry.get().is_empty() {
+                    self.bytes -= key_cost(entry.key());
+                    entry.remove();
+                } else if entry.get().capacity() > 2 * entry.get().len().max(4) {
+                    entry.get_mut().shrink_to_fit();
+                }
+            }
+            if keys.is_empty() {
+                group.remove();
+                self.bytes -= GROUP_COST;
+            }
+            limit -= count;
         }
     }
 
@@ -337,7 +378,7 @@ mod tests {
         let mut index = BTreeMap::<u64, Vec<Bytes>>::new();
         for (key, versions) in &h.keys {
             assert!(!versions.is_empty());
-            assert!(versions.windows(2).all(|w| w[0].0 < w[1].0));
+            assert!(versions.iter().map(|v| v.0).is_sorted_by(|a, b| a < b));
             b += key_cost(key);
             for (end, value) in versions {
                 b += version_cost(value);
@@ -456,7 +497,14 @@ mod tests {
                         }
                     }
                 }
-                82..97 => {
+                82..89 => {
+                    let oldest = views.keys().copied().next().unwrap_or(end);
+                    let old = h.versions();
+                    let limit = rng.below(6);
+                    h.reclaim(oldest, limit);
+                    assert!(old - h.versions() <= limit);
+                }
+                89..97 => {
                     let mut protected: BTreeSet<u64> = views.keys().copied().collect();
                     if rng.chance(30) {
                         protected.insert(end);
@@ -481,6 +529,28 @@ mod tests {
             }
             check(&h, &m, &views, &mut rng);
         }
+    }
+
+    #[test]
+    fn reclaim_splits_large_groups_and_bills_each_version_once() {
+        let mut h = History::default();
+        let keys: Changes = (0..1000u32)
+            .map(|i| (bytes(&i.to_be_bytes()), Some(bytes(&i.to_be_bytes()))))
+            .collect();
+        h.publish(Some(0), 1, keys.clone());
+        h.publish(Some(1), 3, keys.clone());
+        h.publish(Some(3), 5, keys.clone());
+        while h.versions() > keys.len() {
+            h.reclaim(3, 121);
+            assert_eq!(recount(&h), (h.bytes(), h.versions()));
+            for (key, value) in &keys {
+                assert_eq!(h.before(3, key), Some(value.as_deref()));
+            }
+        }
+        h.reclaim(3, 512);
+        assert_eq!(h.versions(), keys.len());
+        h.reclaim(5, keys.len());
+        assert_eq!((h.versions(), h.bytes()), (0, 0));
     }
 
     #[test]

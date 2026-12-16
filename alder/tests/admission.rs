@@ -2,6 +2,46 @@
 use alder::{Durability, Error, Isolation, MaintenanceOptions, Options};
 
 #[test]
+fn continuous_short_views_do_not_fill_history() {
+    let db = Options::default().memory().unwrap();
+    let store = db.create_store("data").unwrap();
+    let mut overlapping = db.read().unwrap();
+    for i in 0u32..2048 {
+        let key = i.to_be_bytes();
+        let mut tx = db.write().unwrap();
+        tx.put(&store, key, [1; 128]).unwrap();
+        tx.commit().unwrap();
+        let next = db.read().unwrap();
+        assert!(!overlapping.contains_key(&store, key).unwrap());
+        assert!(next.contains_key(&store, key).unwrap());
+        overlapping = next;
+    }
+    assert!(db.stats().history_versions < 256);
+    assert_eq!(db.trim(0).unwrap().history_versions, 0);
+}
+
+#[test]
+fn incremental_reclamation_protects_a_weak_commits_durable_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Options::default().create(dir.path().join("db")).unwrap();
+    let store = db.create_store("data").unwrap();
+    let start = db.read_durable().unwrap().sequence();
+    for i in 0u32..512 {
+        let mut tx = db.write().unwrap();
+        tx.put(&store, i.to_be_bytes(), [1]).unwrap();
+        tx.commit_with(Durability::Process).unwrap();
+    }
+    // No actual reader held the boundary during the writes.
+    let old = db.read_durable().unwrap();
+    assert_eq!(old.sequence(), start);
+    assert!(old.keys(&store, alder::Scan::all()).unwrap().is_empty());
+    db.sync().unwrap();
+    assert_eq!(db.trim(0).unwrap().history_versions, 512);
+    drop(old);
+    assert_eq!(db.trim(0).unwrap().history_versions, 0);
+}
+
+#[test]
 fn weak_publications_flush_the_old_durable_view_under_pressure() {
     let mut options = Options::default();
     options.history_bytes = 4096;
