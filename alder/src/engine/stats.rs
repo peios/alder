@@ -76,6 +76,7 @@ impl Database {
             history_bytes: view.history.bytes(),
             history_versions: view.history.versions(),
             budget: view.budget,
+            catalog_bytes: view.catalog.bytes(),
             staging_bytes: db.staging.used(view.budget.staging_bytes),
             dirty_bytes: view.tree.memory(),
             live_pages: if db.persistent {
@@ -158,6 +159,9 @@ pub struct Stats {
     pub history_bytes: usize,
     /// Number of retained changes.
     pub history_versions: usize,
+    /// Current store catalog estimate, outside the four adjustable budgets.
+    /// Excludes vector slack, private edits and older snapshots' catalogs.
+    pub catalog_bytes: usize,
     /// Charged private transaction and observation bytes.
     pub staging_bytes: usize,
     /// Estimated current resident tree size excluding clean cache.

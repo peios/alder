@@ -5,8 +5,11 @@ use crate::pager::Pager;
 use crate::range::Interval;
 use crate::tree::{Chunk, Tree};
 use crate::{Error, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
+
+#[cfg(test)]
+mod tests;
 
 const CATALOG: Id = [0; 16];
 const MAX_NAME: usize = 1024;
@@ -107,6 +110,17 @@ impl Store {
         })))
     }
 
+    fn charge(&self) -> usize {
+        // One handle, one definition, the UTF-8 payloads and the Arc
+        // counters for the definition and each separately allocated string.
+        let counters = 2 * size_of::<usize>();
+        size_of::<Self>()
+            + size_of::<Definition>()
+            + self.name().len()
+            + 2 * counters
+            + self.0.owner.as_ref().map_or(0, |s| s.len() + counters)
+    }
+
     fn decode(key: &[u8], value: &[u8]) -> Result<Self> {
         let bad = Error::Corrupt("invalid store catalog entry");
         if key.len() < 16 || value.len() < 17 {
@@ -146,9 +160,18 @@ pub(crate) fn join(id: Id, suffix: &[u8]) -> Bytes {
     out.into()
 }
 
+// A private catalog edit or a snapshot across a create should share
+// unchanged stores. Clone one pointer per block, then just the affected
+// blocks of handles. Every block except a sole block is at least 1/4 full.
+const BLOCK: usize = 128;
+
+// Snapshot registration changes the Arc count on every open and drop.
+// Keep that traffic off the cache line containing the directory itself.
+#[repr(align(64))]
 #[derive(Default, Clone)]
 pub(crate) struct Catalog {
-    entries: BTreeMap<Arc<str>, Store>,
+    blocks: Vec<Arc<Vec<Store>>>,
+    definitions: usize,
 }
 
 impl Catalog {
@@ -168,6 +191,14 @@ impl Catalog {
             range.advance(key.as_slice().into(), false);
             for (key, value) in rows {
                 let store = Store::decode(&key, &value)?;
+                if catalog
+                    .blocks
+                    .last()
+                    .and_then(|b| b.last())
+                    .is_some_and(|last| last.name() >= store.name())
+                {
+                    return Err(Error::Corrupt("unordered store catalog"));
+                }
                 if !ids.insert(store.id()) {
                     return Err(Error::Corrupt("duplicate store identity"));
                 }
@@ -177,12 +208,39 @@ impl Catalog {
         Ok(Arc::new(catalog))
     }
 
+    pub(crate) fn bytes(&self) -> usize {
+        self.definitions
+            + self.blocks.len() * (size_of::<Vec<Store>>() + 2 * size_of::<usize>())
+            + self.blocks.capacity() * size_of::<Arc<Vec<Store>>>()
+    }
+
+    // The final store name in each block is its inclusive upper bound.
+    // New names above the last such bound extend the rightmost block.
+    fn block(&self, name: &str) -> usize {
+        let last = self.blocks.len() - 1;
+        self.blocks[..last].partition_point(|b| b.last().unwrap().name() < name)
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Store> {
+        let block = match self.blocks.as_slice() {
+            [] => return None,
+            [single] => single,
+            _ => &self.blocks[self.block(name)],
+        };
+        block
+            .binary_search_by(|s| s.name().cmp(name))
+            .ok()
+            .map(|i| &block[i])
+    }
+
     pub(crate) fn check(&self, store: &Store) -> Result<()> {
-        if self
-            .entries
-            .get(store.name())
-            .is_some_and(|s| Arc::ptr_eq(&s.0, &store.0))
-        {
+        // In small catalogs a handle check need not dereference any names.
+        let same = |s: &Store| Arc::ptr_eq(&s.0, &store.0);
+        let present = match self.blocks.as_slice() {
+            [block] if block.len() <= 8 => block.iter().any(same),
+            _ => self.lookup(store.name()).is_some_and(same),
+        };
+        if present {
             Ok(())
         } else {
             Err(Error::StaleHandle)
@@ -190,22 +248,69 @@ impl Catalog {
     }
 
     pub(crate) fn get(&self, name: &str, owner: Option<&str>) -> Result<Store> {
-        let store = self.entries.get(name).ok_or(Error::NotFound)?;
+        let store = self.lookup(name).ok_or(Error::NotFound)?;
         if store.0.owner.as_deref() != owner {
             return Err(Error::Managed);
         }
         Ok(store.clone())
     }
+
     pub(crate) fn has(&self, name: &str) -> bool {
-        self.entries.contains_key(name)
+        self.lookup(name).is_some()
     }
+
     pub(crate) fn insert(&mut self, store: Store) {
-        self.entries.insert(store.0.name.clone(), store);
+        self.definitions += store.charge();
+        if self.blocks.is_empty() {
+            self.blocks.push(Arc::new(vec![store]));
+            return;
+        }
+        let b = self.block(store.name());
+        let block = Arc::make_mut(&mut self.blocks[b]);
+        let i = block.partition_point(|other| other.name() < store.name());
+        debug_assert!(
+            block
+                .get(i)
+                .is_none_or(|other| other.name() != store.name())
+        );
+        block.insert(i, store);
+        self.split_if_full(b);
     }
+
+    fn split_if_full(&mut self, b: usize) {
+        let len = self.blocks[b].len();
+        if len > BLOCK {
+            let tail = Arc::make_mut(&mut self.blocks[b]).split_off(len / 2);
+            self.blocks.insert(b + 1, Arc::new(tail));
+        }
+    }
+
     pub(crate) fn remove(&mut self, store: &Store) {
-        self.entries.remove(store.name());
+        let b = self.block(store.name());
+        let block = Arc::make_mut(&mut self.blocks[b]);
+        let index = block
+            .binary_search_by(|s| s.name().cmp(store.name()))
+            .unwrap();
+        self.definitions -= block.remove(index).charge();
+        let n = block.len();
+        if n == 0 {
+            self.blocks.remove(b);
+        } else if n < BLOCK / 4 && self.blocks.len() > 1 {
+            // Combine with one neighbor and divide again only if necessary.
+            let left = b.min(self.blocks.len() - 2);
+            let right = Arc::unwrap_or_clone(self.blocks.remove(left + 1));
+            Arc::make_mut(&mut self.blocks[left]).extend(right);
+            self.split_if_full(left);
+        }
+        if self.blocks.len() < self.blocks.capacity() / 4 {
+            self.blocks.shrink_to_fit();
+        }
     }
+
     pub(crate) fn list(&self) -> impl Iterator<Item = (&str, StoreKind)> {
-        self.entries.values().map(|s| (s.name(), s.kind()))
+        self.blocks
+            .iter()
+            .flat_map(|block| block.iter())
+            .map(|s| (s.name(), s.kind()))
     }
 }
