@@ -44,6 +44,8 @@ pub use store::{Store, StoreKind};
 pub use write::{Transaction, WriteTransaction};
 
 /// Maximum length of an application key, excluding the internal store identity.
+/// An unusually deep combination of nested prefixes and wide keys can
+/// still hit the tree's independent limit of 128 physical levels.
 pub const MAX_KEY_SIZE: usize = format::INTERNAL_KEY - 16;
 /// Maximum length of a value, subject to transaction and memory budgets.
 pub const MAX_VALUE_SIZE: usize = format::MAX_VALUE;

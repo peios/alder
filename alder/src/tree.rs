@@ -24,7 +24,10 @@ use blob::Blob;
 use std::ops::Bound;
 use std::sync::Arc;
 
-const MAX_DEPTH: usize = 64;
+// Count routing nodes inside suffix trees as well. Long shared-key
+// families may need several levels per segment. Keep a ceiling even on
+// checksummed input to bound recursive stack use in the decoder.
+const MAX_DEPTH: usize = 128;
 // Exactly SEGMENT bytes in a leaf denotes a suffix subtree. A key ending
 // here is its empty suffix, before all extensions of the same prefix.
 const SEGMENT: usize = 768;
