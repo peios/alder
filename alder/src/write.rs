@@ -1,7 +1,7 @@
 //! Mutations shared by ordinary and explicit maintenance transactions.
 use crate::engine::Inner;
-use crate::format::{Bytes, Changes, MAX_VALUE};
-use crate::pending::Pending;
+use crate::format::{Changes, MAX_VALUE};
+use crate::pending::{Claim, Pending, cost};
 use crate::read::ReadTransaction;
 use crate::store::{Store, StoreKind};
 use crate::{Durability, Error, Receipt, Result, Scan};
@@ -66,7 +66,7 @@ impl<M> Transaction<M> {
         }
         let store = Store::fresh(name, kind, owner)?;
         self.edits()
-            .set(store.catalog_key(), Some(store.encoded()))?;
+            .set(store.catalog_key(), Some(&store.encoded()))?;
         Arc::make_mut(&mut self.read.catalog).insert(store.clone());
         self.edits().catalog_changed = true;
         Ok(store)
@@ -76,6 +76,11 @@ impl<M> Transaction<M> {
     /// fit the ordinary edit limits. Clear a very large store in explicit
     /// maintenance batches before dropping its empty catalog entry. Drops
     /// conflict with new rows in this store under either isolation policy.
+    ///
+    /// Each deletion is charged to staging as the scan reaches it. Until the
+    /// drop is merged, deletions of rows this transaction already staged are
+    /// charged alongside those rows, so the drop can briefly need staging
+    /// for its full size, not only its net change.
     pub fn drop_store(&mut self, store: &Store) -> Result<()> {
         self.check()?;
         self.catalog.check(store)?;
@@ -83,18 +88,23 @@ impl<M> Transaction<M> {
             return Err(Error::Invalid("store has pending appends"));
         }
         let key = store.catalog_key();
+        let mut claim = Claim::new(&self.lease.db);
+        claim.grow(cost(&key, None))?;
         let mut changes = Changes::from([(key.clone(), None)]);
         let budget = &self.lease.db.options;
         let mut charge = 0usize;
         for key in self.key_cursor(store, Scan::all())? {
             let k = store.key(&key?)?;
-            charge = charge.saturating_add(k.len() + 96);
+            let n = cost(&k, None);
+            charge = charge.saturating_add(n);
             if changes.len() >= budget.max_edits || charge > budget.transaction_bytes {
                 return Err(Error::Limit("drop store batch"));
             }
+            claim.grow(n)?;
             changes.insert(k, None);
         }
-        self.edits().drop_store(changes, &key, store.id())?;
+        self.edits()
+            .drop_store(changes, &mut claim, &key, store.id())?;
         Arc::make_mut(&mut self.read.catalog).remove(store);
         Ok(())
     }
@@ -109,7 +119,8 @@ impl<M> Transaction<M> {
     ) -> Result<()> {
         check_put(store)?;
         let k = self.checked_key(store, key.as_ref())?;
-        self.edits().set(k, Some(bytes(value.as_ref())?))
+        let value = checked(value.as_ref())?;
+        self.edits().set(k, Some(value))
     }
 
     /// Stage a put only if the key is absent. The test is part of the transaction.
@@ -158,6 +169,12 @@ impl<M> Transaction<M> {
     /// Stage a bounded set of puts and deletes together. None deletes a key.
     /// Later edits of the same key override earlier ones. A failed batch
     /// leaves the previous patch intact, useful for maintaining indexes.
+    ///
+    /// Each edit is charged to staging before its value is copied, so a
+    /// batch that does not fit is refused early. Until the batch is merged,
+    /// edits of rows this transaction already staged are charged alongside
+    /// those rows, so the batch can briefly need staging for its full size,
+    /// not only its net change.
     pub fn apply<I, K, V>(&mut self, store: &Store, edits: I) -> Result<()>
     where
         I: IntoIterator<Item = (K, Option<V>)>,
@@ -167,27 +184,35 @@ impl<M> Transaction<M> {
         self.check()?;
         self.catalog.check(store)?;
         let mut patch = Changes::new();
+        let mut claim = Claim::new(&self.lease.db);
         let mut charge = 0usize;
         let budget = &self.lease.db.options;
         for (key, value) in edits {
             let k = store.key(key.as_ref())?;
-            let value = match value {
+            let value = match &value {
                 Some(value) => {
                     check_put(store)?;
-                    Some(bytes(value.as_ref())?)
+                    Some(checked(value.as_ref())?)
                 }
                 None => None,
             };
-            charge = charge.saturating_add(k.len() + 96 + value.as_ref().map_or(0, |v| v.len()));
+            let n = cost(&k, value);
+            charge = charge.saturating_add(n);
             if charge > budget.transaction_bytes {
                 return Err(Error::Limit("edit batch"));
             }
-            patch.insert(k, value);
-            if patch.len() > budget.max_edits {
-                return Err(Error::Limit("edit count"));
+            // A later edit of the same key returns the earlier one's credits.
+            match patch.remove(&k) {
+                Some(old) => claim.shrink(cost(&k, old.as_deref())),
+                None if patch.len() >= budget.max_edits => {
+                    return Err(Error::Limit("edit count"));
+                }
+                None => (),
             }
+            claim.grow(n)?;
+            patch.insert(k, value.map(Arc::from));
         }
-        self.edits().apply(patch)
+        self.edits().apply(patch, &mut claim)
     }
 
     /// Queue a journal entry. Returns a transaction-wide ordinal for use
@@ -198,7 +223,8 @@ impl<M> Transaction<M> {
         if store.kind() != StoreKind::Journal {
             return Err(Error::Invalid("append requires a journal"));
         }
-        self.edits().append(store.id(), bytes(value.as_ref())?)
+        let value = checked(value.as_ref())?;
+        self.edits().append(store.id(), value)
     }
 }
 
@@ -209,11 +235,11 @@ fn check_put(store: &Store) -> Result<()> {
     Ok(())
 }
 
-fn bytes(v: &[u8]) -> Result<Bytes> {
+fn checked(v: &[u8]) -> Result<&[u8]> {
     if v.len() > MAX_VALUE {
         return Err(Error::Limit("value size"));
     }
-    Ok(Arc::from(v))
+    Ok(v)
 }
 
 impl Transaction<Ordinary> {

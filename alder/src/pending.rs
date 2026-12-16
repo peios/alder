@@ -33,8 +33,44 @@ pub(crate) struct Pending {
     bytes: usize,
 }
 
-fn cost(key: &[u8], value: Option<&Bytes>) -> usize {
-    ITEM + key.len() + value.map_or(0, |v| v.len())
+/// Staging charge for one row edit.
+pub(crate) fn cost(key: &[u8], value: Option<&[u8]>) -> usize {
+    ITEM + key.len() + value.map_or(0, <[u8]>::len)
+}
+
+/// Staging credits for rows not yet merged into a transaction, such as a
+/// batch under construction. The credits return on drop, including during
+/// unwinding, unless [Pending::settle] transfers them.
+pub(crate) struct Claim {
+    db: Arc<Inner>,
+    bytes: usize,
+}
+
+impl Claim {
+    pub(crate) fn new(db: &Arc<Inner>) -> Self {
+        Self {
+            db: db.clone(),
+            bytes: 0,
+        }
+    }
+
+    pub(crate) fn grow(&mut self, n: usize) -> Result<()> {
+        self.db.staging.replace(0, n)?;
+        self.bytes += n;
+        Ok(())
+    }
+
+    /// Return the credits of a row superseded within the same batch.
+    pub(crate) fn shrink(&mut self, n: usize) {
+        self.bytes -= n;
+        self.db.staging.refund(n);
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.db.staging.refund(self.bytes);
+    }
 }
 
 fn span_cost(span: &Interval) -> usize {
@@ -77,14 +113,29 @@ impl Pending {
         self.bytes + self.observations()
     }
 
-    fn reserve(&self, obs: usize, old: usize, new: usize) -> Result<()> {
+    fn fits(&self, obs: usize, old: usize, new: usize) -> Result<()> {
         if new > old
             && self.bytes.saturating_add(obs).saturating_add(new - old)
                 > self.db.options.transaction_bytes
         {
             return Err(Error::Limit("transaction bytes"));
         }
+        Ok(())
+    }
+
+    fn reserve(&self, obs: usize, old: usize, new: usize) -> Result<()> {
+        self.fits(obs, old, new)?;
         self.db.staging.replace(old, new)
+    }
+
+    /// Replace `prior` of this transaction's charge with `next`, consuming
+    /// the claim in the same atomic step so its credits are never free.
+    /// On failure the claim and the charge are unchanged.
+    fn settle(&mut self, claim: &mut Claim, prior: usize, next: usize) -> Result<()> {
+        self.db.staging.replace(claim.bytes + prior, next)?;
+        claim.bytes = 0;
+        self.bytes = self.bytes - prior + next;
+        Ok(())
     }
 
     pub(crate) fn observe(&self, key: &Bytes) -> Result<()> {
@@ -145,12 +196,18 @@ impl Pending {
         }
     }
 
-    pub(crate) fn drop_store(&mut self, changes: Changes, key: &Bytes, id: Id) -> Result<()> {
+    pub(crate) fn drop_store(
+        &mut self,
+        changes: Changes,
+        claim: &mut Claim,
+        key: &Bytes,
+        id: Id,
+    ) -> Result<()> {
         // Only a generation from the original snapshot can be visible to
         // other writers. A create/drop loop costs at most one ID per catalog
         // key, covered by the catalog edit's own charge.
         let original = !self.tracks() && !self.changes.contains_key(key);
-        self.apply(changes)?;
+        self.apply(changes, claim)?;
         if original {
             self.dropped.push(id);
         }
@@ -158,40 +215,45 @@ impl Pending {
         Ok(())
     }
 
-    pub(crate) fn set(&mut self, key: Bytes, value: Option<Bytes>) -> Result<()> {
+    /// Stage one row, charging the net change before copying the value.
+    /// The charge is recorded first, so [Drop] still balances it if the
+    /// copy unwinds.
+    pub(crate) fn set(&mut self, key: Bytes, value: Option<&[u8]>) -> Result<()> {
         let before = self.changes.get(&key);
         if before.is_none() && self.count() >= self.db.options.max_edits {
             return Err(Error::Limit("transaction edits"));
         }
-        let prior = before.map_or(0, |v| cost(&key, v.as_ref()));
-        let next = cost(&key, value.as_ref());
+        let prior = before.map_or(0, |v| cost(&key, v.as_deref()));
+        let next = cost(&key, value);
         self.reserve(self.observations(), prior, next)?;
         self.bytes = self.bytes - prior + next;
-        self.changes.insert(key, value);
+        self.changes.insert(key, value.map(Arc::from));
         Ok(())
     }
 
     /// Atomically stage a row and its index entries, or leave all unchanged.
-    pub(crate) fn apply(&mut self, changes: Changes) -> Result<()> {
+    /// The claim must already cover the batch. On success it is transferred
+    /// and the credits of replaced rows return. On failure it is untouched.
+    pub(crate) fn apply(&mut self, changes: Changes, claim: &mut Claim) -> Result<()> {
         let (mut prior, mut next, mut count) = (0, 0, self.count());
         for (k, v) in &changes {
             if let Some(old) = self.changes.get(k) {
-                prior += cost(k, old.as_ref())
+                prior += cost(k, old.as_deref())
             } else {
                 count += 1
             }
-            next += cost(k, v.as_ref());
+            next += cost(k, v.as_deref());
         }
         if count > self.db.options.max_edits {
             return Err(Error::Limit("transaction edits"));
         }
-        self.reserve(self.observations(), prior, next)?;
-        self.bytes = self.bytes - prior + next;
+        self.fits(self.observations(), prior, next)?;
+        self.settle(claim, prior, next)?;
         self.changes.extend(changes);
         Ok(())
     }
 
-    pub(crate) fn append(&mut self, id: Id, value: Bytes) -> Result<u32> {
+    pub(crate) fn append(&mut self, id: Id, value: &[u8]) -> Result<u32> {
         if self.count() >= self.db.options.max_edits {
             return Err(Error::Limit("transaction edits"));
         }
@@ -203,7 +265,7 @@ impl Pending {
         let n = ITEM + 28 + value.len();
         self.reserve(self.observations(), 0, n)?;
         self.bytes += n;
-        self.appends.push((id, value));
+        self.appends.push((id, Arc::from(value)));
         Ok(ordinal)
     }
 }
