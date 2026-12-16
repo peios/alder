@@ -6,7 +6,7 @@ use self::readers::Readers;
 use crate::engine::Inner;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, atomic};
 use std::time::{Duration, Instant};
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]

@@ -1,3 +1,4 @@
+use crate::budget::Staging;
 use crate::commit::Queue;
 use crate::device::{Device, Files};
 use crate::format::{Id, fresh_id};
@@ -17,7 +18,7 @@ use std::path::Path;
 use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{
-        AtomicBool, AtomicU64, AtomicUsize,
+        AtomicBool, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
     },
 };
@@ -42,7 +43,7 @@ pub(crate) struct Inner {
     pub(crate) writer: Mutex<Option<Storage>>,
     pub(crate) queue: Queue,
     // Reservations and budget changes both debit this single counter.
-    pub(crate) staging_free: AtomicUsize,
+    pub(crate) staging: Staging,
     pub(crate) groups: AtomicU64,
     pub(crate) conflicts: AtomicU64,
     pub(crate) commits: AtomicU64,
@@ -211,7 +212,7 @@ impl Database {
                 id,
                 instance,
                 persistent: disk.is_some(),
-                staging_free: AtomicUsize::new(options.staging_bytes),
+                staging: Staging::new(options.staging_bytes),
                 options,
                 pager,
                 visible: RwLock::new(state),
@@ -397,7 +398,7 @@ impl Database {
             history_bytes: view.history.bytes(),
             history_versions: view.history.versions(),
             budget: view.budget,
-            staging_bytes: view.budget.staging_bytes - db.staging_free.load(Relaxed),
+            staging_bytes: db.staging.used(view.budget.staging_bytes),
             dirty_bytes: view.tree.memory(),
             live_pages: disk.map_or_else(|| view.tree.dirty_count(), Storage::live),
             allocator_bytes: disk.map_or(0, Storage::overhead),

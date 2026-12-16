@@ -1,0 +1,214 @@
+//! Exercise Core's reader slots and staging credits with Loom atomics. The tests model
+//! the publication guard and calls from Registry. OnceLock initialization
+//! and the thread-local probe hint are outside the model. Initialize the
+//! slots up front so only the actual admission protocol can affect results.
+use alder::{Error, Result};
+use loom::sync::{Arc, RwLock, atomic};
+use loom::thread;
+
+#[path = "../../alder/src/lease/readers.rs"]
+mod readers;
+#[path = "../../alder/src/budget/staging.rs"]
+mod staging;
+use readers::Readers;
+use staging::Staging;
+
+fn initialized() -> Arc<Readers> {
+    let slots = Arc::new(Readers::default());
+    let slot = slots.register(0, 1).unwrap().unwrap();
+    slots.unregister(slot);
+    slots
+}
+
+#[test]
+fn shrink_and_private_edit_cannot_both_claim_the_same_credits() {
+    loom::model(|| {
+        let staging = Arc::new(Staging::new(100));
+        staging.replace(0, 40).unwrap();
+        let writer = {
+            let staging = staging.clone();
+            thread::spawn(move || staging.replace(40, 90))
+        };
+        let shrunk = staging.resize(100, 65).is_ok();
+        let charged = writer.join().unwrap().is_ok();
+        assert_ne!(shrunk, charged);
+        let limit = if shrunk { 65 } else { 100 };
+        let used = if charged { 90 } else { 40 };
+        assert_eq!(staging.used(limit), used);
+        staging.refund(used);
+        assert_eq!(staging.used(limit), 0);
+    });
+}
+
+#[test]
+fn concurrent_refund_replace_and_resize_conserve_the_budget() {
+    loom::model(|| {
+        let staging = Arc::new(Staging::new(100));
+        staging.replace(0, 40).unwrap();
+        staging.replace(0, 30).unwrap();
+        let dropper = {
+            let staging = staging.clone();
+            thread::spawn(move || staging.refund(40))
+        };
+        let writer = {
+            let staging = staging.clone();
+            thread::spawn(move || {
+                staging.replace(30, 20).unwrap();
+                staging.replace(20, 55).is_ok()
+            })
+        };
+        let limit = if staging.resize(100, 50).is_ok() {
+            50
+        } else {
+            100
+        };
+        dropper.join().unwrap();
+        let used = if writer.join().unwrap() { 55 } else { 20 };
+        assert!(used <= limit);
+        assert_eq!(staging.used(limit), used);
+        staging.resize(limit, 125).unwrap();
+        assert_eq!(staging.used(125), used);
+        staging.refund(used);
+        staging.replace(0, 125).unwrap();
+        assert!(matches!(staging.replace(0, 1), Err(Error::Pressure(_))));
+    });
+}
+
+#[test]
+fn closing_admission_excludes_a_reader_between_reservation_and_install() {
+    loom::model(|| {
+        let slots = initialized();
+        let sequence = Arc::new(RwLock::new(0_u64));
+        let reader = {
+            let slots = slots.clone();
+            let sequence = sequence.clone();
+            thread::spawn(move || {
+                let guard = sequence.read().unwrap();
+                let captured = *guard;
+                let attempt = slots.register(captured, 1);
+                drop(guard);
+                match attempt {
+                    Ok(Some(id)) => {
+                        // A bulk switch cannot retain historical versions.
+                        assert_eq!(*sequence.read().unwrap(), captured);
+                        slots.unregister(id);
+                    }
+                    Err(Error::Busy) => {}
+                    other => panic!("unexpected registration: {other:?}"),
+                }
+            })
+        };
+        slots.close();
+        if slots.len() == 0
+            && let Ok(guard) = sequence.try_write()
+        {
+            // try_publish drops this guard before writing the new root.
+            drop(guard);
+            *sequence.write().unwrap() = 1;
+        }
+        assert!(matches!(slots.register(1, 1), Err(Error::Busy)));
+        slots.reopen();
+        reader.join().unwrap();
+        assert_eq!(slots.len(), 0);
+        assert_eq!(slots.positions().count(), 0);
+    });
+}
+
+#[test]
+fn publication_keeps_the_first_change_for_a_live_view() {
+    loom::model(|| {
+        let slots = initialized();
+        let state = Arc::new(RwLock::new((0_u64, None)));
+        let reader = {
+            let slots = slots.clone();
+            let state = state.clone();
+            thread::spawn(move || {
+                let guard = state.read().unwrap();
+                let captured = guard.0;
+                let id = slots.register(captured, 1).unwrap().unwrap();
+                drop(guard);
+                let (latest, before) = *state.read().unwrap();
+                if latest != captured {
+                    assert_eq!(before, Some(captured));
+                }
+                slots.unregister(id);
+            })
+        };
+        for next in 1..=2 {
+            let mut state = state.write().unwrap();
+            let protected = slots.positions().next();
+            state.1 = protected.map(|s| {
+                if s == state.0 {
+                    state.0
+                } else {
+                    state.1.expect("lost preimage")
+                }
+            });
+            state.0 = next;
+        }
+        reader.join().unwrap();
+        assert_eq!(slots.len(), 0);
+    });
+}
+
+#[test]
+fn an_ordinary_writer_and_a_reader_share_the_last_place() {
+    loom::model(|| {
+        let slots = initialized();
+        let reader = {
+            let slots = slots.clone();
+            thread::spawn(move || match slots.register(5, 1) {
+                Ok(Some(id)) => {
+                    assert_eq!(slots.len(), 1);
+                    Some(id)
+                }
+                Err(Error::Pressure(_)) => None,
+                other => panic!("unexpected registration: {other:?}"),
+            })
+        };
+        let tracked = slots.reserve(1);
+        let fast = reader.join().unwrap();
+        assert_ne!(tracked.is_ok(), fast.is_some());
+        if let Some(id) = fast {
+            assert_eq!(slots.positions().next(), Some(5));
+            // A transaction can move to another thread before being dropped.
+            slots.unregister(id);
+        } else {
+            slots.release();
+        }
+        assert_eq!(slots.len(), 0);
+        assert_eq!(slots.positions().count(), 0);
+    });
+}
+
+#[test]
+fn closed_gate_survives_concurrent_release_and_reopens() {
+    loom::model(|| {
+        let slots = initialized();
+        let early = slots.register(10, 1).unwrap().unwrap();
+        let closing = {
+            let slots = slots.clone();
+            thread::spawn(move || slots.unregister(early))
+        };
+        slots.close();
+        let active = slots.len();
+        assert!(active <= 1);
+        if active == 0 {
+            assert_eq!(slots.positions().count(), 0);
+        }
+        assert!(matches!(slots.reserve(1), Err(Error::Busy)));
+        slots.reopen();
+        let second = slots.register(11, 1);
+        closing.join().unwrap();
+        match second {
+            Ok(Some(id)) => {
+                assert_eq!(slots.positions().collect::<Vec<_>>(), vec![11]);
+                slots.unregister(id);
+            }
+            Err(Error::Pressure(_)) => {}
+            other => panic!("unexpected registration: {other:?}"),
+        }
+        assert_eq!(slots.len(), 0);
+        assert_eq!(slots.positions().count(), 0);
+    });
+}

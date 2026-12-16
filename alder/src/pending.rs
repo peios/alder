@@ -7,7 +7,7 @@ use crate::range::Interval;
 use crate::{Error, Result};
 use std::collections::BTreeSet;
 use std::ops::Bound;
-use std::sync::{Arc, Mutex, atomic::Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 const ITEM: usize = 96;
 
@@ -72,20 +72,13 @@ impl Pending {
     }
 
     fn reserve(&self, obs: usize, old: usize, new: usize) -> Result<()> {
-        if new <= old {
-            self.db.staging_free.fetch_add(old - new, Relaxed);
-            return Ok(());
-        }
-        let delta = new - old;
-        if self.bytes.saturating_add(obs).saturating_add(delta) > self.db.options.transaction_bytes
+        if new > old
+            && self.bytes.saturating_add(obs).saturating_add(new - old)
+                > self.db.options.transaction_bytes
         {
             return Err(Error::Limit("transaction bytes"));
         }
-        self.db
-            .staging_free
-            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(delta))
-            .map_err(|_| Error::Pressure("total staging budget"))?;
-        Ok(())
+        self.db.staging.replace(old, new)
     }
 
     pub(crate) fn observe(&self, key: &Bytes) -> Result<()> {
@@ -211,6 +204,6 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.db.staging_free.fetch_add(self.bytes(), Relaxed);
+        self.db.staging.refund(self.bytes());
     }
 }

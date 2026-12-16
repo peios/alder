@@ -3,7 +3,10 @@
 //! counter of remaining credits, even during a resize.
 use crate::lease::Gate;
 use crate::{Database, Error, Options, Result};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic;
+
+mod staging;
+pub(crate) use staging::Staging;
 
 /// Byte limits for the four adjustable parts of an opening. Start with
 /// [Database::memory_budget] and change only the fields of interest.
@@ -108,16 +111,8 @@ impl Database {
 
         // Race staging against the actual reduction, never a separate
         // comparison with a stale usage sample. Nothing fallible follows.
-        let old = view.budget.staging_bytes;
-        if target.staging_bytes < old {
-            let shrink = old - target.staging_bytes;
-            db.staging_free
-                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(shrink))
-                .map_err(|_| Error::Pressure("total staging budget"))?;
-        } else if target.staging_bytes > old {
-            db.staging_free
-                .fetch_add(target.staging_bytes - old, Relaxed);
-        }
+        db.staging
+            .resize(view.budget.staging_bytes, target.staging_bytes)?;
         if let Some(storage) = writer.as_mut() {
             storage.set_dirty_budget(target.dirty_bytes);
         }

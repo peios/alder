@@ -7,12 +7,12 @@
 //! A publisher inspects positions only with exclusive publication access.
 //! No slot can be installed or reused then. A concurrent drop can at worst
 //! retain extra history. Drops clear the slot before releasing admission.
-use crate::{Error, Result};
-use std::sync::OnceLock;
-use std::sync::atomic::{
+use super::atomic::{
     AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
+use crate::{Error, Result};
+use std::sync::{OnceLock, atomic::AtomicUsize as Hint};
 
 const CLOSED: usize = 1 << (usize::BITS - 1);
 const EMPTY: u64 = u64::MAX;
@@ -27,7 +27,7 @@ pub(super) struct Readers {
     slots: OnceLock<Box<[Slot]>>,
 }
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
+static NEXT: Hint = Hint::new(0);
 thread_local! {
     // This is just a probe hint. The lease belongs to the transaction
     // and may be dropped by a different thread.
