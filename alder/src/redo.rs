@@ -72,13 +72,13 @@ use crate::{Error, Result};
 use std::sync::Arc;
 
 const MAGIC: [u8; 4] = *b"ALDR";
-const HEADER: usize = 96;
+pub(crate) const HEADER: usize = 96;
 const CHECKSUM_AT: usize = HEADER - 16;
 const SEAL: usize = 16;
 /// Smallest header size any version may declare: the stable fields and checksum.
 const MIN_HEADER: usize = 64;
 /// Fixed part of an edit record: key length, tag and value length.
-const RECORD: usize = 9;
+pub(crate) const RECORD: usize = 9;
 /// Smallest possible edit record, with a bare store identity and no value.
 const MIN_RECORD: usize = RECORD + KEY_PREFIX;
 /// Length of the store identity that begins every key.

@@ -18,6 +18,9 @@ const SPLITS: u32 = 2;
 const LOG_FORMAT: u32 = 2;
 const COPY_START: usize = 88;
 const CAPACITY: usize = CHECK - COPY_START;
+/// Conservative body size for a single-barrier commit. The actual frame
+/// can still fit if a longer record happens to end with enough zero bytes.
+pub(crate) const COPY_BODY: usize = CAPACITY - crate::redo::HEADER;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Tip {

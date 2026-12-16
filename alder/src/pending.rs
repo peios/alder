@@ -63,6 +63,12 @@ impl Pending {
         self.changes.len() + self.appends.len()
     }
 
+    /// Estimated payload if all edits pass validation. Journal keys already
+    /// carry their full stamped length in the staging charge.
+    pub(crate) fn log_body(&self) -> usize {
+        self.bytes - (ITEM - crate::redo::RECORD) * self.count()
+    }
+
     fn observations(&self) -> usize {
         self.reads.as_ref().map_or(0, |r| r.lock().unwrap().bytes)
     }

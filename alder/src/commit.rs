@@ -5,7 +5,7 @@ use crate::engine::{Inner, Published};
 use crate::format::{Changes, MAX_EDITS};
 use crate::lease::{Gate, Registry};
 use crate::pending::Pending;
-use crate::storage::Storage;
+use crate::storage::{COPY_BODY, Storage};
 use crate::store::{Catalog, join};
 use crate::tree::Tree;
 use crate::{Durability, Error, ReadTransaction, Receipt, Result, Stamp};
@@ -24,6 +24,52 @@ pub(crate) struct Queue(Mutex<Line>);
 struct Line {
     active: bool,
     ready: VecDeque<(Request, SyncSender<Reply>)>,
+    conflicts: u64,
+    backoff: u8,
+}
+
+impl Line {
+    /// On an uncontended queue the FIFO prefix that fits inside the log
+    /// witness often completes in one barrier. Keep the larger group when
+    /// two barriers can finish at least twice as much work. After conflicts
+    /// the estimate overcounts accepted rows, so skip it for four groups.
+    /// Validation, hard limits and the final choice of barriers are separate.
+    fn limit(&mut self, first: &Request, max: usize, conflicts: u64) -> usize {
+        if self.conflicts != conflicts {
+            self.conflicts = conflicts;
+            self.backoff = 4;
+        }
+        if self.backoff > 0 {
+            self.backoff -= 1;
+            return max;
+        }
+        if self.ready.is_empty() || max == 1 || first.spend || first.level != Durability::Durable {
+            return max;
+        }
+        let candidates = self.ready.iter().take(max - 1).map(|(r, _)| {
+            (!r.spend && r.level == Durability::Durable).then(|| r.pending().log_body())
+        });
+        one_barrier_prefix(first.pending().log_body(), candidates).unwrap_or(max)
+    }
+}
+
+fn one_barrier_prefix(
+    mut bytes: usize,
+    rest: impl Iterator<Item = Option<usize>>,
+) -> Option<usize> {
+    if bytes > COPY_BODY {
+        return None;
+    }
+    let mut fits = 1;
+    for (i, next) in rest.enumerate() {
+        bytes = bytes.saturating_add(next?);
+        if bytes <= COPY_BODY {
+            fits += 1;
+        } else if i + 2 >= 2 * fits || bytes >= 2 * COPY_BODY {
+            return None;
+        }
+    }
+    Some(fits)
 }
 
 enum Reply {
@@ -170,9 +216,14 @@ impl Inner {
         let mut waiting = Vec::new();
         {
             let mut line = self.queue.0.lock().unwrap();
+            let limit = line.limit(
+                &jobs[0],
+                self.options.group_size,
+                self.conflicts.load(Relaxed),
+            );
             // Never charge an ordinary writer against an explicit allowance,
             // even when the two transactions arrive at the same time.
-            while !jobs[0].spend && jobs.len() < self.options.group_size {
+            while !jobs[0].spend && jobs.len() < limit {
                 let Some((req, _)) = line.ready.front() else {
                     break;
                 };
@@ -428,5 +479,70 @@ impl Inner {
         }
         self.groups.fetch_add(1, Relaxed);
         self.commits.fetch_add(g.accepted, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimates_cover_edits_and_stamps_but_ignore_reads() -> Result<()> {
+        let db = crate::Database::memory()?;
+        let rows = db.create_store("data")?;
+        let journal = db.create_journal("log")?;
+        let request = |n: u8| -> Result<Request> {
+            let mut tx = db.write()?;
+            tx.get(&rows, vec![1; 4096])?;
+            tx.put(&rows, [n], b"replaced")?;
+            tx.put(&rows, [n], [3; COPY_BODY / 3])?;
+            tx.remove(&rows, [n, 0])?;
+            tx.append(&journal, [])?;
+            Ok(Request {
+                tx: tx.read,
+                level: Durability::Durable,
+                spend: false,
+                result: None,
+            })
+        };
+        let first = request(0)?;
+        let mut changes = Changes::new();
+        extend(&mut changes, first.pending(), 1);
+        let (raw, _) = crate::redo::encode(1, 1, [0; 16], &changes)?;
+        let actual = u64::from_le_bytes(raw[64..72].try_into().unwrap());
+        assert_eq!(first.pending().log_body() as u64, actual);
+
+        let mut line = Line::default();
+        for i in 1..=2 {
+            line.ready.push_back((request(i)?, sync_channel(1).0));
+        }
+        assert_eq!(line.limit(&first, 3, 0), 2);
+        for _ in 0..4 {
+            assert_eq!(line.limit(&first, 3, 1), 3);
+        }
+        assert_eq!(line.limit(&first, 3, 1), 2);
+        line.ready[1].0.spend = true;
+        assert_eq!(line.limit(&first, 3, 1), 3);
+        line.ready[1].0.spend = false;
+        line.ready[1].0.level = Durability::Process;
+        assert_eq!(line.limit(&first, 3, 1), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn prefer_a_large_enough_durable_prefix_without_reordering() {
+        let fit = |first, rest: &[Option<usize>]| one_barrier_prefix(first, rest.iter().copied());
+        assert_eq!(fit(COPY_BODY + 1, &[]), None);
+        assert_eq!(fit(COPY_BODY, &[Some(0)]), Some(2));
+        assert_eq!(fit(COPY_BODY, &[Some(1)]), None);
+        assert_eq!(fit(COPY_BODY - 1, &[Some(1), Some(1)]), Some(2));
+        assert_eq!(fit(COPY_BODY - 1, &[Some(1), Some(1), Some(0)]), None);
+        assert_eq!(fit(COPY_BODY - 1, &[Some(1), Some(COPY_BODY)]), None);
+        assert_eq!(fit(COPY_BODY - 1, &[Some(1), None]), None);
+        assert_eq!(
+            fit(1, &[Some(1), Some(1), Some(COPY_BODY), Some(1)]),
+            Some(3)
+        );
+        assert_eq!(fit(1, &[Some(1), Some(usize::MAX)]), None);
     }
 }

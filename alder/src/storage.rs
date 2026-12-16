@@ -9,6 +9,7 @@
 mod arena;
 mod log;
 mod meta;
+pub(crate) use meta::COPY_BODY;
 mod private;
 pub(crate) use private::Private;
 #[cfg(test)]
