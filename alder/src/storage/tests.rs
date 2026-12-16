@@ -3,9 +3,11 @@ use crate::device::FileId::{Data, Log as Wal};
 use crate::fault::{Call, Fault, FaultDevice, Image, Plan as Cuts, Survivors};
 use crate::format::Bytes;
 
+mod index;
 mod witness;
 
 const LIMITS: Limits = Limits {
+    checks: crate::PageChecks::OnOpen,
     data: 64 << 20,
     log: 64 << 20,
     dirty: 64 << 20,

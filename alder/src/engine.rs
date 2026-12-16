@@ -316,6 +316,26 @@ impl Database {
         db.checkpoint(writer.as_mut().ok_or(Error::MemoryOnly)?)
     }
 
+    /// Verify the file headers, all live checkpoint pages, the allocation
+    /// map and the active redo chain, bypassing Alder's page cache.
+    ///
+    /// Ordinary readers can continue. Writers wait while this call scans
+    /// the database. It returns [Error::Busy] during maintenance and
+    /// [Error::MemoryOnly] without files. A failed integrity or I/O check
+    /// stops the instance. This check does not repair data, access unused
+    /// file space, force a checkpoint, or establish hardware durability.
+    /// Application-level invariants such as secondary indexes are separate.
+    pub fn verify(&self) -> Result<()> {
+        let db = &self.inner;
+        let writer = db.writer.lock().unwrap();
+        db.check()?;
+        if db.registry.lock().unwrap().gate() != Gate::Open {
+            return Err(Error::Busy);
+        }
+        let storage = writer.as_ref().ok_or(Error::MemoryOnly)?;
+        storage.verify().inspect_err(|_| db.stop())
+    }
+
     /// Provision spare file space for bounded cleanup or administration.
     ///
     /// On success the files have room for at least this much work after
@@ -367,6 +387,7 @@ impl Database {
         let disk = writer.as_ref();
         let (data_file_bytes, log_file_bytes) = disk.map_or((0, 0), Storage::file_sizes);
         Stats {
+            used_checkpoint_map: disk.is_some_and(Storage::used_index),
             sequence: view.seq,
             durable_sequence: db.persistent.then_some(view.durable),
             checkpoint_sequence: disk.map(Storage::checkpoint_seq),
@@ -399,6 +420,8 @@ impl Database {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct Stats {
+    /// A saved allocation map replaced the full page walk at this open.
+    pub used_checkpoint_map: bool,
     /// Current host targets. Charges exclude the OS and allocator.
     pub budget: crate::MemoryBudget,
     /// Last published sequence.

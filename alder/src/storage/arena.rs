@@ -1,6 +1,8 @@
 //! Reconstructed from the selected checkpoint before allocation. A short
 //! bitmap for each occupied 16 MiB region costs one bit per 4 KiB slot.
 //! Sparse or damaged addresses cannot ask for one huge flat allocation.
+pub(super) mod index;
+
 use super::{BLOCK, DATA_START};
 use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Block, hash};

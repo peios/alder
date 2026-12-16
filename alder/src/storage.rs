@@ -21,7 +21,7 @@ use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Changes, Id, fresh_id};
 use crate::pager::Pager;
 use crate::tree::{Plan, Tree};
-use crate::{Error, Result, SpaceReserve, redo};
+use crate::{Error, PageChecks, Result, SpaceReserve, redo};
 use std::sync::{Arc, Weak};
 
 pub(crate) const BLOCK: u64 = BLOCK_SIZE as u64;
@@ -30,6 +30,7 @@ pub(crate) const LOG_START: u64 = 2 * BLOCK;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
+    pub(crate) checks: PageChecks,
     pub(crate) data: u64,
     pub(crate) log: u64,
     pub(crate) dirty: usize,
@@ -52,6 +53,7 @@ impl Limits {
 }
 
 pub(crate) struct Storage {
+    used_index: bool,
     device: Arc<dyn Device>,
     limits: Limits,
     reserve: SpaceReserve,
@@ -99,6 +101,7 @@ impl Storage {
         d.write(FileId::Data, 0, &anchor.bytes())?;
         anchor.write(d, 1)?;
         Ok(Self {
+            used_index: false,
             device,
             limits,
             reserve: SpaceReserve::default(),
@@ -131,9 +134,14 @@ impl Storage {
         log::check_lengths(d, proof.data_len, proof.log_len, limits)?;
         let log = Log::new(proof, witnesses.slot, anchor.tip);
         let mut tree = Tree::from_disk(anchor.root);
-        let arena = Arena::load(&tree, pager, log.slots(), anchor.live)?;
         let verified = log.verify(d, anchor.tip)?;
         let end = verified.end;
+        let cached = arena::index::read(d, limits.checks, &log, anchor, end)?;
+        let used_index = cached.is_some();
+        let arena = match cached {
+            Some(map) => map,
+            None => Arena::load(&tree, pager, log.slots(), anchor.live)?,
+        };
 
         // A process crash may have left the winning anchor and log solely in
         // the OS cache. Re-establish them before touching the other anchor
@@ -154,6 +162,7 @@ impl Storage {
             anchor.write(d, 1 - at)?;
         }
         let mut storage = Self {
+            used_index,
             device,
             limits,
             reserve: SpaceReserve::default(),
@@ -205,6 +214,41 @@ impl Storage {
 
     pub(crate) fn id(&self) -> Id {
         self.anchor.db
+    }
+    pub(crate) fn used_index(&self) -> bool {
+        self.used_index
+    }
+
+    /// Called under publisher exclusion. Reconstruct the exact durable
+    /// base and compare it to the map that currently controls allocation.
+    /// Ignore clean cache hits and any optional map stored in the log.
+    pub(crate) fn verify(&self) -> Result<()> {
+        let d = self.device.as_ref();
+        for slot in 0..2 {
+            if Anchor::read(d, slot)? != Some(self.anchor) || Witness::read(d, slot)?.is_none() {
+                return Err(Error::Corrupt("damaged file header"));
+            }
+        }
+        if Witness::latest(d)?.record != self.log.proof {
+            return Err(Error::Corrupt("unexpected log witness"));
+        }
+        log::check_lengths(
+            d,
+            self.log.proof.data_len,
+            self.log.proof.log_len,
+            self.limits,
+        )?;
+        let pager = Pager::new(Some(self.device.clone()), 0);
+        let tree = Tree::from_disk(self.anchor.root);
+        let arena = Arena::load(&tree, &pager, self.log.slots(), self.anchor.live)?;
+        if self.arena.live != arena.live || arena.absent_from(&self.arena) != 0 {
+            return Err(Error::Corrupt("incorrect allocation map"));
+        }
+        let log = self.log.verify(d, self.anchor.tip)?;
+        if log.end != self.log.tip || log.repair.is_some() {
+            return Err(Error::Corrupt("damaged active log"));
+        }
+        Ok(())
     }
     pub(crate) fn seq(&self) -> u64 {
         self.log.tip.seq
@@ -431,12 +475,21 @@ impl Storage {
             .ok_or(Error::Limit("checkpoint generations exhausted"))?;
         let d = self.device.as_ref();
         let root = self.arena.seal(d, self.log.slots(), tree)?;
-        let next = Anchor {
+        let mut next = Anchor {
             db: self.anchor.db,
             generation,
             tip,
             live,
             root,
+        };
+        // All allocations are complete. Retirements remain protected on
+        // disk until both anchors stick. Any failure stops this publisher,
+        // so no allocator can consume a released slot in the meantime.
+        self.arena.release(&self.retired)?;
+        let index = if reset {
+            arena::index::Index::prepare(self.limits.checks, &self.log, &mut next, &self.arena)?
+        } else {
+            None
         };
         self.log.flush(d)?;
         d.sync(FileId::Data)?;
@@ -444,11 +497,11 @@ impl Storage {
         next.write(d, 1)?;
         if reset {
             d.release_log_cache();
+            arena::index::Index::write(index, d)?;
         }
-        self.arena.release(&self.retired)?;
         self.retired = Vec::new();
         self.anchor = next;
-        self.log.tip = tip;
+        self.log.tip = next.tip;
         self.peak = live;
         Ok(Tree::from_disk(root))
     }

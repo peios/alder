@@ -38,7 +38,7 @@ pub use budget::MemoryBudget;
 pub use engine::{Database, Stats};
 pub use error::{Error, Result};
 pub use maintenance::{Maintenance, MaintenanceOptions};
-pub use options::{Durability, Isolation, Options, SpaceReserve};
+pub use options::{Durability, Isolation, Options, PageChecks, SpaceReserve};
 pub use position::{DatabaseId, Position, Receipt, Stamp};
 pub use range::Scan;
 pub use read::{BatchLimits, Cursor, KeyCursor, ReadTransaction, Row};

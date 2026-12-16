@@ -2,6 +2,7 @@
 //! switch becomes public. No frame, reader or checkpoint can refer to a
 //! private page before that switch, so its storage may be reused as soon
 //! as the next private batch no longer needs it.
+use super::arena::index::Index;
 use super::meta::{Anchor, Record, Tip};
 use super::{Arena, LOG_START, Storage};
 use crate::device::FileId;
@@ -197,18 +198,23 @@ impl Storage {
             .generation
             .checked_add(1)
             .ok_or(Error::Limit("checkpoint generations exhausted"))?;
-        let anchor = Anchor {
+        let mut anchor = Anchor {
             db: self.anchor.db,
             generation,
             tip,
             live: work.arena.live,
             root: work.root,
         };
+        let index = Index::prepare(self.limits.checks, &self.log, &mut anchor, &work.arena)?;
         let d = self.device.as_ref();
         d.sync(FileId::Data).inspect_err(|_| self.stopped = true)?;
         // A valid first anchor can make the entire new tree recoverable
         // even if the write reports failure. Never promise to roll it back.
-        if let Err(e) = anchor.write(d, 0).and_then(|()| anchor.write(d, 1)) {
+        if let Err(e) = anchor
+            .write(d, 0)
+            .and_then(|()| anchor.write(d, 1))
+            .and_then(|()| Index::write(index, d))
+        {
             self.stopped = true;
             return Err(Error::Indeterminate(match e {
                 Error::Io(e) => e,
@@ -220,7 +226,7 @@ impl Storage {
         // The new anchor invalidates this lease even if its handle lives on.
         self.private = std::sync::Weak::new();
         self.anchor = anchor;
-        self.log.tip = tip;
+        self.log.tip = anchor.tip;
         self.peak = anchor.live;
         self.current = Tree::from_disk(anchor.root);
         Ok(self.current.clone())

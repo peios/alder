@@ -209,14 +209,21 @@ impl ReadTransaction {
         f: impl FnOnce(&Tree, &Pager, Option<&History>) -> Result<T>,
     ) -> Result<T> {
         let db = &self.lease.db;
+        let on_error = |e: &Error| {
+            // Maintenance views may share pages with the public root.
+            // A failed integrity check invalidates either view.
+            if matches!(e, Error::Corrupt(_)) {
+                db.stop();
+            }
+        };
         if let Some(tree) = &self.private {
             self.check()?;
-            return f(tree, &db.pager, None);
+            return f(tree, &db.pager, None).inspect_err(on_error);
         }
         let current = db.visible.read().unwrap();
         self.check()?;
         let history = (current.seq != self.seq).then_some(&current.history);
-        f(&current.tree, &db.pager, history)
+        f(&current.tree, &db.pager, history).inspect_err(on_error)
     }
 
     pub(crate) fn chunk(&self, range: &Interval, chunk: Chunk) -> Result<Batch> {

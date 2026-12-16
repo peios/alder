@@ -44,6 +44,21 @@ pub enum Isolation {
     Snapshot,
 }
 
+/// Policy for checking a checkpoint at restart. Both modes verify the
+/// log and check every page loaded from storage against its checksum.
+/// Use [Database::verify] to check an open database explicitly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PageChecks {
+    /// Walk the complete checkpoint before allowing any writes.
+    #[default]
+    OnOpen,
+    /// Save a disposable allocation map at checkpoints. On restart a
+    /// matching map can replace the initial page walk. Damage in an
+    /// untouched page can remain undetected until that page is read.
+    /// Missing or stale maps fall back to the complete walk.
+    OnRead,
+}
+
 /// Per-opening host controls. File and memory sizes are in bytes.
 ///
 /// Memory budgets bound charged data structures. They exclude temporary
@@ -52,6 +67,8 @@ pub enum Isolation {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Options {
+    /// When to check the contents of persistent pages.
+    pub page_checks: PageChecks,
     /// Capacity of the clean page cache. Zero disables caching.
     pub cache_bytes: usize,
     /// Budget for the current tree's resident dirty pages and retirement log.
@@ -88,6 +105,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            page_checks: PageChecks::OnOpen,
             cache_bytes: 64 << 20,
             dirty_bytes: 64 << 20,
             history_bytes: 32 << 20,
@@ -138,6 +156,7 @@ impl Options {
             data: self.data_file_bytes,
             log: self.log_file_bytes,
             dirty: self.dirty_bytes,
+            checks: self.page_checks,
         };
         limits.validate()?;
         Ok(limits)
