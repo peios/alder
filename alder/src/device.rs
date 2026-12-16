@@ -97,6 +97,10 @@ pub(crate) trait Device: Send + Sync {
 
     /// Durability barrier for the data and length of `file`.
     fn sync(&self, file: FileId) -> io::Result<()>;
+
+    /// A complete checkpoint has retired the old log. This is only a hint
+    /// about the OS cache. Correctness never depends on its effect.
+    fn release_log_cache(&self) {}
 }
 
 /// The two files of a database directory, exclusively owned while this value
@@ -332,6 +336,16 @@ impl Device for Files {
             .file
             .sync_all()
             .inspect_err(|_| self.poison())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn release_log_cache(&self) {
+        // A large redo write can populate the cache with large folios.
+        // Reusing them for short synchronous writes can dirty much more
+        // than one block per write. Both witnesses and the log are clean
+        // here and we only need to read them on a subsequent open.
+        use rustix::fs::{Advice, fadvise};
+        let _ = fadvise(&self.log.file, 0, None, Advice::DontNeed);
     }
 }
 

@@ -435,6 +435,9 @@ impl Storage {
         d.sync(FileId::Data)?;
         next.write(d, 0)?;
         next.write(d, 1)?;
+        if reset {
+            d.release_log_cache();
+        }
         self.arena.release(&self.retired)?;
         self.retired = Vec::new();
         self.anchor = next;
