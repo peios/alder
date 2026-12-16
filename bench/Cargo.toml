@@ -1,0 +1,23 @@
+[package]
+name = "alder-bench"
+edition = "2024"
+rust-version = "1.96"
+version = "0.1.0"
+publish = false
+
+# Keep reference engines and their dependencies out of library builds.
+[workspace]
+
+[dependencies]
+alder = { path = "../alder" }
+alderec = { path = "../alderec" }
+redb = "=5.0.1"
+fjall = "=3.1.13"
+tempfile = "3.27"
+rustix = { version = "1.1", features = ["fs", "time"] }
+
+[dev-dependencies]
+loom = "0.7.2"
+
+[profile.release]
+debug = 1
