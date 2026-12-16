@@ -4,19 +4,22 @@
 //! from preallocated, unwritten extents. FIEMAP can.
 //!
 //! Only called on an exclusively held regular file after sync and any
-//! required truncation. Shared extents and thin provisioning still require
-//! external headroom. See the file backend's storage assumptions.
+//! required truncation. Make known shared ranges private before relying on
+//! overwrite capacity. This cannot protect against a snapshot taken later,
+//! unreported sharing or a thinly provisioned device.
 
 use rustix::fs::{FallocateFlags, fallocate};
 use rustix::io::Errno;
 use rustix::ioctl::{Opcode, Updater, ioctl, opcode};
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 
 const BATCH: usize = 32;
 const LAST: u32 = 1;
 const UNKNOWN: u32 = 2;
 const DELALLOC: u32 = 4;
+const SHARED: u32 = 0x2000;
 
 // linux/fiemap.h. The opcode encodes the header size alone.
 #[repr(C)]
@@ -74,26 +77,64 @@ impl Map {
 }
 
 pub(super) fn restore(file: &File, through: u64) -> io::Result<()> {
-    gaps(file, through, |start, end| {
-        loop {
-            match fallocate(file, FallocateFlags::empty(), start, end - start) {
-                Err(Errno::INTR) => continue,
-                // Preserve the existing policy on filesystems without
-                // preallocation. Zero filling here would destroy user data.
-                Ok(()) | Err(Errno::OPNOTSUPP | Errno::NOSYS) => return Ok(()),
-                Err(e) => return Err(e.into()),
+    // A sparse restore can have thousands of alternating small holes.
+    // Let the filesystem fill them together when possible. st_blocks is
+    // only a hint. Metadata, sharing and delayed allocation can fool it.
+    if file.metadata()?.blocks().saturating_mul(512) < through
+        && let Err(e) = allocate(file, 0, through, FallocateFlags::empty())
+        && !matches!(
+            e.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        )
+    {
+        return Err(e);
+    }
+    ranges(file, 0, through, |start, end, flags| {
+        match allocate(file, start, end, flags) {
+            // XFS can finish unsharing, then fail to reserve the whole
+            // range again. Only accept that result if a fresh extent
+            // walk proves that every byte is now privately allocated.
+            Err(e)
+                if flags == FallocateFlags::UNSHARE_RANGE
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                    ) =>
+            {
+                let mut private = true;
+                ranges(file, start, end, |_, _, _| {
+                    private = false;
+                    Ok(())
+                })?;
+                if private { Ok(()) } else { Err(e) }
             }
+            result => result,
         }
     })
 }
 
-fn gaps(
+fn allocate(file: &File, start: u64, end: u64, flags: FallocateFlags) -> io::Result<()> {
+    loop {
+        match fallocate(file, flags, start, end - start) {
+            Err(Errno::INTR) => continue,
+            Ok(()) => return Ok(()),
+            // Zero filling would destroy user data. Keep the fallback for
+            // filesystems without preallocation, but never silently accept
+            // an extent that we know still requires copy on write.
+            Err(Errno::OPNOTSUPP | Errno::NOSYS) if flags.is_empty() => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn ranges(
     file: &File,
+    mut pos: u64,
     through: u64,
-    mut reserve: impl FnMut(u64, u64) -> io::Result<()>,
+    mut reserve: impl FnMut(u64, u64, FallocateFlags) -> io::Result<()>,
 ) -> io::Result<()> {
+    let fill = FallocateFlags::empty();
     let mut map = Map::default();
-    let mut pos = 0;
     while pos < through {
         match map.query(file, pos, through) {
             Ok(()) => (),
@@ -101,7 +142,7 @@ fn gaps(
             // No FIEMAP support, or the sandbox blocks the ioctl. Use
             // ordinary fallocate, which is safe for existing bytes too.
             Err(Errno::NOTTY | Errno::OPNOTSUPP | Errno::NOSYS | Errno::PERM) => {
-                return reserve(pos, through);
+                return reserve(pos, through, fill);
             }
             Err(e) => return Err(e.into()),
         }
@@ -109,7 +150,7 @@ fn gaps(
             return Err(io::Error::other("invalid extent count"));
         };
         if batch.is_empty() {
-            return reserve(pos, through);
+            return reserve(pos, through, fill);
         }
         for extent in batch {
             // An extent can straddle either boundary of the query.
@@ -117,17 +158,23 @@ fn gaps(
             if end <= pos || extent.length == 0 {
                 return Err(io::Error::other("non-advancing extent map"));
             }
-            if extent.flags & (UNKNOWN | DELALLOC) != 0 {
-                reserve(pos, end)?;
-            } else if extent.logical > pos {
-                reserve(pos, extent.logical.min(through))?;
+            let start = extent.logical.clamp(pos, through);
+            if start > pos {
+                reserve(pos, start, fill)?;
+            }
+            if start < end {
+                if extent.flags & SHARED != 0 {
+                    reserve(start, end, FallocateFlags::UNSHARE_RANGE)?;
+                } else if extent.flags & (UNKNOWN | DELALLOC) != 0 {
+                    reserve(start, end, fill)?;
+                }
             }
             pos = end;
             if pos == through {
                 return Ok(());
             }
             if extent.flags & LAST != 0 {
-                return reserve(pos, through);
+                return reserve(pos, through, fill);
             }
         }
     }
@@ -137,7 +184,47 @@ fn gaps(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{FileExt, MetadataExt};
+    use std::os::unix::fs::FileExt;
+
+    #[cfg(not(any(target_arch = "sparc", target_arch = "sparc64")))]
+    #[test]
+    fn reserve_shared_extents_before_returning_a_reflinked_database() {
+        let dir = super::super::tests::temp_dir();
+        let source = File::create_new(dir.path().join("source")).unwrap();
+        let copy = File::create_new(dir.path().join("copy")).unwrap();
+        let bytes = vec![0xd7; 256 * 1024];
+        let end = bytes.len() as u64;
+        source.write_all_at(&bytes, 0).unwrap();
+        source.sync_all().unwrap();
+        match rustix::fs::ioctl_ficlone(&copy, &source) {
+            Ok(()) => (),
+            // ext4 and tmpfs, for example, don't support reflinks.
+            Err(Errno::OPNOTSUPP | Errno::NOTTY | Errno::NOSYS | Errno::PERM) => return,
+            Err(e) => panic!("clone failed: {e}"),
+        }
+        copy.sync_all().unwrap();
+        let mut shared = 0;
+        ranges(&copy, 0, end, |a, b, flags| {
+            if flags == FallocateFlags::UNSHARE_RANGE {
+                shared += b - a;
+            }
+            Ok(())
+        })
+        .unwrap();
+        if shared == 0 {
+            // A successful clone does not require physical block sharing.
+            return;
+        }
+        restore(&copy, end).unwrap();
+        copy.sync_all().unwrap();
+        ranges(&copy, 0, end, |a, b, _| {
+            panic!("still unreserved at {a}..{b}")
+        })
+        .unwrap();
+        let mut got = vec![0; bytes.len()];
+        copy.read_exact_at(&mut got, 0).unwrap();
+        assert_eq!(got, bytes);
+    }
 
     #[test]
     fn restore_multiple_batches_of_holes_without_touching_reserved_ranges() {
@@ -154,22 +241,26 @@ mod tests {
         f.sync_all().unwrap();
         let supported = Map::default().query(&f, 0, end).is_ok();
         if supported {
-            let mut ranges = Vec::new();
-            gaps(&f, end, |a, b| {
-                ranges.push((a, b));
+            let mut holes = Vec::new();
+            ranges(&f, 0, end, |a, b, flags| {
+                assert!(flags.is_empty());
+                holes.push((a, b));
                 Ok(())
             })
             .unwrap();
-            assert!(ranges.iter().all(|&(a, b)| a < b && b <= end));
+            assert!(holes.iter().all(|&(a, b)| a < b && b <= end));
             for i in 0..count {
                 let offset = (2 * i + 1) * unit;
-                assert!(!ranges.iter().any(|&(a, b)| a <= offset && offset < b));
+                assert!(!holes.iter().any(|&(a, b)| a <= offset && offset < b));
             }
         }
         restore(&f, end).unwrap();
         f.sync_all().unwrap();
         if supported && f.metadata().unwrap().blocks() * 512 >= end {
-            gaps(&f, end, |a, b| panic!("tried to reserve {a}..{b} again")).unwrap();
+            ranges(&f, 0, end, |a, b, _| {
+                panic!("tried to reserve {a}..{b} again")
+            })
+            .unwrap();
         }
         for i in 0..count {
             let mut got = [0; 8];
