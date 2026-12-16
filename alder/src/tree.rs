@@ -6,6 +6,8 @@
 //! a minimum rebuilds the affected ancestors, so splits and deletes never leave
 //! stale lower bounds behind. Branches use shared keys in memory.
 mod blob;
+#[cfg(test)]
+mod costs;
 mod edit;
 mod seal;
 #[cfg(test)]
