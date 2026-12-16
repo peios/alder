@@ -2,6 +2,30 @@
 use alder::{Durability, Error, Isolation, MaintenanceOptions, Options};
 
 #[test]
+fn memory_rejects_persistence_requirements_on_open() {
+    for level in [Durability::Process, Durability::Durable] {
+        let mut options = Options::default();
+        options.durability = Some(level);
+        assert!(matches!(options.memory(), Err(Error::MemoryOnly)));
+    }
+    let mut options = Options::default();
+    options.durability = Some(Durability::Volatile);
+    let db = options.memory().unwrap();
+    assert_eq!(
+        db.write().unwrap().commit().unwrap().durability(),
+        Durability::Volatile
+    );
+    let mut data = options.clone();
+    data.data_file_bytes = 128 << 20;
+    assert!(matches!(data.memory(), Err(Error::MemoryOnly)));
+    let mut log = options.clone();
+    log.log_file_bytes = 128 << 20;
+    assert!(matches!(log.memory(), Err(Error::MemoryOnly)));
+    options.page_checks = alder::PageChecks::OnRead;
+    assert!(matches!(options.memory(), Err(Error::MemoryOnly)));
+}
+
+#[test]
 fn continuous_short_views_do_not_fill_history() {
     let db = Options::default().memory().unwrap();
     let store = db.create_store("data").unwrap();

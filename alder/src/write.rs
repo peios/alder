@@ -218,6 +218,8 @@ fn bytes(v: &[u8]) -> Result<Bytes> {
 
 impl Transaction<Ordinary> {
     /// Validate and publish using the database's default durability.
+    /// Even an empty write transaction receives a sequence and can force
+    /// a log flush. Drop the transaction if no validation or receipt is needed.
     pub fn commit(self) -> Result<Receipt> {
         let durability = self.lease.db.durability();
         self.commit_with(durability)

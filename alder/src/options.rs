@@ -70,6 +70,7 @@ pub struct Options {
     /// When to check the contents of persistent pages.
     pub page_checks: PageChecks,
     /// Capacity of the clean page cache. Zero disables caching.
+    /// Memory-only instances have no clean pages to charge.
     pub cache_bytes: usize,
     /// Budget for the current tree's resident dirty pages and retirement log.
     /// On recovery a single group's plan can use up to another eighth of
@@ -98,8 +99,10 @@ pub struct Options {
     pub log_file_bytes: u64,
     /// Conflict policy. Keep the default when depending on predicate checks.
     pub isolation: Isolation,
-    /// Default for persistent writes. Memory transactions always default to volatile.
-    pub durability: Durability,
+    /// Default commit guarantee. With `None`, file-backed writes are
+    /// [Durability::Durable] and memory-only writes are [Durability::Volatile].
+    /// Memory-only databases reject an explicit persistence guarantee.
+    pub durability: Option<Durability>,
 }
 
 impl Default for Options {
@@ -119,14 +122,25 @@ impl Default for Options {
             data_file_bytes: (i64::MAX as u64) & !4095,
             log_file_bytes: 256 << 20,
             isolation: Isolation::Serializable,
-            durability: Durability::Durable,
+            durability: None,
         }
     }
 }
 
 impl Options {
-    /// Start an empty memory-only database.
+    /// Start an empty memory-only database. Explicit process or durable
+    /// commits, custom file limits and deferred page checks require files.
     pub fn memory(&self) -> Result<Database> {
+        let defaults = Self::default();
+        if matches!(
+            self.durability,
+            Some(Durability::Process | Durability::Durable)
+        ) || self.data_file_bytes != defaults.data_file_bytes
+            || self.log_file_bytes != defaults.log_file_bytes
+            || self.page_checks != defaults.page_checks
+        {
+            return Err(Error::MemoryOnly);
+        }
         Database::start(self.clone(), None)
     }
 

@@ -1040,7 +1040,7 @@ fn random_workload_survives_restarts() {
     let dir = scratch();
     let path = dir.path().join("db");
     let mut o = options(Isolation::Serializable);
-    o.durability = Durability::Volatile;
+    o.durability = Some(Durability::Volatile);
     let mut h = Harness::new(
         o.create(&path).unwrap(),
         Isolation::Serializable,

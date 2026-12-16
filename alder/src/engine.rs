@@ -115,7 +115,7 @@ impl Inner {
     }
     pub(crate) fn durability(&self) -> Durability {
         if self.persistent {
-            self.options.durability
+            self.options.durability.unwrap_or(Durability::Durable)
         } else {
             Durability::Volatile
         }
