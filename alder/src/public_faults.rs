@@ -1,0 +1,1132 @@
+//! Crash and I/O failure tests through the public interface.
+//!
+//! The storage tests check one redo chain at a time. These check what a caller can rely on:
+//! every store and the catalog move together, acknowledged durable work stays, and an error says
+//! whether the transaction may have happened. Expected contents come from [`step`], which edits a
+//! plain map beside the transaction, and never from reading the database under test.
+//!
+//! After an injected failure, only power-loss images are reopened. The cache of a device that has
+//! reported a failed sync is not evidence of what storage holds.
+
+use crate::device::FileId::{Data, Log};
+use crate::fault::{
+    Call, CrashPoint, Fault, FaultDevice, Image, Interruption, Plan, Survivors, Trace,
+};
+use crate::{
+    Database, DatabaseId, Durability, Error, MaintenanceOptions, Options, Position,
+    ReadTransaction, Receipt, Result, Scan, StoreKind, Transaction,
+};
+use Durability::{Durable, Process, Volatile};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::sync::{Arc, Barrier, Mutex};
+
+const PAGE: u64 = 4096;
+const HEADERS: u64 = 2 * PAGE;
+const OWNER: &str = "public-faults";
+
+type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Contents {
+    generation: [u8; 16],
+    kind: StoreKind,
+    rows: Rows,
+}
+
+/// Every store by name, with all of its rows.
+type State = BTreeMap<String, Contents>;
+
+fn capture(view: &ReadTransaction) -> Result<State> {
+    let names: Vec<_> = view
+        .stores()?
+        .map(|(name, kind)| (name.to_owned(), kind))
+        .collect();
+    names
+        .into_iter()
+        .map(|(name, kind)| {
+            let store = match kind {
+                StoreKind::Managed => view.managed_store(&name, OWNER)?,
+                _ => view.store(&name)?,
+            };
+            let contents = Contents {
+                generation: store.id(),
+                kind,
+                rows: view.scan(&store, Scan::all())?.into_iter().collect(),
+            };
+            Ok((name, contents))
+        })
+        .collect()
+}
+
+fn small() -> Options {
+    Options {
+        cache_bytes: 0,
+        dirty_bytes: 1 << 20,
+        ..Options::default()
+    }
+}
+
+fn start(device: &FaultDevice, options: &Options) -> Result<Database> {
+    Database::from_device(options.clone(), Some((Arc::new(device.clone()), false)))
+}
+
+/// Stores `rows`, its managed `index` and `journal`, checkpointed and wholly durable.
+fn base(options: &Options) -> (Image, State) {
+    let device = FaultDevice::new(Image::empty());
+    let backend = Some((Arc::new(device.clone()) as _, true));
+    let db = Database::from_device(options.clone(), backend).unwrap();
+    let mut tx = db.write().unwrap();
+    let stores = [
+        tx.create_store("rows").unwrap(),
+        tx.create_managed("index", OWNER).unwrap(),
+        tx.create_journal("journal").unwrap(),
+    ];
+    tx.commit().unwrap();
+    db.checkpoint().unwrap();
+    let state = stores
+        .iter()
+        .map(|store| {
+            let contents = Contents {
+                generation: store.id(),
+                kind: store.kind(),
+                rows: Rows::new(),
+            };
+            (store.name().to_owned(), contents)
+        })
+        .collect();
+    (device.image().after_power_loss(Survivors::Nothing), state)
+}
+
+/// One application request. Replaces a row and its index entry, records the request identifier and
+/// appends to the journal. Every fourth request also replaces the `extra` store under its name.
+fn step<M>(tx: &mut Transaction<M>, state: &mut State, n: u8, sequence: u64) -> Result<()> {
+    let rows = tx.store("rows")?;
+    let index = tx.managed_store("index", OWNER)?;
+    let journal = tx.store("journal")?;
+    let key = [n % 5];
+    let value = vec![n; if n.is_multiple_of(3) { 5000 } else { 40 }];
+    if let Some(old) = tx.get(&rows, key)? {
+        tx.remove(&index, &old[..1])?;
+    }
+    tx.put(&rows, key, &value)?;
+    tx.put(&rows, [b'r', n], [])?;
+    tx.put(&index, [n], key)?;
+    let ordinal = tx.append(&journal, [n])?;
+
+    let mut edit = |store: &str, key: &[u8], value: &[u8]| {
+        let rows = &mut state.get_mut(store).unwrap().rows;
+        rows.insert(key.to_vec(), value.to_vec())
+    };
+    let old = edit("rows", &key, &value);
+    edit("rows", &[b'r', n], &[]);
+    edit("index", &[n], &key);
+    edit("journal", &stamp(sequence, ordinal), &[n]);
+    if let Some(old) = old {
+        state.get_mut("index").unwrap().rows.remove(&old[..1]);
+    }
+
+    if n.is_multiple_of(4) {
+        if state.contains_key("extra") {
+            let extra = tx.store("extra")?;
+            tx.drop_store(&extra)?;
+        }
+        let extra = tx.create_store("extra")?;
+        tx.put(&extra, [n], [n; 30])?;
+        let contents = Contents {
+            generation: extra.id(),
+            kind: StoreKind::Bytes,
+            rows: Rows::from([(vec![n], vec![n; 30])]),
+        };
+        state.insert("extra".to_owned(), contents);
+    }
+    Ok(())
+}
+
+/// What a maintenance view shows while its last `appends` wait to be staged. They have no key yet.
+fn unstaged(state: &State, appends: usize) -> State {
+    let mut state = state.clone();
+    let journal = &mut state.get_mut("journal").unwrap().rows;
+    (0..appends).for_each(|_| drop(journal.pop_last()));
+    state
+}
+
+fn stamp(sequence: u64, ordinal: u32) -> Vec<u8> {
+    [&sequence.to_be_bytes()[..], &ordinal.to_be_bytes()].concat()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Op<'a> {
+    Commit(u8, Durability),
+    /// Durably write or delete one row of about a quarter page.
+    Put(u8),
+    Remove(u8),
+    Sync,
+    Checkpoint,
+    /// Publish these requests together, staging after each.
+    Maintain(&'a [u8]),
+    /// Stage these requests, then drop the transaction.
+    Abandon(&'a [u8]),
+}
+
+/// One opening of a database, with what its caller has been promised so far. Each promise holds
+/// the device position from which it applies.
+struct Run {
+    device: FaultDevice,
+    db: Database,
+    options: Options,
+    id: DatabaseId,
+    /// Expected contents at each sequence that may be recovered.
+    states: BTreeMap<u64, State>,
+    last: u64,
+    durable: Vec<(usize, u64)>,
+    /// Must survive a process crash. Excludes volatile commits until something stronger follows.
+    accepted: Vec<(usize, u64)>,
+    begun: Vec<(usize, u64)>,
+    exported: Vec<(usize, Position)>,
+    receipts: Vec<Receipt>,
+    /// Skips checks that read, so that only the operations themselves make device calls.
+    quiet: bool,
+    /// Refused maintenance stages and publications that then succeeded in place.
+    retried: Cell<usize>,
+}
+
+/// The highest sequence promised by this point in the trace.
+fn latest(promises: &[(usize, u64)], cut: usize) -> Option<u64> {
+    let made = promises.iter().filter(|(from, _)| *from <= cut);
+    made.map(|(_, sequence)| *sequence).max()
+}
+
+impl Run {
+    fn new(options: &Options) -> Self {
+        let (image, state) = base(options);
+        Self::from_base(&image, &state, options)
+    }
+
+    fn from_base(image: &Image, state: &State, options: &Options) -> Self {
+        let device = FaultDevice::new(image.clone());
+        let db = start(&device, options).unwrap();
+        let mut run = Self {
+            id: db.id(),
+            device,
+            db,
+            options: options.clone(),
+            states: BTreeMap::from([(1, state.clone())]),
+            last: 1,
+            durable: vec![(0, 1)],
+            accepted: vec![(0, 1)],
+            begun: vec![(0, 1)],
+            exported: vec![],
+            receipts: vec![],
+            quiet: false,
+            retried: Cell::new(0),
+        };
+        run.settle();
+        run
+    }
+
+    fn state(&self) -> &State {
+        &self.states[&self.last]
+    }
+
+    /// Records what the database reports once a call has returned, and checks the visible state.
+    fn settle(&mut self) {
+        let at = self.device.position();
+        let stats = self.db.stats();
+        assert_eq!(stats.sequence, self.last);
+        assert!(!stats.stopped);
+        let durable = stats.durable_sequence.unwrap();
+        self.durable.push((at, durable));
+        let newest = self.receipts.last().map(|receipt| receipt.durability());
+        if newest != Some(Volatile) || durable == self.last {
+            self.accepted.push((at, self.last));
+        }
+        let view = self.db.read_durable().unwrap();
+        let position = view.durable_position().unwrap();
+        assert_eq!(Some(position.sequence()), stats.durable_sequence);
+        self.exported.push((at, position));
+        if self.quiet {
+            return;
+        }
+        assert_eq!(
+            capture(&view).unwrap(),
+            self.states[&position.sequence()],
+            "the durable view differs from its own sequence"
+        );
+        drop(view);
+        let view = self.db.read().unwrap();
+        assert_eq!(&capture(&view).unwrap(), self.state());
+    }
+
+    /// Runs one operation. A refused operation withdraws its expected state, so that finding it
+    /// in storage later is a failure. An indeterminate one leaves it as permitted.
+    fn apply(&mut self, op: Op) -> Result<()> {
+        let next = self.last + 1;
+        let mut state = self.state().clone();
+        let before = self.device.position();
+        let result = match op {
+            Op::Sync => self.db.sync().map(|position| {
+                assert_eq!(
+                    (position.database(), position.sequence()),
+                    (self.id, self.last)
+                );
+                None
+            }),
+            Op::Checkpoint => self.db.checkpoint().map(|()| None),
+            Op::Commit(n, level) => self.db.write().and_then(|mut tx| {
+                step(&mut tx, &mut state, n, next)?;
+                let receipt = tx.commit_with(level)?;
+                assert!(receipt.durability() >= level);
+                Ok(Some(receipt))
+            }),
+            Op::Put(n) | Op::Remove(n) => self.db.write().and_then(|mut tx| {
+                let rows = tx.store("rows")?;
+                let model = &mut state.get_mut("rows").unwrap().rows;
+                if matches!(op, Op::Put(_)) {
+                    tx.put(&rows, [b'k', n], [n; 900])?;
+                    model.insert(vec![b'k', n], vec![n; 900]);
+                } else {
+                    tx.remove(&rows, [b'k', n])?;
+                    model.remove(&[b'k', n][..]);
+                }
+                tx.commit().map(Some)
+            }),
+            Op::Maintain(requests) => self.maintain(&mut state, requests, true),
+            Op::Abandon(requests) => self.maintain(&mut state, requests, false),
+        };
+        let published = match &result {
+            Ok(receipt) => receipt.is_some(),
+            Err(error) => matches!(error, Error::Indeterminate(_)),
+        };
+        if published {
+            self.states.insert(next, state);
+            self.begun.push((before, next));
+        }
+        if let Some(receipt) = result? {
+            assert_eq!(receipt.sequence(), next);
+            self.last = next;
+            self.receipts.push(receipt);
+            if receipt.durability() == Durable {
+                self.durable.push((self.device.position(), next));
+            }
+        }
+        self.settle();
+        Ok(())
+    }
+
+    /// A pressure refusal must keep both views, so each is checked before retrying in place.
+    fn maintain(
+        &self,
+        state: &mut State,
+        requests: &[u8],
+        publish: bool,
+    ) -> Result<Option<Receipt>> {
+        let mut tx = self.db.maintenance(MaintenanceOptions::default())?;
+        for &n in requests {
+            step(&mut tx, state, n, self.last + 1)?;
+            match tx.stage() {
+                Err(Error::Pressure(_)) => {
+                    self.compare(&tx, &unstaged(state, 1));
+                    self.retried.set(self.retried.get() + 1);
+                    tx.stage()?;
+                }
+                result => result?,
+            }
+            if !self.quiet {
+                self.compare(&tx, state);
+            }
+        }
+        if !publish {
+            return Ok(None);
+        }
+        match tx.try_publish() {
+            Err(Error::Pressure(_)) => {
+                tx.resume_reads()?;
+                self.compare(&tx, state);
+                self.retried.set(self.retried.get() + 1);
+                tx.try_publish().map(Some)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    /// Checks a private maintenance view against its requests, and that nothing else sees them.
+    fn compare(&self, tx: &ReadTransaction, state: &State) {
+        assert!(!self.db.stats().stopped);
+        assert_eq!(&capture(tx).unwrap(), state);
+        assert_eq!(&capture(&self.db.read().unwrap()).unwrap(), self.state());
+    }
+
+    /// Reopens one crash image and checks it against every promise made before the crash.
+    fn recover(&self, point: CrashPoint, image: Image) -> Self {
+        let device = FaultDevice::new(image);
+        let db = start(&device, &self.options).unwrap_or_else(|e| panic!("{point:?}: {e}"));
+        let sequence = db.stats().sequence;
+        let durable = latest(&self.durable, point.cut).unwrap();
+        let low = match point.interruption {
+            Interruption::Power(_) => durable,
+            _ => latest(&self.accepted, point.cut).unwrap(),
+        };
+        let high = latest(&self.begun, point.cut).unwrap();
+        assert!(
+            (low..=high).contains(&sequence),
+            "{point:?}: recovered {sequence}, wanted {low}..={high}"
+        );
+        assert_eq!(db.id(), self.id, "{point:?}");
+
+        let view = db.read_durable().unwrap();
+        let state = capture(&view).unwrap_or_else(|e| panic!("{point:?}: {e}"));
+        assert_eq!(state, self.states[&sequence], "{point:?}: at {sequence}");
+        assert_eq!(view.durable_position().unwrap().sequence(), sequence);
+        let journal = view.store("journal").unwrap();
+        let exported = self.exported.iter().filter(|(at, _)| *at <= point.cut);
+        let exported: Vec<_> = exported.map(|(_, position)| (0, *position)).collect();
+        for (_, position) in &exported {
+            let rest: Rows = view
+                .since(&journal, *position)
+                .unwrap_or_else(|e| panic!("{point:?}: resuming at {position:?}: {e}"))
+                .collect::<Result<_>>()
+                .unwrap();
+            let first = stamp(position.sequence() + 1, 0);
+            let wanted = state["journal"].rows.range(first..);
+            assert!(wanted.eq(&rest), "{point:?}: resuming at {position:?}");
+        }
+        drop(view);
+
+        let opened = device.position();
+        Self {
+            id: self.id,
+            device,
+            db,
+            options: self.options.clone(),
+            states: self
+                .states
+                .range(..=sequence)
+                .map(|(n, state)| (*n, state.clone()))
+                .collect(),
+            last: sequence,
+            durable: vec![(0, durable), (opened, sequence)],
+            accepted: vec![(0, sequence)],
+            begun: vec![(0, sequence)],
+            exported,
+            receipts: vec![],
+            quiet: false,
+            retried: Cell::new(0),
+        }
+    }
+
+    fn sweep(&self, plan: Plan, mut each: impl FnMut(CrashPoint, Self)) -> usize {
+        let trace: Trace = self.device.trace();
+        let mut count = 0;
+        for crash in trace.crashes(plan) {
+            each(crash.point, self.recover(crash.point, crash.image));
+            count += 1;
+        }
+        count
+    }
+
+    /// Reopens what storage might hold if power failed now.
+    fn after_power_loss(&self, mut each: impl FnMut(Self)) {
+        let image = self.device.image();
+        let fixed = [
+            Survivors::Nothing,
+            Survivors::Everything,
+            Survivors::Newest,
+            Survivors::File(Data),
+            Survivors::File(Log),
+        ];
+        let seeded = (0..4).flat_map(|seed| [Survivors::Sectors(seed), Survivors::Torn(seed)]);
+        for survivors in fixed.into_iter().chain(seeded) {
+            let point = CrashPoint {
+                cut: self.device.position(),
+                interruption: Interruption::Power(survivors),
+            };
+            each(self.recover(point, image.after_power_loss(survivors)));
+        }
+    }
+
+    /// Nothing may use the files again after a stop, even to read.
+    fn assert_stopped(&mut self) {
+        let calls = self.device.calls().len();
+        let db = &self.db;
+        let mut refused = vec![
+            db.read().err(),
+            db.read_durable().err(),
+            db.write().err(),
+            db.sync().err(),
+            db.checkpoint().err(),
+            db.maintenance(MaintenanceOptions::default()).err(),
+            db.store("rows").err(),
+            db.trim(0).err(),
+        ];
+        if let Some(receipt) = self.receipts.last() {
+            refused.push(db.sync_through(*receipt).err());
+        }
+        for (i, error) in refused.into_iter().enumerate() {
+            assert!(matches!(error, Some(Error::Stopped)), "call {i}: {error:?}");
+        }
+        assert!(db.stats().stopped);
+        self.db = Database::memory().unwrap();
+        assert_eq!(self.device.calls().len(), calls);
+    }
+}
+
+#[test]
+fn interruptions_keep_every_store_and_exported_position_together() {
+    let mut run = Run::new(&small());
+    for op in [
+        Op::Commit(1, Durable),
+        Op::Commit(3, Process),
+        Op::Commit(4, Volatile),
+        Op::Sync,
+        Op::Commit(8, Process),
+        Op::Checkpoint,
+        Op::Commit(5, Durable),
+        Op::Commit(6, Process),
+        Op::Abandon(&[9, 12]),
+        Op::Commit(7, Process),
+        Op::Maintain(&[10, 12, 15]),
+        Op::Commit(13, Process),
+        Op::Commit(16, Durable),
+    ] {
+        run.apply(op).unwrap();
+    }
+    let old = run.receipts[0];
+    let handle = run.db.store("rows").unwrap();
+    let plan = Plan {
+        samples: 4,
+        ..Plan::default()
+    };
+    let light = Plan {
+        samples: 0,
+        torn: false,
+        ..plan
+    };
+    let nested = Plan { samples: 6, ..plan };
+    let (mut index, mut again, mut later) = (0, 0, 0);
+    let first = run.sweep(plan, |point, mut next| {
+        index += 1;
+        assert!(matches!(next.db.sync_through(old), Err(Error::StaleHandle)));
+        let stale = next.db.read().unwrap().get(&handle, [0]);
+        assert!(matches!(stale, Err(Error::StaleHandle)));
+        // After a process crash, recovery reads changes that a power loss can still remove.
+        if !matches!(point.interruption, Interruption::Power(_)) {
+            again += next.sweep(nested, |_, _| ());
+        }
+        // Sequences after the recovered one are reused with other contents. None of the
+        // abandoned log may come back.
+        if index % 29 == 0 {
+            next.apply(Op::Commit(100, Process)).unwrap();
+            next.apply(Op::Commit(102, Process)).unwrap();
+            next.apply(Op::Commit(103, Durable)).unwrap();
+            later += next.sweep(light, |_, _| ());
+        }
+    });
+    eprintln!("{first} interruptions, {again} during recovery, {later} in a second history");
+    assert!(first > 300 && again > 1000 && later > 300);
+}
+
+/// The ways one call can fail. Growth reports a full disk unless told otherwise.
+fn failures(call: Call, index: usize) -> Vec<Fault> {
+    let fault = Fault::any().after(index);
+    match call {
+        Call::Len | Call::Read | Call::Sync => vec![fault],
+        Call::Write => vec![fault, fault.partial(700), fault.partial(u64::MAX)],
+        Call::Grow => vec![
+            fault,
+            fault.partial(5000),
+            fault.kind(ErrorKind::QuotaExceeded),
+            fault.kind(ErrorKind::Other),
+        ],
+    }
+}
+
+#[derive(Default, Debug)]
+struct Outcomes {
+    retried: usize,
+    refused: usize,
+    failed: usize,
+    unknown: usize,
+    /// Unknown outcomes which a power loss kept and lost.
+    kept: usize,
+    lost: usize,
+}
+
+/// Fails each device call made by `ops` in turn. Every error is checked against what storage may
+/// then hold, and a refusal which leaves the database running must be safe to retry.
+fn fail_each_call(options: &Options, ops: &[Op]) -> Outcomes {
+    let (image, state) = base(options);
+    let begin = || {
+        let mut run = Run::from_base(&image, &state, options);
+        run.quiet = true;
+        run
+    };
+    let mut clean = begin();
+    let from = clean.device.calls().len();
+    ops.iter().for_each(|op| clean.apply(*op).unwrap());
+    let calls = clean.device.calls().split_off(from);
+
+    let mut seen = Outcomes::default();
+    for (index, (call, file)) in calls.into_iter().enumerate() {
+        for fault in failures(call, index) {
+            let mut run = begin();
+            run.device.inject(fault);
+            let mut stopped = false;
+            for op in ops {
+                let Err(error) = run.apply(*op) else { continue };
+                let place = format!("{op:?}, {fault:?} on {file:?}: {error}");
+                run.quiet = false;
+                if !run.db.stats().stopped {
+                    let safe = match error {
+                        Error::Pressure(_) => call == Call::Grow,
+                        Error::Io(_) => call == Call::Read,
+                        _ => false,
+                    };
+                    assert!(safe, "{place}");
+                    seen.refused += 1;
+                    run.settle();
+                    run.apply(*op)
+                        .unwrap_or_else(|e| panic!("{place}, then {e}"));
+                    continue;
+                }
+                stopped = true;
+                let unknown = match error {
+                    Error::Io(_) => false,
+                    Error::Indeterminate(_) => true,
+                    _ => panic!("{place}"),
+                };
+                assert!(!unknown || !matches!(op, Op::Sync | Op::Checkpoint | Op::Abandon(_)));
+                run.assert_stopped();
+                let last = run.last;
+                run.after_power_loss(|mut next| {
+                    if unknown {
+                        seen.kept += usize::from(next.last > last);
+                        seen.lost += usize::from(next.last == last);
+                    }
+                    next.apply(Op::Commit(200, Durable)).unwrap();
+                });
+                if unknown {
+                    seen.unknown += 1;
+                } else {
+                    seen.failed += 1;
+                }
+                break;
+            }
+            seen.retried += run.retried.get();
+            if !stopped {
+                run.quiet = false;
+                run.settle();
+                run.after_power_loss(|_| ());
+            }
+        }
+    }
+    eprintln!("{seen:?}");
+    seen
+}
+
+/// Wider than needed on each change. Every seed and option set is reproducible from its message.
+#[test]
+#[ignore = "about 40 seconds and 360 MiB in a debug build"]
+fn mixed_histories_survive_crashes_and_failures() {
+    let mut requests = [0; 250];
+    requests.iter_mut().zip(1..).for_each(|(id, n)| *id = n);
+    for seed in 0..24_u64 {
+        let options = match seed % 3 {
+            0 => small(),
+            1 => Options {
+                log_file_bytes: HEADERS + 3 * PAGE,
+                ..small()
+            },
+            _ => Options {
+                history_bytes: 2000,
+                ..small()
+            },
+        };
+        let mut random = seed + 1;
+        let mut below = |n: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random % n
+        };
+        let mut unused = &requests[..];
+        let mut take = |count: usize| {
+            let (taken, rest) = unused.split_at(count);
+            unused = rest;
+            taken
+        };
+        let ops: Vec<_> = (0..10)
+            .map(|_| match below(12) {
+                0..4 => Op::Commit(take(1)[0], Process),
+                4..6 => Op::Commit(take(1)[0], Durable),
+                6 => Op::Put(below(8) as u8),
+                7 => Op::Remove(below(8) as u8),
+                8 => Op::Sync,
+                9 => Op::Checkpoint,
+                10 => Op::Abandon(take(2)),
+                _ => Op::Maintain(take(1 + below(3) as usize)),
+            })
+            .collect();
+        eprintln!("seed {seed}: {ops:?}");
+        let mut run = Run::new(&options);
+        ops.iter().for_each(|op| run.apply(*op).unwrap());
+        let plan = Plan {
+            seed,
+            samples: 8,
+            ..Plan::default()
+        };
+        let mut index = 0;
+        run.sweep(plan, |_, next| {
+            index += 1;
+            if index % 11 == 0 {
+                let light = Plan { samples: 1, ..plan };
+                next.sweep(light, |_, _| ());
+            }
+        });
+        fail_each_call(&options, &ops);
+    }
+}
+
+#[test]
+fn ordinary_failures_tell_the_truth_about_the_commit() {
+    let seen = fail_each_call(
+        &small(),
+        &[
+            Op::Commit(1, Durable),
+            Op::Commit(3, Process),
+            Op::Sync,
+            Op::Commit(4, Volatile),
+            Op::Checkpoint,
+            Op::Commit(6, Durable),
+        ],
+    );
+    assert!(seen.refused > 0 && seen.failed > 0 && seen.unknown > 0);
+    assert!(seen.kept > 0 && seen.lost > 0);
+}
+
+#[test]
+fn failures_inside_an_automatic_checkpoint_never_publish_the_waiting_commit() {
+    let options = Options {
+        log_file_bytes: HEADERS + 3 * PAGE,
+        ..small()
+    };
+    let ops = [
+        Op::Commit(1, Process),
+        Op::Commit(4, Process),
+        Op::Commit(5, Process),
+        Op::Commit(7, Process),
+        Op::Commit(3, Durable),
+    ];
+    let mut run = Run::new(&options);
+    ops.iter().for_each(|op| run.apply(*op).unwrap());
+    assert!(run.db.stats().checkpoint_sequence > Some(1));
+    run.sweep(
+        Plan {
+            samples: 4,
+            ..Plan::default()
+        },
+        |_, _| (),
+    );
+    let seen = fail_each_call(&options, &ops);
+    assert!(seen.failed > 0 && seen.kept > 0 && seen.lost > 0);
+}
+
+#[test]
+fn failures_inside_a_flush_forced_by_history_never_publish_the_waiting_commit() {
+    let options = Options {
+        history_bytes: 2000,
+        ..small()
+    };
+    let ops = [1, 2, 4, 5].map(|n| Op::Commit(n, Process));
+    let mut run = Run::new(&options);
+    ops.iter().for_each(|op| run.apply(*op).unwrap());
+    let forced = run.receipts.iter().filter(|r| r.durability() == Durable);
+    assert!(forced.count() > 0, "no commit was strengthened");
+    run.sweep(
+        Plan {
+            samples: 4,
+            ..Plan::default()
+        },
+        |_, _| (),
+    );
+    let seen = fail_each_call(&options, &ops);
+    assert!(seen.failed > 0 && seen.kept > 0 && seen.lost > 0);
+}
+
+#[test]
+fn maintenance_failures_tell_the_truth_about_the_whole_change() {
+    let seen = fail_each_call(
+        &small(),
+        &[
+            Op::Commit(1, Process),
+            Op::Abandon(&[3]),
+            Op::Maintain(&[4, 6, 9, 12]),
+            Op::Commit(8, Durable),
+        ],
+    );
+    assert!(seen.retried > 0 && seen.refused > 0 && seen.failed > 0);
+    assert!(seen.kept > 0 && seen.lost > 0);
+}
+
+#[test]
+fn failed_recovery_can_be_repeated() {
+    let mut run = Run::new(&small());
+    for op in [
+        Op::Commit(1, Durable),
+        Op::Commit(3, Process),
+        Op::Commit(4, Process),
+    ] {
+        run.apply(op).unwrap();
+    }
+    let cut = run.device.position();
+    let image = run.device.image();
+    let clean = FaultDevice::new(image.clone());
+    start(&clean, &run.options).unwrap();
+    let mut failed = 0;
+    for (index, (call, file)) in clean.calls().into_iter().enumerate() {
+        for fault in failures(call, index) {
+            let device = FaultDevice::new(image.clone());
+            device.inject(fault);
+            let result = start(&device, &run.options);
+            let error = result
+                .err()
+                .unwrap_or_else(|| panic!("ignored {fault:?} on {file:?}"));
+            assert!(
+                matches!(error, Error::Io(_)),
+                "{fault:?} on {file:?}: {error}"
+            );
+            if matches!(call, Call::Len | Call::Read) {
+                let interruption = Interruption::Process { applied: 0 };
+                run.recover(CrashPoint { cut, interruption }, device.image());
+            }
+            let opening = Run {
+                device,
+                db: Database::memory().unwrap(),
+                options: run.options.clone(),
+                id: run.id,
+                states: run.states.clone(),
+                last: run.last,
+                durable: vec![(0, latest(&run.durable, cut).unwrap())],
+                accepted: vec![],
+                begun: vec![(0, run.last)],
+                exported: run.exported.iter().map(|(_, p)| (0, *p)).collect(),
+                receipts: vec![],
+                quiet: false,
+                retried: Cell::new(0),
+            };
+            opening.after_power_loss(|_| ());
+            failed += 1;
+        }
+    }
+    assert!(failed > 20);
+}
+
+#[test]
+fn a_stop_also_ends_transactions_already_open() {
+    let mut run = Run::new(&small());
+    run.apply(Op::Commit(1, Durable)).unwrap();
+    let rows = run.db.store("rows").unwrap();
+    let reader = run.db.read_durable().unwrap();
+    let mut cursor = reader.cursor(&rows, Scan::all()).unwrap();
+    cursor.next().unwrap().unwrap();
+    let mut writer = run.db.write().unwrap();
+    writer.put(&rows, b"late", b"never").unwrap();
+    let mut other = run.db.write().unwrap();
+    other.put(&rows, b"other", b"unknown").unwrap();
+
+    run.device.inject(Fault::on(Call::Sync).file(Log));
+    assert!(matches!(other.commit(), Err(Error::Indeterminate(_))));
+    let calls = run.device.calls().len();
+    assert!(matches!(cursor.next(), Some(Err(Error::Stopped))));
+    assert!(matches!(reader.get(&rows, [1]), Err(Error::Stopped)));
+    assert!(matches!(writer.get(&rows, [1]), Err(Error::Stopped)));
+    assert!(matches!(writer.commit(), Err(Error::Stopped)));
+    drop(reader);
+    run.assert_stopped();
+    assert_eq!(run.device.calls().len(), calls);
+}
+
+/// Frames that followed a lost commit must not become valid again behind an identical retry of it.
+#[test]
+fn retrying_a_lost_commit_cannot_revive_its_successors() {
+    let mut run = Run::new(&small());
+    run.apply(Op::Commit(1, Durable)).unwrap();
+    for n in [2, 3, 5] {
+        run.apply(Op::Commit(n, Process)).unwrap();
+    }
+    let plan = Plan {
+        samples: 16,
+        ..Plan::default()
+    };
+    let mut retried = 0;
+    run.sweep(plan, |_, mut next| {
+        if next.last == 2 {
+            next.apply(Op::Commit(2, Durable)).unwrap();
+            next.after_power_loss(|_| ());
+            retried += 1;
+        }
+    });
+    assert!(retried > 20);
+}
+
+/// Making room for history flushes earlier weak commits before the new one is finally refused.
+#[test]
+fn a_history_refusal_keeps_the_prefix_it_made_durable() {
+    let mut run = Run::new(&Options {
+        history_bytes: 2000,
+        ..small()
+    });
+    let held = run.db.read().unwrap();
+    let before = run.state().clone();
+    let mut n = 0;
+    while let Ok(()) = run.apply(Op::Commit(n, Process)) {
+        n += 1;
+    }
+    let stats = run.db.stats();
+    assert!(!stats.stopped);
+    assert_eq!(stats.durable_sequence, Some(run.last));
+    assert!(stats.checkpoint_sequence < Some(run.last));
+    run.settle();
+    run.after_power_loss(|next| assert_eq!(next.last, run.last));
+    assert_eq!(capture(&held).unwrap(), before);
+    drop(held);
+    run.apply(Op::Commit(n, Process)).unwrap();
+    run.after_power_loss(|_| ());
+}
+
+/// Storage reserves one tree path for this. It does not promise room for a delete which also
+/// updates other stores.
+#[test]
+fn a_full_disk_still_allows_single_row_deletes_and_later_retries() {
+    let mut run = Run::new(&small());
+    run.apply(Op::Put(0)).unwrap();
+    let full = run.device.image();
+    run.device.set_capacity(full.len(Data) + full.len(Log));
+    let mut refused = 1;
+    loop {
+        match run.apply(Op::Put(refused)) {
+            Ok(()) => refused += 1,
+            Err(Error::Pressure(_)) => break,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert!(refused > 4);
+    run.settle();
+    run.after_power_loss(|_| ());
+    for n in (0..refused).rev() {
+        run.apply(Op::Remove(n))
+            .unwrap_or_else(|e| panic!("removing {n} of {refused}: {e}"));
+    }
+    for n in 0..refused {
+        run.apply(Op::Put(n)).unwrap();
+    }
+    run.device.set_capacity(u64::MAX);
+    run.apply(Op::Put(refused)).unwrap();
+    run.after_power_loss(|_| ());
+}
+
+#[test]
+fn maintenance_survives_busy_and_gradual_space() {
+    let mut run = Run::new(&small());
+    run.apply(Op::Commit(1, Process)).unwrap();
+    let held = run.db.read().unwrap();
+    let before = run.state().clone();
+    let mut capacity = run.device.image().len(Data) + run.device.image().len(Log);
+    run.device.set_capacity(capacity);
+
+    let next = run.last + 1;
+    let mut state = before.clone();
+    let mut tx = run.db.maintenance(MaintenanceOptions::default()).unwrap();
+    // The checkpoint at the start published nothing but made the input durable.
+    run.durable.push((run.device.position(), run.last));
+    let mut short = 0;
+    let requests = [3, 4, 6, 9, 12];
+    for n in requests {
+        step(&mut tx, &mut state, n, next).unwrap();
+    }
+    // Enough for a branch page, whose later replacement the switch also reserves.
+    let rows = tx.store("rows").unwrap();
+    for n in 0..12 {
+        tx.put(&rows, [b'k', n], [n; 900]).unwrap();
+        let rows = &mut state.get_mut("rows").unwrap().rows;
+        rows.insert(vec![b'k', n], vec![n; 900]);
+    }
+    while let Err(error) = tx.stage() {
+        assert!(matches!(error, Error::Pressure(_)), "{error}");
+        run.compare(&tx, &unstaged(&state, requests.len()));
+        short += 1;
+        capacity += PAGE;
+        run.device.set_capacity(capacity);
+    }
+    let begun = run.device.position();
+    for _ in 0..2 {
+        assert!(matches!(tx.try_publish(), Err(Error::Busy)));
+        assert!(matches!(run.db.read(), Err(Error::Busy)));
+        assert_eq!(capture(&held).unwrap(), before);
+        tx.resume_reads().unwrap();
+        run.compare(&tx, &state);
+    }
+    assert_eq!(
+        run.device.position(),
+        begun,
+        "a busy switch changed storage"
+    );
+    drop(held);
+    let mut late = 0;
+    let receipt = loop {
+        match tx.try_publish() {
+            Ok(receipt) => break receipt,
+            Err(Error::Pressure(_)) => {
+                assert!(matches!(run.db.write(), Err(Error::Busy)));
+                tx.resume_reads().unwrap();
+                run.compare(&tx, &state);
+                late += 1;
+                capacity += PAGE;
+                run.device.set_capacity(capacity);
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
+    assert!(
+        short > 0 && late > 0,
+        "{short} stage and {late} final refusals"
+    );
+    assert_eq!(receipt.sequence(), next);
+    drop(tx);
+    run.begun.push((begun, next));
+    run.states.insert(next, state);
+    run.last = next;
+    run.settle();
+    run.sweep(
+        Plan {
+            samples: 3,
+            stride: 7,
+            ..Plan::default()
+        },
+        |_, _| (),
+    );
+}
+
+#[test]
+fn old_views_and_conflicts_survive_automatic_checkpoints() {
+    let mut run = Run::new(&Options {
+        log_file_bytes: HEADERS + 3 * PAGE,
+        ..small()
+    });
+    run.apply(Op::Commit(1, Durable)).unwrap();
+    let mut reads = run.db.write().unwrap();
+    let rows = reads.store("rows").unwrap();
+    assert!(reads.get(&rows, [2]).unwrap().is_none());
+    reads.put(&rows, b"stale", b"").unwrap();
+    let mut views = Vec::new();
+    for n in [4, 3, 5, 8, 6, 7, 12, 10] {
+        views.push((run.db.read().unwrap(), run.state().clone()));
+        views.push((run.db.read_durable().unwrap(), {
+            let durable = run.db.stats().durable_sequence.unwrap();
+            run.states[&durable].clone()
+        }));
+        run.apply(Op::Commit(n, Process)).unwrap();
+        for (view, state) in &views {
+            assert_eq!(
+                &capture(view).unwrap(),
+                state,
+                "view at {}",
+                view.sequence()
+            );
+        }
+    }
+    assert!(run.db.stats().checkpoint_sequence > Some(4));
+    assert!(matches!(reads.commit(), Err(Error::Conflict)));
+    run.settle();
+}
+
+/// Racing callers each add one request, an index entry for it and a journal record.
+fn race(index: usize, fault: Fault, totals: &mut [usize; 4]) {
+    const THREADS: u8 = 4;
+    const REQUESTS: u8 = 4;
+    let (image, _) = base(&small());
+    let device = FaultDevice::new(image);
+    let db = start(&device, &small()).unwrap();
+    let view = db.read().unwrap();
+    let rows = view.store("rows").unwrap();
+    let managed = view.managed_store("index", OWNER).unwrap();
+    let journal = view.store("journal").unwrap();
+    drop(view);
+    device.inject(fault);
+    let barrier = Barrier::new(THREADS.into());
+    let results = Mutex::new(BTreeMap::new());
+    std::thread::scope(|scope| {
+        for thread in 0..THREADS {
+            let (db, barrier, results) = (&db, &barrier, &results);
+            let (rows, managed, journal) = (&rows, &managed, &journal);
+            scope.spawn(move || {
+                barrier.wait();
+                for request in 0..REQUESTS {
+                    let id = [thread, request];
+                    let level = if request % 2 == 0 { Durable } else { Process };
+                    let result = db.write().and_then(|mut tx| {
+                        tx.put(rows, id, [])?;
+                        tx.put(managed, id, [])?;
+                        tx.append(journal, id)?;
+                        tx.commit_with(level)
+                    });
+                    results.lock().unwrap().insert(id.to_vec(), result);
+                }
+            });
+        }
+    });
+    let results = results.into_inner().unwrap();
+    assert!(db.stats().stopped, "call {index} was never reached");
+    drop(db);
+
+    for survivors in [
+        Survivors::Nothing,
+        Survivors::Everything,
+        Survivors::Newest,
+        Survivors::Sectors(1),
+        Survivors::Torn(2),
+    ] {
+        let restarted = FaultDevice::new(device.image().after_power_loss(survivors));
+        let db = start(&restarted, &small()).unwrap();
+        let state = capture(&db.read().unwrap()).unwrap();
+        let end = db.stats().sequence;
+        let journal = &state["journal"].rows;
+        assert_eq!(state["rows"].rows, state["index"].rows);
+        assert_eq!(journal.len(), state["rows"].rows.len());
+        assert_eq!(journal.len() as u64, end - 1, "sequences have no gaps");
+        for (id, result) in &results {
+            let found = journal.iter().find(|(_, request)| *request == id);
+            assert_eq!(found.is_some(), state["rows"].rows.contains_key(id));
+            match result {
+                Ok(receipt) => {
+                    assert_eq!(found.is_some(), receipt.sequence() <= end);
+                    assert!(found.is_some() || receipt.durability() != Durable);
+                    if let Some((key, _)) = found {
+                        assert_eq!(key[..], receipt.stamp(0).unwrap().encode());
+                    }
+                    totals[0] += 1;
+                }
+                Err(Error::Indeterminate(_)) => totals[1 + usize::from(found.is_some())] += 1,
+                Err(Error::Io(_) | Error::Stopped) => {
+                    assert!(found.is_none(), "{id:?} reported {result:?} but was kept");
+                    totals[3] += 1;
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn racing_commits_learn_their_own_outcome_when_storage_fails() {
+    let mut totals = [0; 4];
+    for index in 0..4 {
+        for call in [Call::Write, Call::Sync] {
+            let fault = Fault::on(call).after(index).partial(u64::MAX);
+            race(index, fault, &mut totals);
+        }
+    }
+    eprintln!("committed, lost, kept, refused: {totals:?}");
+    assert!(totals.iter().all(|count| *count > 0), "{totals:?}");
+}

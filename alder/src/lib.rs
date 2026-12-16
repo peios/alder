@@ -21,6 +21,8 @@ mod page;
 mod pager;
 mod pending;
 mod position;
+#[cfg(test)]
+mod public_faults;
 mod range;
 mod read;
 mod redo;
