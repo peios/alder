@@ -11,6 +11,8 @@ mod seal;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use edit::Plan;
+
 use crate::format::{Block, Bytes};
 use crate::page::{Kind, Page};
 use crate::pager::Pager;
@@ -225,6 +227,7 @@ impl LeafView<'_> {
 pub(crate) type Row = (Vec<u8>, Vec<u8>);
 
 /// One bounded, restartable chunk. No borrowed storage survives a call.
+#[derive(Clone, Copy)]
 pub(crate) struct Chunk {
     pub(crate) reverse: bool,
     pub(crate) keys_only: bool,

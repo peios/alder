@@ -72,7 +72,8 @@ pub(crate) enum FileId {
 /// Positional access to the two files of an exclusively owned database.
 ///
 /// `read` and `write` may be called concurrently from any thread. `grow` is
-/// called serially, by the sole writer only. Lengths never shrink.
+/// called serially, by the sole writer only. Before any writes on open,
+/// only a proven reservation may be used from a previous lifetime.
 pub(crate) trait Device: Send + Sync {
     /// Provisioned length of `file` as known to this instance.
     fn len(&self, file: FileId) -> io::Result<u64>;
@@ -86,6 +87,13 @@ pub(crate) trait Device: Send + Sync {
     /// Ensures `file` is provisioned to at least `minimum` bytes. The new range
     /// reads as zeros. Its length becomes durable only after [`Device::sync`].
     fn grow(&self, file: FileId, minimum: u64) -> io::Result<()>;
+
+    /// Discard any extra bytes left by interrupted provisioning. Only during
+    /// open, after validation of both the committed lengths and the log.
+    /// The simulator always reserves every surviving byte, even on a torn grow.
+    fn recover_length(&self, _file: FileId, _through: u64) -> io::Result<()> {
+        Ok(())
+    }
 
     /// Durability barrier for the data and length of `file`.
     fn sync(&self, file: FileId) -> io::Result<()>;
@@ -258,6 +266,43 @@ impl Device for Files {
                 Err(error)
             }
         }
+    }
+
+    fn recover_length(&self, file: FileId, through: u64) -> io::Result<()> {
+        self.check_usable()?;
+        let handle = self.handle(file);
+        let actual = handle.len.load(Ordering::Acquire);
+        if actual < through {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "lost file reservation",
+            ));
+        }
+        if actual > through {
+            handle
+                .file
+                .set_len(through)
+                .inspect_err(|_| self.poison())?;
+            handle.len.store(through, Ordering::Release);
+        }
+        // A byte-for-byte restore may have made reserved regions sparse.
+        // On supported Linux filesystems reserve them without changing
+        // contents. The zero-fill fallback must NEVER run over existing data.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        loop {
+            match rustix::fs::fallocate(
+                &handle.file,
+                rustix::fs::FallocateFlags::empty(),
+                0,
+                through,
+            ) {
+                Ok(()) => break,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 
     fn sync(&self, file: FileId) -> io::Result<()> {

@@ -1,0 +1,219 @@
+use super::meta::{Record, Tip, Witness};
+use super::{BLOCK, DATA_START, LOG_START, Limits};
+use crate::device::{Device, FileId};
+use crate::format::{BLOCK_SIZE, Changes};
+use crate::{Error, Result, redo};
+use std::io;
+
+pub(super) struct Log {
+    pub proof: Witness,
+    slot: usize,
+    pub tip: Tip,
+}
+
+impl Log {
+    pub(super) fn new(proof: Witness, slot: usize, tip: Tip) -> Self {
+        Self { proof, slot, tip }
+    }
+
+    pub(super) fn slots(&self) -> u64 {
+        (self.proof.data_len - DATA_START) / BLOCK
+    }
+
+    /// No recorded bytes outside the verified chain can influence replay.
+    /// Check the entire chain and required witness before repairing either file.
+    pub(super) fn verify(&self, d: &dyn Device, start: Tip) -> Result<Tip> {
+        if start.offset > self.proof.log_len {
+            return Err(Error::Corrupt("checkpoint outside log"));
+        }
+        let physical = d.len(FileId::Log)?;
+        let mut here = start;
+        let mut proved = here.seq >= self.proof.tip.seq;
+        while let Some((next, _)) = read(d, here, physical)? {
+            if next.offset > self.proof.log_len {
+                return Err(Error::Corrupt("frame outside provisioned log"));
+            }
+            here = next;
+            if here == self.proof.tip {
+                proved = true;
+            }
+        }
+        if !proved {
+            return Err(Error::Corrupt("lost or damaged durable log prefix"));
+        }
+        Ok(here)
+    }
+
+    /// Both the enlarged files and their new reservation must be durable
+    /// before any transaction may rely on the space, even a weak commit.
+    pub(super) fn ensure(
+        &mut self,
+        d: &dyn Device,
+        limits: Limits,
+        slots: u64,
+        log_bytes: u64,
+    ) -> Result<()> {
+        let data = slots
+            .checked_mul(BLOCK)
+            .and_then(|v| v.checked_add(DATA_START))
+            .ok_or(Error::Limit("data file size"))?;
+        let log = self
+            .tip
+            .offset
+            .checked_add(log_bytes)
+            .ok_or(Error::Limit("log file size"))?;
+        if data > limits.data || log > limits.log {
+            return Err(Error::Pressure(if data > limits.data {
+                "checkpoint space"
+            } else {
+                "log space"
+            }));
+        }
+        let mut next = self.proof;
+        next.data_len = grow(d, FileId::Data, next.data_len, data, limits.data)?;
+        next.log_len = grow(d, FileId::Log, next.log_len, log, limits.log)?;
+        if next != self.proof {
+            self.install(d, next)?;
+        }
+        Ok(())
+    }
+
+    fn install(&mut self, d: &dyn Device, mut next: Witness) -> Result<()> {
+        next.generation = self
+            .proof
+            .generation
+            .checked_add(1)
+            .ok_or(Error::Limit("log generations exhausted"))?;
+        next.write(d, 1 - self.slot)?;
+        self.slot = 1 - self.slot;
+        self.proof = next;
+        Ok(())
+    }
+
+    /// No fallible validation after issuing a frame. A partial write could
+    /// have reached the device in full. Nothing further may follow an error.
+    pub(super) fn append(
+        &mut self,
+        d: &dyn Device,
+        last: u64,
+        changes: &Changes,
+        durable: bool,
+    ) -> Result<()> {
+        let (raw, previous) = redo::encode(self.tip.seq + 1, last, self.tip.previous, changes)?;
+        let offset = self.tip.offset + raw.len() as u64;
+        if offset > self.proof.log_len {
+            return Err(Error::Corrupt("log append exceeds reservation"));
+        }
+        d.write(FileId::Log, self.tip.offset, &raw)
+            .map_err(Error::Indeterminate)?;
+        self.tip = Tip {
+            seq: last,
+            offset,
+            previous,
+        };
+        if durable {
+            self.flush(d).map_err(|e| match e {
+                Error::Io(e) => Error::Indeterminate(e),
+                other => Error::Indeterminate(io::Error::other(other)),
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn flush(&mut self, d: &dyn Device) -> Result<()> {
+        if self.proof.tip.seq < self.tip.seq {
+            d.sync(FileId::Log)?;
+            self.install(
+                d,
+                Witness {
+                    tip: self.tip,
+                    ..self.proof
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn read(d: &dyn Device, tip: Tip, through: u64) -> Result<Option<(Tip, Changes)>> {
+    let remaining = through.saturating_sub(tip.offset);
+    if remaining < BLOCK {
+        return Ok(None);
+    }
+    let mut block = [0; BLOCK_SIZE];
+    d.read(FileId::Log, tip.offset, &mut block)?;
+    let first = tip.seq + 1;
+    let Some(len) = redo::header_len(&block, first, tip.previous)? else {
+        return Ok(None);
+    };
+    if len as u64 > remaining {
+        return Ok(None);
+    }
+    let mut raw;
+    let bytes: &[u8] = if len == BLOCK_SIZE {
+        &block
+    } else {
+        raw = vec![0; len];
+        raw[..BLOCK_SIZE].copy_from_slice(&block);
+        d.read(FileId::Log, tip.offset + BLOCK, &mut raw[BLOCK_SIZE..])?;
+        &raw
+    };
+    Ok(
+        redo::decode(bytes, first, tip.previous)?.map(|(seq, previous, changes)| {
+            (
+                Tip {
+                    seq,
+                    offset: tip.offset + len as u64,
+                    previous,
+                },
+                changes,
+            )
+        }),
+    )
+}
+
+/// Modest geometric growth. On a small or almost full disk retry the exact
+/// reservation before returning pressure. A failed flush is never retried.
+fn grow(d: &dyn Device, file: FileId, old: u64, need: u64, limit: u64) -> Result<u64> {
+    if need <= old {
+        return Ok(old);
+    }
+    let extra = (old / 2).clamp(8 * BLOCK, 1024 * BLOCK);
+    let wanted = need.max(old + extra).next_multiple_of(BLOCK).min(limit);
+    let mut n = wanted;
+    loop {
+        match d.grow(file, n) {
+            Ok(()) => {
+                d.sync(file)?;
+                return Ok(n);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                ) =>
+            {
+                if n != need {
+                    n = need;
+                } else {
+                    return Err(Error::Pressure("storage is full"));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+pub(super) fn check_lengths(d: &dyn Device, data: u64, log: u64, limits: Limits) -> Result<()> {
+    if data < DATA_START
+        || log < LOG_START
+        || d.len(FileId::Data)? < data
+        || d.len(FileId::Log)? < log
+    {
+        return Err(Error::Corrupt("database file was truncated"));
+    }
+    if data > limits.data || log > limits.log {
+        return Err(Error::Limit("existing files exceed host limits"));
+    }
+    Ok(())
+}

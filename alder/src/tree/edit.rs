@@ -91,11 +91,18 @@ impl Patch<'_> {
         let mut root = child.target;
         // Collapse an empty level at the root. Non-root branches retain
         // their level even with one child, so every leaf has the same depth.
-        while let Link::Dirty(node) = &root
-            && let NodeKind::Branch(edges) = &node.kind
-            && edges.len() == 1
-        {
-            root = edges[0].target.clone();
+        // An untouched child can be either resident or already checkpointed.
+        // The choice must not affect which levels disappear during replay.
+        while root.height() > 1 {
+            let frame = root.frame(self.src)?;
+            if frame.leaf().is_some() || frame.count() != 1 {
+                break;
+            }
+            let child = frame.child(0)?;
+            if let Link::Disk(block) = root {
+                self.retired.push(block.slot);
+            }
+            root = child;
         }
         Ok(Some(root))
     }

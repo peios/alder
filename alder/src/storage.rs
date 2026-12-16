@@ -1,0 +1,328 @@
+//! Single ordered disk publisher. Read calls only need Pager. The publisher
+//! must exclude all old physical readers before starting its next checkpoint.
+//! Logical snapshots survive the rebind via the transaction history.
+//!
+//! The data file contains two anchors and immutable blocks. The log file
+//! contains two alternating length/flush witnesses and complete redo frames.
+//! A checkpoint switches both anchors before the log can start another chain.
+mod arena;
+mod log;
+mod meta;
+#[cfg(test)]
+mod tests;
+
+use self::arena::Arena;
+use self::log::Log;
+use self::meta::{Anchor, Record, Tip, Witness};
+use crate::device::{Device, FileId};
+use crate::format::{BLOCK_SIZE, Changes, Id, fresh_id};
+use crate::pager::Pager;
+use crate::tree::{Plan, Tree};
+use crate::{Error, Result, redo};
+use std::sync::Arc;
+
+const BLOCK: u64 = BLOCK_SIZE as u64;
+pub(crate) const DATA_START: u64 = 2 * BLOCK;
+pub(crate) const LOG_START: u64 = 2 * BLOCK;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) data: u64,
+    pub(crate) log: u64,
+    pub(crate) dirty: usize,
+}
+
+impl Limits {
+    pub(crate) fn validate(self) -> Result<()> {
+        let valid = |n: u64| n <= i64::MAX as u64 && n.is_multiple_of(BLOCK);
+        if !valid(self.data)
+            || !valid(self.log)
+            || self.data < DATA_START + BLOCK
+            || self.log < LOG_START + BLOCK
+        {
+            return Err(Error::Invalid(
+                "file limits must be multiples of 4096 and at least 12288",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Storage {
+    device: Arc<dyn Device>,
+    limits: Limits,
+    anchor: Anchor,
+    log: Log,
+    arena: Arena,
+    retired: Vec<u64>,
+    peak: u64,
+    stopped: bool,
+}
+
+impl Storage {
+    pub(crate) fn create(device: Arc<dyn Device>, limits: Limits) -> Result<Self> {
+        limits.validate()?;
+        let db = fresh_id()?;
+        let tip = Tip {
+            seq: 0,
+            offset: LOG_START,
+            previous: fresh_id()?,
+        };
+        let anchor = Anchor {
+            db,
+            generation: 1,
+            tip,
+            live: 0,
+            root: None,
+        };
+        let proof = Witness {
+            db,
+            generation: 1,
+            tip,
+            data_len: DATA_START,
+            log_len: LOG_START,
+        };
+        let d = device.as_ref();
+        if d.len(FileId::Data)? != 0 || d.len(FileId::Log)? != 0 {
+            return Err(Error::AlreadyExists);
+        }
+        d.grow(FileId::Log, LOG_START)?;
+        d.grow(FileId::Data, DATA_START)?;
+        d.write(FileId::Log, 0, &proof.bytes())?;
+        proof.write(d, 1)?;
+        d.write(FileId::Data, 0, &anchor.bytes())?;
+        anchor.write(d, 1)?;
+        Ok(Self {
+            device,
+            limits,
+            anchor,
+            log: Log::new(proof, 1, tip),
+            arena: Arena::default(),
+            retired: Vec::new(),
+            peak: 0,
+            stopped: false,
+        })
+    }
+
+    pub(crate) fn open(
+        device: Arc<dyn Device>,
+        pager: &Pager,
+        limits: Limits,
+    ) -> Result<(Self, Tree)> {
+        limits.validate()?;
+        let d = device.as_ref();
+        log::check_lengths(d, DATA_START, LOG_START, limits)?;
+        let (anchor, at) = Anchor::latest(d)?;
+        let (proof, slot) = Witness::latest(d)?;
+        if proof.db != anchor.db {
+            return Err(Error::Corrupt("different database identities"));
+        }
+        log::check_lengths(d, proof.data_len, proof.log_len, limits)?;
+        let log = Log::new(proof, slot, anchor.tip);
+        let mut tree = Tree::from_disk(anchor.root);
+        let arena = Arena::load(&tree, pager, log.slots(), anchor.live)?;
+        let end = log.verify(d, anchor.tip)?;
+
+        // A process crash may have left the winning anchor and log solely in
+        // the OS cache. Re-establish them before touching the other anchor
+        // or discarding even an apparently unused tail.
+        d.sync(FileId::Log)?;
+        d.sync(FileId::Data)?;
+        d.recover_length(FileId::Log, proof.log_len)?;
+        d.recover_length(FileId::Data, proof.data_len)?;
+        d.sync(FileId::Log)?;
+        d.sync(FileId::Data)?;
+        if Anchor::read(d, 1 - at)? != Some(anchor) {
+            anchor.write(d, 1 - at)?;
+        }
+        let mut storage = Self {
+            device,
+            limits,
+            anchor,
+            log,
+            arena,
+            retired: Vec::new(),
+            peak: anchor.live,
+            stopped: false,
+        };
+        while storage.log.tip != end {
+            let (next, changes) = log::read(storage.device.as_ref(), storage.log.tip, end.offset)?
+                .ok_or(Error::Corrupt("log changed during recovery"))?;
+            let mut plan = tree.edit(pager, &changes)?;
+            if storage.dirty_cost(&plan) > limits.dirty && storage.pending() {
+                // Keep the exact continuation of the old chain in both
+                // anchors. A second crash can resume at this boundary.
+                drop(plan);
+                tree = storage.seal(&tree, false)?;
+                plan = tree.edit(pager, &changes)?;
+            }
+            if storage.dirty_cost(&plan) > limits.dirty {
+                return Err(Error::Limit(
+                    "one replay group exceeds the dirty memory budget",
+                ));
+            }
+            let (required, live) = storage.requirements(&plan)?;
+            if required > storage.log.slots() {
+                return Err(Error::Corrupt("missing recovery reservation"));
+            }
+            storage.peak = storage.peak.max(live);
+            storage.retired.extend(plan.retired);
+            tree = plan.tree;
+            storage.log.tip = next;
+        }
+        if proof.log_len > LOG_START {
+            // Even where the first frame was torn, never reuse its seed.
+            tree = storage.seal(&tree, true)?;
+        }
+        Ok((storage, tree))
+    }
+
+    pub(crate) fn id(&self) -> Id {
+        self.anchor.db
+    }
+    pub(crate) fn seq(&self) -> u64 {
+        self.log.tip.seq
+    }
+    pub(crate) fn checkpoint_seq(&self) -> u64 {
+        self.anchor.tip.seq
+    }
+    pub(crate) fn pending(&self) -> bool {
+        self.seq() != self.checkpoint_seq()
+    }
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped
+    }
+    pub(crate) fn file_sizes(&self) -> (u64, u64) {
+        (self.log.proof.data_len, self.log.proof.log_len)
+    }
+    pub(crate) fn log_used(&self) -> u64 {
+        self.log.tip.offset - LOG_START
+    }
+    pub(crate) fn overhead(&self) -> usize {
+        self.arena.bytes() + 8 * self.retired.capacity()
+    }
+    pub(crate) fn live(&self, tree: &Tree) -> u64 {
+        self.anchor.live - self.retired.len() as u64 + tree.dirty_count()
+    }
+
+    fn dirty_cost(&self, plan: &Plan) -> usize {
+        plan.tree
+            .memory()
+            .saturating_add((self.retired.len() + plan.retired.len()).saturating_mul(8))
+    }
+
+    /// For a cut x followed by y, x occupies at most the previous peak.
+    /// Every image y cannot share with x was born since our anchor. Thus the
+    /// whole arena needs Peak + dirty(y) slots. The provision is monotonic
+    /// until *both* new anchors are stable. This also covers intermediate
+    /// checkpoints during recovery on a machine with less working memory.
+    fn requirements(&self, plan: &Plan) -> Result<(u64, u64)> {
+        let dirty = plan.tree.dirty_count();
+        let live = self
+            .anchor
+            .live
+            .checked_sub((self.retired.len() + plan.retired.len()) as u64)
+            .ok_or(Error::Corrupt("more retirements than live slots"))?
+            + dirty;
+        Ok((self.peak + dirty, live))
+    }
+
+    pub(crate) fn commit(
+        &mut self,
+        plan: &Plan,
+        changes: &Changes,
+        last: u64,
+        durable: bool,
+    ) -> Result<()> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        if self.dirty_cost(plan) > self.limits.dirty {
+            return Err(Error::Pressure("dirty memory budget"));
+        }
+        let bytes = redo::encoded_len(changes)? as u64;
+        let (slots, live) = self.requirements(plan)?;
+        self.retired
+            .try_reserve(plan.retired.len())
+            .map_err(|_| Error::Pressure("retired slots"))?;
+        match self
+            .log
+            .ensure(self.device.as_ref(), self.limits, slots, bytes)
+        {
+            Ok(()) => (),
+            Err(e @ Error::Pressure(_)) => return Err(e),
+            Err(e) => {
+                self.stopped = true;
+                return Err(e);
+            }
+        }
+        if let Err(e) = self
+            .log
+            .append(self.device.as_ref(), last, changes, durable)
+        {
+            self.stopped = true;
+            return Err(e);
+        }
+        self.peak = self.peak.max(live);
+        self.retired.extend_from_slice(&plan.retired);
+        Ok(())
+    }
+
+    pub(crate) fn sync(&mut self) -> Result<()> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        self.log
+            .flush(self.device.as_ref())
+            .inspect_err(|_| self.stopped = true)
+    }
+
+    /// The caller must publish the returned disk tree in place of all
+    /// current references before allowing another storage operation.
+    pub(crate) fn checkpoint(&mut self, tree: &Tree) -> Result<Tree> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        if !self.pending() {
+            return Ok(tree.clone());
+        }
+        self.seal(tree, true).inspect_err(|_| self.stopped = true)
+    }
+
+    fn seal(&mut self, tree: &Tree, reset: bool) -> Result<Tree> {
+        let live = self.live(tree);
+        let tip = if reset {
+            Tip {
+                seq: self.seq(),
+                offset: LOG_START,
+                previous: fresh_id()?,
+            }
+        } else {
+            self.log.tip
+        };
+        let generation = self
+            .anchor
+            .generation
+            .checked_add(1)
+            .ok_or(Error::Limit("checkpoint generations exhausted"))?;
+        let d = self.device.as_ref();
+        let root = self.arena.seal(d, self.log.slots(), tree)?;
+        let next = Anchor {
+            db: self.anchor.db,
+            generation,
+            tip,
+            live,
+            root,
+        };
+        self.log.flush(d)?;
+        d.sync(FileId::Data)?;
+        next.write(d, 0)?;
+        next.write(d, 1)?;
+        self.arena.release(&self.retired)?;
+        self.retired = Vec::new();
+        self.anchor = next;
+        self.log.tip = tip;
+        self.peak = live;
+        Ok(Tree::from_disk(root))
+    }
+}

@@ -9,10 +9,12 @@ mod error;
 #[cfg(test)]
 mod fault;
 mod format;
+mod history;
 mod page;
 mod pager;
 mod range;
 mod redo;
+mod storage;
 mod tree;
 
 pub use error::{Error, Result};
