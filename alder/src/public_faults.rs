@@ -7,16 +7,20 @@
 //!
 //! After an injected failure, only power-loss images are reopened. The cache of a device that has
 //! reported a failed sync is not evidence of what storage holds.
+//!
+//! Representative histories run in both log layouts. An extended history places medium durable
+//! commits where they can use one barrier, and counts the external copies it actually wrote.
 
 use crate::device::FileId::{Data, Log};
 use crate::fault::{
     Call, CrashPoint, Fault, FaultDevice, Image, Interruption, Plan, Survivors, Trace,
 };
 use crate::{
-    Database, DatabaseId, Durability, Error, MaintenanceOptions, Options, Position,
+    Database, DatabaseId, Durability, Error, LogLayout, MaintenanceOptions, Options, Position,
     ReadTransaction, Receipt, Result, Scan, StoreKind, Transaction,
 };
 use Durability::{Durable, Process, Volatile};
+use LogLayout::{Compact, Extended};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -24,6 +28,12 @@ use std::sync::{Arc, Barrier, Mutex};
 
 const PAGE: u64 = 4096;
 const HEADERS: u64 = 2 * PAGE;
+/// One extended copy area, as storage lays it out after the headers. A test that gives an extended
+/// log less room than this fails at creation.
+const AREA: u64 = 64 << 10;
+/// Marks a witness slot whose frame copy lives in its area rather than inline.
+const EXTERNAL: &[u8] = b"ALDX0001";
+const COPY_START: usize = 88;
 const OWNER: &str = "public-faults";
 
 type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -66,6 +76,36 @@ fn small() -> Options {
         dirty_bytes: 1 << 20,
         ..Options::default()
     }
+}
+
+/// [`small`] in `layout`. Compact keeps the default, unset option.
+fn sized(layout: LogLayout) -> Options {
+    Options {
+        log_layout: (layout == Extended).then_some(Extended),
+        ..small()
+    }
+}
+
+/// Room for three pages of log in either layout, so that ordinary commits force checkpoints.
+fn tight(layout: LogLayout) -> Options {
+    let start = match layout {
+        Extended => HEADERS + 2 * AREA,
+        _ => HEADERS,
+    };
+    Options {
+        log_file_bytes: start + 3 * PAGE,
+        ..sized(layout)
+    }
+}
+
+fn layout(options: &Options) -> LogLayout {
+    options.log_layout.unwrap_or_default()
+}
+
+/// Both witness slots. A slot rewritten with [`EXTERNAL`] has just written its own copy area.
+fn witnesses(device: &FaultDevice) -> [Vec<u8>; 2] {
+    let image = device.image();
+    [0, 1].map(|slot| image.read(Log, slot * PAGE, PAGE as usize))
 }
 
 fn start(device: &FaultDevice, options: &Options) -> Result<Database> {
@@ -162,6 +202,8 @@ enum Op<'a> {
     /// Durably write or delete one row of about a quarter page.
     Put(u8),
     Remove(u8),
+    /// Durably write one row larger than an extended copy area.
+    Wide(u8),
     Sync,
     Checkpoint,
     /// Publish these requests together, staging after each.
@@ -192,6 +234,8 @@ struct Run {
     quiet: bool,
     /// Refused maintenance stages and publications that then succeeded in place.
     retried: Cell<usize>,
+    /// Operations that rewrote a witness with an external frame copy.
+    copies: usize,
 }
 
 /// The highest sequence promised by this point in the trace.
@@ -223,6 +267,7 @@ impl Run {
             receipts: vec![],
             quiet: false,
             retried: Cell::new(0),
+            copies: 0,
         };
         run.settle();
         run
@@ -267,6 +312,7 @@ impl Run {
         let next = self.last + 1;
         let mut state = self.state().clone();
         let before = self.device.position();
+        let slots = witnesses(&self.device);
         let result = match op {
             Op::Sync => self.db.sync().map(|position| {
                 assert_eq!(
@@ -294,6 +340,13 @@ impl Run {
                 }
                 tx.commit().map(Some)
             }),
+            Op::Wide(n) => self.db.write().and_then(|mut tx| {
+                let value = vec![n; AREA as usize + 6000];
+                tx.put(&tx.store("rows")?, [b'w', n], &value)?;
+                let model = &mut state.get_mut("rows").unwrap().rows;
+                model.insert(vec![b'w', n], value);
+                tx.commit_with(Durable).map(Some)
+            }),
             Op::Maintain(requests) => self.maintain(&mut state, requests, true),
             Op::Repack(n) => self
                 .db
@@ -304,6 +357,16 @@ impl Run {
                 }),
             Op::Abandon(requests) => self.maintain(&mut state, requests, false),
         };
+        let external = witnesses(&self.device)
+            .iter()
+            .zip(&slots)
+            .any(|(now, was)| now != was && &now[COPY_START..COPY_START + 8] == EXTERNAL);
+        assert!(!external || layout(&self.options) == Extended, "{op:?}");
+        assert!(
+            !external || !matches!(op, Op::Wide(_)),
+            "a copy area held a wide frame"
+        );
+        self.copies += usize::from(external);
         let published = match &result {
             Ok(receipt) => receipt.is_some(),
             Err(error) => matches!(error, Error::Indeterminate(_)),
@@ -367,11 +430,18 @@ impl Run {
         assert_eq!(&capture(&self.db.read().unwrap()).unwrap(), self.state());
     }
 
-    /// Reopens one crash image and checks it against every promise made before the crash.
+    /// Reopens one crash image and checks it against every promise made before the crash. The
+    /// layout is left for recovery to find.
     fn recover(&self, point: CrashPoint, image: Image) -> Self {
         let device = FaultDevice::new(image);
-        let db = start(&device, &self.options).unwrap_or_else(|e| panic!("{point:?}: {e}"));
-        let sequence = db.stats().sequence;
+        let found = Options {
+            log_layout: None,
+            ..self.options.clone()
+        };
+        let db = start(&device, &found).unwrap_or_else(|e| panic!("{point:?}: {e}"));
+        let stats = db.stats();
+        assert_eq!(stats.log_layout, Some(layout(&self.options)), "{point:?}");
+        let sequence = stats.sequence;
         let durable = latest(&self.durable, point.cut).unwrap();
         let low = match point.interruption {
             Interruption::Power(_) => durable,
@@ -422,6 +492,7 @@ impl Run {
             receipts: vec![],
             quiet: false,
             retried: Cell::new(0),
+            copies: 0,
         }
     }
 
@@ -483,7 +554,20 @@ impl Run {
 
 #[test]
 fn interruptions_keep_every_store_and_exported_position_together() {
-    let mut run = Run::new(&small());
+    interruptions(Compact);
+}
+
+#[test]
+fn extended_log_interruptions_keep_every_store_and_exported_position_together() {
+    interruptions(Extended);
+}
+
+/// Requests divisible by three write a 5000 byte row. In the extended history the durable commit
+/// straight after the checkpoint is such a medium frame, so it uses a copy area. The compact
+/// history is unchanged.
+fn interruptions(layout: LogLayout) {
+    let medium = if layout == Extended { 21 } else { 5 };
+    let mut run = Run::new(&sized(layout));
     for op in [
         Op::Commit(1, Durable),
         Op::Commit(3, Process),
@@ -491,7 +575,7 @@ fn interruptions_keep_every_store_and_exported_position_together() {
         Op::Sync,
         Op::Commit(8, Process),
         Op::Checkpoint,
-        Op::Commit(5, Durable),
+        Op::Commit(medium, Durable),
         Op::Commit(6, Process),
         Op::Abandon(&[9, 12]),
         Op::Commit(7, Process),
@@ -502,6 +586,7 @@ fn interruptions_keep_every_store_and_exported_position_together() {
     ] {
         run.apply(op).unwrap();
     }
+    assert_eq!(run.copies > 0, layout == Extended);
     let old = run.receipts[0];
     let handle = run.db.store("rows").unwrap();
     let plan = Plan {
@@ -533,7 +618,9 @@ fn interruptions_keep_every_store_and_exported_position_together() {
             later += next.sweep(light, |_, _| ());
         }
     });
-    eprintln!("{first} interruptions, {again} during recovery, {later} in a second history");
+    eprintln!(
+        "{layout:?}: {first} interruptions, {again} during recovery, {later} in a second history"
+    );
     assert!(first > 300 && again > 1000 && later > 300);
 }
 
@@ -561,6 +648,8 @@ struct Outcomes {
     /// Unknown outcomes which a power loss kept and lost.
     kept: usize,
     lost: usize,
+    /// External frame copies in the history without failures.
+    copies: usize,
 }
 
 /// Fails each device call made by `ops` in turn. Every error is checked against what storage may
@@ -577,7 +666,10 @@ fn fail_each_call(options: &Options, ops: &[Op]) -> Outcomes {
     ops.iter().for_each(|op| clean.apply(*op).unwrap());
     let calls = clean.device.calls().split_off(from);
 
-    let mut seen = Outcomes::default();
+    let mut seen = Outcomes {
+        copies: clean.copies,
+        ..Outcomes::default()
+    };
     for (index, (call, file)) in calls.into_iter().enumerate() {
         for fault in failures(call, index) {
             let mut run = begin();
@@ -631,7 +723,7 @@ fn fail_each_call(options: &Options, ops: &[Op]) -> Outcomes {
             }
         }
     }
-    eprintln!("{seen:?}");
+    eprintln!("{:?}: {seen:?}", layout(options));
     seen
 }
 
@@ -649,15 +741,14 @@ fn mixed_histories_survive_crashes_and_failures() {
         Err(_) => 0..=23,
     };
     for seed in seeds {
+        // Odd seeds use the extended layout. Even seeds keep their earlier histories exactly.
+        let layout = if seed % 2 == 0 { Compact } else { Extended };
         let options = match seed % 3 {
-            0 => small(),
-            1 => Options {
-                log_file_bytes: HEADERS + 3 * PAGE,
-                ..small()
-            },
+            0 => sized(layout),
+            1 => tight(layout),
             _ => Options {
                 history_bytes: 2000,
-                ..small()
+                ..sized(layout)
             },
         };
         let mut random = seed.wrapping_add(1).max(1);
@@ -673,7 +764,7 @@ fn mixed_histories_survive_crashes_and_failures() {
             unused = rest;
             taken
         };
-        let ops: Vec<_> = (0..10)
+        let mut ops: Vec<_> = (0..10)
             .map(|_| match below(12) {
                 0..4 => Op::Commit(take(1)[0], Process),
                 4..6 => Op::Commit(take(1)[0], Durable),
@@ -685,9 +776,14 @@ fn mixed_histories_survive_crashes_and_failures() {
                 _ => Op::Maintain(take(1 + below(3) as usize)),
             })
             .collect();
-        eprintln!("seed {seed}: {ops:?}");
+        if layout == Extended {
+            // A witnessed tip, then a medium durable frame. Request 252 also replaces `extra`.
+            ops.extend([Op::Sync, Op::Commit(252, Durable)]);
+        }
+        eprintln!("seed {seed}, {layout:?}: {ops:?}");
         let mut run = Run::new(&options);
         ops.iter().for_each(|op| run.apply(*op).unwrap());
+        assert_eq!(run.copies > 0, layout == Extended, "seed {seed}");
         let plan = Plan {
             seed,
             samples: 8,
@@ -705,29 +801,38 @@ fn mixed_histories_survive_crashes_and_failures() {
     }
 }
 
+/// Request 6 is a medium frame right after a checkpoint, so the extended layout copies it. The
+/// wide row that follows is too large for a copy area.
 #[test]
 fn ordinary_failures_tell_the_truth_about_the_commit() {
-    let seen = fail_each_call(
-        &small(),
-        &[
-            Op::Commit(1, Durable),
-            Op::Commit(3, Process),
-            Op::Sync,
-            Op::Commit(4, Volatile),
-            Op::Checkpoint,
-            Op::Commit(6, Durable),
-        ],
-    );
-    assert!(seen.refused > 0 && seen.failed > 0 && seen.unknown > 0);
-    assert!(seen.kept > 0 && seen.lost > 0);
+    for layout in [Compact, Extended] {
+        let seen = fail_each_call(
+            &sized(layout),
+            &[
+                Op::Commit(1, Durable),
+                Op::Commit(3, Process),
+                Op::Sync,
+                Op::Commit(4, Volatile),
+                Op::Checkpoint,
+                Op::Commit(6, Durable),
+                Op::Wide(2),
+            ],
+        );
+        assert!(seen.refused > 0 && seen.failed > 0 && seen.unknown > 0);
+        assert!(seen.kept > 0 && seen.lost > 0);
+        assert_eq!(seen.copies > 0, layout == Extended);
+    }
 }
 
+/// The extended layout resets its tip to the end of its copy areas.
 #[test]
 fn failures_inside_an_automatic_checkpoint_never_publish_the_waiting_commit() {
-    let options = Options {
-        log_file_bytes: HEADERS + 3 * PAGE,
-        ..small()
-    };
+    for layout in [Compact, Extended] {
+        automatic_checkpoint_failures(&tight(layout));
+    }
+}
+
+fn automatic_checkpoint_failures(options: &Options) {
     let ops = [
         Op::Commit(1, Process),
         Op::Commit(4, Process),
@@ -735,7 +840,7 @@ fn failures_inside_an_automatic_checkpoint_never_publish_the_waiting_commit() {
         Op::Commit(7, Process),
         Op::Commit(3, Durable),
     ];
-    let mut run = Run::new(&options);
+    let mut run = Run::new(options);
     ops.iter().for_each(|op| run.apply(*op).unwrap());
     assert!(run.db.stats().checkpoint_sequence > Some(1));
     run.sweep(
@@ -745,7 +850,7 @@ fn failures_inside_an_automatic_checkpoint_never_publish_the_waiting_commit() {
         },
         |_, _| (),
     );
-    let seen = fail_each_call(&options, &ops);
+    let seen = fail_each_call(options, &ops);
     assert!(seen.failed > 0 && seen.kept > 0 && seen.lost > 0);
 }
 
@@ -801,16 +906,24 @@ fn repack_interruption_preserves_the_old_or_new_catalog_pages_and_journal() {
     assert!(seen.kept > 0 && seen.lost > 0);
 }
 
+/// Request 6 is a medium frame at the start of the log, so extended recovery reads its copy area.
 #[test]
 fn failed_recovery_can_be_repeated() {
-    let mut run = Run::new(&small());
+    for layout in [Compact, Extended] {
+        repeat_failed_recovery(layout);
+    }
+}
+
+fn repeat_failed_recovery(layout: LogLayout) {
+    let mut run = Run::new(&sized(layout));
     for op in [
-        Op::Commit(1, Durable),
+        Op::Commit(6, Durable),
         Op::Commit(3, Process),
         Op::Commit(4, Process),
     ] {
         run.apply(op).unwrap();
     }
+    assert_eq!(run.copies > 0, layout == Extended);
     let cut = run.device.position();
     let image = run.device.image();
     let clean = FaultDevice::new(image.clone());
@@ -846,6 +959,7 @@ fn failed_recovery_can_be_repeated() {
                 receipts: vec![],
                 quiet: false,
                 retried: Cell::new(0),
+                copies: 0,
             };
             opening.after_power_loss(|_| ());
             failed += 1;
@@ -880,26 +994,31 @@ fn a_stop_also_ends_transactions_already_open() {
 }
 
 /// Frames that followed a lost commit must not become valid again behind an identical retry of it.
+/// The extended retry is a medium frame, so its copy area can also hold the retry.
 #[test]
 fn retrying_a_lost_commit_cannot_revive_its_successors() {
-    let mut run = Run::new(&small());
-    run.apply(Op::Commit(1, Durable)).unwrap();
-    for n in [2, 3, 5] {
-        run.apply(Op::Commit(n, Process)).unwrap();
-    }
-    let plan = Plan {
-        samples: 16,
-        ..Plan::default()
-    };
-    let mut retried = 0;
-    run.sweep(plan, |_, mut next| {
-        if next.last == 2 {
-            next.apply(Op::Commit(2, Durable)).unwrap();
-            next.after_power_loss(|_| ());
-            retried += 1;
+    for (layout, order) in [(Compact, [2, 3, 5]), (Extended, [3, 2, 5])] {
+        let mut run = Run::new(&sized(layout));
+        run.apply(Op::Commit(1, Durable)).unwrap();
+        for n in order {
+            run.apply(Op::Commit(n, Process)).unwrap();
         }
-    });
-    assert!(retried > 20);
+        let plan = Plan {
+            samples: 16,
+            ..Plan::default()
+        };
+        let (mut retried, mut copies) = (0, 0);
+        run.sweep(plan, |_, mut next| {
+            if next.last == 2 {
+                next.apply(Op::Commit(order[0], Durable)).unwrap();
+                copies += next.copies;
+                next.after_power_loss(|_| ());
+                retried += 1;
+            }
+        });
+        assert!(retried > 20, "{layout:?}");
+        assert_eq!(copies > 0, layout == Extended);
+    }
 }
 
 /// Making room for history flushes earlier weak commits before the new one is finally refused.

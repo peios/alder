@@ -14,11 +14,15 @@
 //!
 //! Expected contents come from what the helper acknowledged and from a
 //! self-describing ledger, never from the database under test alone.
+//!
+//! The commit and race scenarios run in both log layouts. The parent
+//! creates each database with an explicit layout. Helpers open it without
+//! one, so recovery must find the layout itself.
 #![cfg(target_os = "linux")]
 
 use alder::{
-    Database, Durability, Error, MaintenanceOptions, Options, Position, ReadTransaction, Row, Scan,
-    Stamp, Store, Transaction,
+    Database, Durability, Error, LogLayout, MaintenanceOptions, Options, Position, ReadTransaction,
+    Row, Scan, Stamp, Store, Transaction,
 };
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
@@ -45,6 +49,8 @@ const WRITERS: u8 = 3;
 const MAINTAINER: u8 = 7;
 const PARENT: u8 = 8;
 const BULK_ROWS: u32 = 3000;
+/// One extended copy area.
+const AREA: u64 = 64 << 10;
 
 // ---------------------------------------------------------------------------
 // The ledger: every transaction of writer `w` moves its counter from `n` to
@@ -246,11 +252,11 @@ fn helper() {
         }
         "commits" => child_commits(&path),
         "maintain" => child_maintain(&path, &arg),
-        "race" => child_race(&path),
+        "race" => child_race(&path, named(&arg)),
         "recover" => {
             say("opening", "");
             let started = Instant::now();
-            let db = open_retry(&race_options(), &path);
+            let db = open_retry(&race_options(named(&arg)), &path);
             say("opened", &started.elapsed().as_micros().to_string());
             hold(&db)
         }
@@ -302,7 +308,13 @@ fn child_commits(path: &Path) -> ! {
         let r = tx.commit_with(d).unwrap();
         (n, r)
     };
-    let (n, r) = ack(Durability::Durable);
+    // A medium frame straight after recovery, which an extended log can
+    // confirm with one barrier through its copy area.
+    let mut tx = db.write().unwrap();
+    let n = step(&mut tx, &l, 0).unwrap();
+    let bulk = tx.store("bulk").unwrap();
+    tx.put(&bulk, "medium", medium_value()).unwrap();
+    let r = tx.commit_with(Durability::Durable).unwrap();
     say("ack", &format!("0 {n} {}", r.sequence()));
     let position = db.read_durable().unwrap().durable_position().unwrap();
     say("position", &hex(&position.encode()));
@@ -347,15 +359,53 @@ fn child_maintain(path: &Path, stop: &str) -> ! {
     hold(&db)
 }
 
-/// Small log so ordinary commits force implicit checkpoints.
-fn race_options() -> Options {
+/// Small log so ordinary commits force implicit checkpoints. Both layouts
+/// get the same usable log space. The layout itself is left to recovery.
+fn race_options(layout: LogLayout) -> Options {
     let mut o = Options::default();
-    o.log_file_bytes = 32 * 4096;
+    o.log_file_bytes = 32 * 4096 + copy_areas(layout);
     o
 }
 
-fn child_race(path: &Path) -> ! {
-    let db = Arc::new(open_or_create(&race_options(), path));
+/// Bytes an extended log reserves after its two headers.
+fn copy_areas(layout: LogLayout) -> u64 {
+    if layout == LogLayout::Extended {
+        2 * AREA
+    } else {
+        0
+    }
+}
+
+/// Whether either extended copy area holds anything. A new extended log
+/// leaves them zero, so this shows that a commit used one. Coverage guard
+/// only: it reads the private file layout.
+fn copy_areas_used(path: &Path) -> bool {
+    let log = std::fs::read(path.join("wal.alder")).unwrap();
+    log[8192..8192 + 2 * AREA as usize].iter().any(|b| *b != 0)
+}
+
+fn medium_value() -> Vec<u8> {
+    (0..20_000u32).map(|i| (i % 251) as u8).collect()
+}
+
+fn named(arg: &str) -> LogLayout {
+    match arg {
+        "extended" => LogLayout::Extended,
+        "compact" => LogLayout::Compact,
+        other => panic!("unknown layout {other:?}"),
+    }
+}
+
+fn name(layout: LogLayout) -> &'static str {
+    if layout == LogLayout::Extended {
+        "extended"
+    } else {
+        "compact"
+    }
+}
+
+fn child_race(path: &Path, layout: LogLayout) -> ! {
+    let db = Arc::new(open_retry(&race_options(layout), path));
     let l = Arc::new(Ledger::find(&db.read().unwrap()));
     let start = db.read_durable().unwrap().durable_position().unwrap();
     say("position", &hex(&start.encode()));
@@ -396,10 +446,18 @@ fn child_race(path: &Path) -> ! {
         });
     }
     let checkpoints = db.clone();
+    let bulk = db.store("bulk").unwrap();
     thread::spawn(move || {
         loop {
             match checkpoints.checkpoint() {
-                Ok(()) => say("checkpoint", ""),
+                Ok(()) => {
+                    say("checkpoint", "");
+                    // A checkpoint leaves a confirmed tip. Try to follow it
+                    // with a medium durable frame before a weak commit.
+                    if layout == LogLayout::Extended {
+                        medium_bulk(&checkpoints, &bulk);
+                    }
+                }
                 Err(Error::Busy) => {}
                 Err(e) => fail("checkpoint", e),
             }
@@ -439,6 +497,21 @@ fn child_race(path: &Path) -> ! {
         }
     });
     hold(&db)
+}
+
+/// Overwrite one `bulk` row durably. The ledger check ignores `bulk`.
+fn medium_bulk(db: &Database, bulk: &Store) {
+    let mut tx = match db.write() {
+        Ok(tx) => tx,
+        Err(Error::Busy) => return,
+        Err(e) => fail("medium write", e),
+    };
+    tx.put(bulk, "medium", medium_value())
+        .unwrap_or_else(|e| fail("medium put", e));
+    match tx.commit_with(Durability::Durable) {
+        Ok(_) | Err(Error::Conflict) => {}
+        Err(e) => fail("medium commit", e),
+    }
 }
 
 fn open_or_create(options: &Options, path: &Path) -> Database {
@@ -583,26 +656,37 @@ fn scratch() -> tempfile::TempDir {
         .unwrap()
 }
 
-fn ledger_database(path: &Path) {
-    let db = Database::create(path).unwrap();
+fn ledger_database(options: &Options, path: &Path) {
+    let db = options.create(path).unwrap();
     Ledger::create(&db);
+}
+
+fn with_layout(layout: LogLayout, options: Options) -> Options {
+    let mut o = options;
+    o.log_layout = Some(layout);
+    o
 }
 
 /// Seeded jitter for kill timing. Set `ALDER_PROCESS_SEED` to repeat a run.
 struct Jitter(u64);
 
 impl Jitter {
-    fn new() -> Self {
+    /// The generator and the layout its seed selects: compact when even.
+    fn new() -> (Self, LogLayout) {
         let seed = std::env::var("ALDER_PROCESS_SEED")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or_else(|| {
                 let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
                 t.as_nanos() as u64 ^ u64::from(std::process::id()) << 32
-            })
-            | 1;
+            });
+        let layout = if seed.is_multiple_of(2) {
+            LogLayout::Compact
+        } else {
+            LogLayout::Extended
+        };
         eprintln!("process test seed {seed}");
-        Self(seed)
+        (Self(seed | 1), layout)
     }
 
     fn micros(&mut self, below: u64) -> Duration {
@@ -689,9 +773,21 @@ fn another_process_cannot_open_a_held_database() {
 /// the written pages. This does not test power loss.
 #[test]
 fn acknowledged_commits_survive_process_death_and_open_work_does_not() {
+    for layout in [LogLayout::Compact, LogLayout::Extended] {
+        commits_survive_process_death(layout);
+    }
+}
+
+fn commits_survive_process_death(layout: LogLayout) {
     let dir = scratch();
     let path = dir.path().join("db");
-    ledger_database(&path);
+    ledger_database(&with_layout(layout, Options::default()), &path);
+    if layout == LogLayout::Extended {
+        assert!(
+            !copy_areas_used(&path),
+            "a new ledger already used a copy area"
+        );
+    }
     let mut child = Helper::spawn("commits", &path, "");
     let first: u64 = child
         .expect("ack")
@@ -713,12 +809,21 @@ fn acknowledged_commits_survive_process_death_and_open_work_does_not() {
     child.expect("volatile");
     child.expect("uncommitted");
     child.kill();
+    if layout == LogLayout::Extended {
+        assert!(
+            copy_areas_used(&path),
+            "the medium commit used no copy area"
+        );
+    }
 
     let db = open_retry(&Options::default(), &path);
+    assert_eq!(db.stats().log_layout, Some(layout));
     assert_eq!(db.id(), position.database());
     let view = db.read().unwrap();
     let s = capture(&view);
     verify(&s, &BTreeMap::from([(0, 3)])).unwrap();
+    let bulk = view.store("bulk").unwrap();
+    assert_eq!(view.get(&bulk, "medium").unwrap(), Some(medium_value()));
     let volatile = s.counts[&0] == 4;
     eprintln!("volatile commit survived process death: {volatile}");
     assert_eq!(view.sequence(), sequence + u64::from(volatile));
@@ -752,7 +857,7 @@ fn acknowledged_commits_survive_process_death_and_open_work_does_not() {
 fn maintenance_killed_after_staging_leaves_the_old_tree() {
     let dir = scratch();
     let path = dir.path().join("db");
-    ledger_database(&path);
+    ledger_database(&Options::default(), &path);
     {
         let db = open_retry(&Options::default(), &path);
         let l = Ledger::find(&db.read().unwrap());
@@ -806,13 +911,21 @@ fn maintenance_killed_after_staging_leaves_the_old_tree() {
 
 #[test]
 fn maintenance_killed_after_publishing_is_complete() {
+    for layout in [LogLayout::Compact, LogLayout::Extended] {
+        maintenance_published(layout);
+    }
+}
+
+/// The helper opens without a layout, and so does recovery here.
+fn maintenance_published(layout: LogLayout) {
     let dir = scratch();
     let path = dir.path().join("db");
-    ledger_database(&path);
+    ledger_database(&with_layout(layout, Options::default()), &path);
     let mut child = Helper::spawn("maintain", &path, "publish");
     let published: u64 = child.expect("published").parse().unwrap();
     child.kill();
     let db = open_retry(&Options::default(), &path);
+    assert_eq!(db.stats().log_layout, Some(layout));
     let view = db.read().unwrap();
     assert_eq!(view.sequence(), published);
     let s = capture(&view);
@@ -830,15 +943,19 @@ fn maintenance_killed_after_publishing_is_complete() {
 /// Kill racing writers, checkpoints and maintenance at an arbitrary point,
 /// then kill a recovering opener at an arbitrary point, then check the
 /// recovered ledger, journal resumption and that recovery is repeatable.
-fn race(rounds: usize, acks_per_round: usize) {
+/// Without a chosen layout, the seed's parity selects one.
+fn race(rounds: usize, acks_per_round: usize, chosen: Option<LogLayout>) {
     let dir = scratch();
     let path = dir.path().join("db");
-    let mut jitter = Jitter::new();
+    let (mut jitter, seeded) = Jitter::new();
+    let layout = chosen.unwrap_or(seeded);
+    eprintln!("{layout:?} log");
+    ledger_database(&with_layout(layout, race_options(layout)), &path);
     let acked = Arc::new(Mutex::new(BTreeMap::<u8, u32>::new()));
     let (mut in_flight, mut killed_in_recovery, mut recovered_before_kill) = (0, 0, 0);
     let (mut longest_open, mut window) = (0, 1000u64);
     for round in 0..rounds {
-        let mut child = Helper::spawn("race", &path, "");
+        let mut child = Helper::spawn("race", &path, name(layout));
         let start = Position::decode(&unhex(&child.expect("position"))).unwrap();
         // Returns the writer of an acknowledgement.
         let record = |tag: &str, payload: &str| match tag {
@@ -876,7 +993,7 @@ fn race(rounds: usize, acks_per_round: usize) {
         // Interrupt recovery itself. The window is twice the longest
         // recovery measured so far, doubling until one has been measured,
         // so kills land both during and after recovery.
-        let mut opener = Helper::spawn("recover", &path, "");
+        let mut opener = Helper::spawn("recover", &path, name(layout));
         opener.expect("opening");
         thread::sleep(jitter.micros(window));
         match opener.kill().iter().find(|(t, _)| t == "opened") {
@@ -893,7 +1010,8 @@ fn race(rounds: usize, acks_per_round: usize) {
             }
         }
 
-        let db = open_retry(&race_options(), &path);
+        let db = open_retry(&race_options(layout), &path);
+        assert_eq!(db.stats().log_layout, Some(layout));
         assert_eq!(db.id(), start.database());
         let view = db.read().unwrap();
         let s = capture(&view);
@@ -928,22 +1046,24 @@ fn race(rounds: usize, acks_per_round: usize) {
         acked.insert(PARENT, n);
         let settled = capture(&db.read().unwrap());
         drop(db);
-        let again = open_retry(&race_options(), &path);
+        let again = open_retry(&with_layout(layout, race_options(layout)), &path);
         assert_eq!(capture(&again.read().unwrap()), settled);
         if round % 10 == 9 {
             eprintln!("round {} recovered", round + 1);
         }
     }
-    let db = open_retry(&race_options(), &path);
+    let db = open_retry(&race_options(layout), &path);
     let stats = db.stats();
     let logical: usize = everything(&db.read().unwrap())
         .values()
         .flatten()
         .map(|(k, v)| k.len() + v.len())
         .sum();
+    drop(db);
+    let used = (layout == LogLayout::Extended).then(|| copy_areas_used(&path));
     eprintln!(
-        "{rounds} rounds: {in_flight} unacknowledged commits recovered; \
-         {killed_in_recovery} kills during reopen, {recovered_before_kill} after it \
+        "{layout:?}, {rounds} rounds: copy areas used {used:?}; \
+         {in_flight} unacknowledged commits recovered; {killed_in_recovery} kills during reopen, {recovered_before_kill} after it \
          (longest {longest_open} us); counts {:?}; data file {} bytes, log {} bytes, \
          {logical} logical bytes",
         acked.lock().unwrap(),
@@ -954,14 +1074,16 @@ fn race(rounds: usize, acks_per_round: usize) {
 
 #[test]
 fn racing_writers_checkpoints_and_maintenance_recover_a_prefix() {
-    race(2, 150);
+    race(2, 150, Some(LogLayout::Compact));
+    race(2, 150, Some(LogLayout::Extended));
 }
 
 /// Keep the number of acknowledged commits small on shared VM storage.
+/// `ALDER_PROCESS_SEED` selects the timing and, by parity, the layout.
 #[test]
 #[ignore = "one process and recovery interruption for the endurance kit"]
 fn interrupt_once() {
-    race(1, 32);
+    race(1, 32, None);
 }
 
 /// Repeated kill and reopen. Set `ALDER_PROCESS_ROUNDS` to change the count.
@@ -972,5 +1094,5 @@ fn repeated_kill_and_reopen() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(50);
-    race(rounds, 200);
+    race(rounds, 200, None);
 }

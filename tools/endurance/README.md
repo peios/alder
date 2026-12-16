@@ -41,7 +41,10 @@ CPU quota if a hard limit is necessary. Smoke and replay run immediately.
 Each process has a 512 MiB address space limit and core dumps are disabled.
 
 The page, log, storage-recovery, transaction, record and simulated fault
-checks run once per model seed. The two file-backed checks run at the start
+checks run once per model seed. The recovery check covers both log layouts.
+The simulated public API faults and process kills use the compact log for
+even seeds and the extended log for odd seeds. Disk seeds advance separately.
+The two file-backed checks run at the start
 of a timed session and at least ten minutes apart. The ledger uses two
 writers paced at 100 ms per operation, with 24 operations each in three
 rounds. The process test kills only its own helper processes. Success removes
