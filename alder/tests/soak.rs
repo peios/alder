@@ -700,7 +700,9 @@ fn mixed_lifecycle_soak() {
     );
     let dir = tempfile::Builder::new()
         .prefix("alder-soak-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .tempdir_in(
+            env::var_os("ALDER_TEST_DIR").unwrap_or_else(|| env!("CARGO_TARGET_TMPDIR").into()),
+        )
         .unwrap();
     let root = dir.path().to_owned();
     let _scratch = Scratch(Some(dir), cfg.seed, cfg.keep);

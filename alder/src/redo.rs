@@ -357,6 +357,55 @@ mod tests {
     const SEED: Id = [0x5e; 16];
     const NONCE: Id = [0xa7; 16];
 
+    /// Recompute checksums on most inputs so mutations reach record parsing.
+    /// Every successful decode must be an exact image of the returned edits.
+    #[test]
+    #[ignore = "seeded redo frame mutations for the endurance kit"]
+    fn seeded_redo() {
+        let mut rng = crate::campaign::Rng::from_env();
+        let mut accepted = 0;
+        for _ in 0..64 {
+            let mut changes = Changes::new();
+            for id in 0..=rng.below(32) {
+                let k = key(id as u8, &vec![rng.next() as u8; rng.below(128)]);
+                let v = match rng.below(5) {
+                    0 => None,
+                    1 => Some(bytes(&[])),
+                    _ => Some(bytes(&vec![rng.next() as u8; rng.below(256)])),
+                };
+                changes.insert(k, v);
+            }
+            let (base, _) = encode_with_nonce(5, 7, SEED, NONCE, &changes).unwrap();
+            let used = HEADER + u64::from_le_bytes(base[64..72].try_into().unwrap()) as usize;
+            for i in 0..128 {
+                let mut raw = base.clone();
+                let size = match i % 4 {
+                    0 => CHECKSUM_AT,
+                    1 => raw.len(),
+                    _ => used,
+                };
+                rng.mutate(&mut raw[..size]);
+                if i % 5 != 0 {
+                    let h = hash(&raw[..CHECKSUM_AT]);
+                    raw[CHECKSUM_AT..HEADER].copy_from_slice(&h);
+                    let (frame, seal) = raw.split_at_mut(base.len() - SEAL);
+                    seal.copy_from_slice(&hash(frame));
+                }
+                if i % 11 == 0 {
+                    raw.truncate(rng.below(raw.len()));
+                }
+                if let Ok(Some((last, digest, edits))) = decode(&raw, 5, SEED) {
+                    let nonce = raw[48..64].try_into().unwrap();
+                    let (exact, seal) = encode_with_nonce(5, last, SEED, nonce, &edits).unwrap();
+                    assert_eq!(seal, digest);
+                    assert!(raw.starts_with(&exact));
+                    accepted += 1;
+                }
+            }
+        }
+        eprintln!("{accepted} of 8192 mutated frames were valid");
+    }
+
     fn bytes(b: &[u8]) -> Bytes {
         Arc::from(b)
     }

@@ -1030,6 +1030,26 @@ fn random_workload_snapshot() {
     random_workload(Isolation::Snapshot, &[2, 0xB1DE, 0x5EED_0004], 10_000);
 }
 
+/// Unlike the fixed coverage samples above, a valid random trace can finish
+/// without a conflict. The oracle checks each result, including non-conflicts.
+#[test]
+#[ignore = "vary ALDER_SEED to compare the public transaction API with the model"]
+fn seeded_transactions() {
+    let seed = std::env::var("ALDER_SEED")
+        .map(|s| s.parse::<u64>().expect("numeric ALDER_SEED"))
+        .unwrap_or(1);
+    for isolation in [Isolation::Serializable, Isolation::Snapshot] {
+        let db = options(isolation).memory().unwrap();
+        let mut h = Harness::new(db, isolation, seed, &format!("{isolation:?}"));
+        h.run(10_000);
+        h.quiesce();
+        eprintln!(
+            "{isolation:?} seed {seed} commits {} conflicts {}",
+            h.commits, h.conflicts
+        );
+    }
+}
+
 /// A scratch directory under Cargo's target tree rather than RAM-backed /tmp.
 fn scratch() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()

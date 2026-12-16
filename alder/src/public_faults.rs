@@ -641,7 +641,14 @@ fn fail_each_call(options: &Options, ops: &[Op]) -> Outcomes {
 fn mixed_histories_survive_crashes_and_failures() {
     let mut requests = [0; 250];
     requests.iter_mut().zip(1..).for_each(|(id, n)| *id = n);
-    for seed in 0..24_u64 {
+    let seeds = match std::env::var("ALDER_SEED") {
+        Ok(raw) => {
+            let seed = raw.parse::<u64>().expect("numeric ALDER_SEED");
+            seed..=seed
+        }
+        Err(_) => 0..=23,
+    };
+    for seed in seeds {
         let options = match seed % 3 {
             0 => small(),
             1 => Options {
@@ -653,7 +660,7 @@ fn mixed_histories_survive_crashes_and_failures() {
                 ..small()
             },
         };
-        let mut random = seed + 1;
+        let mut random = seed.wrapping_add(1).max(1);
         let mut below = |n: u64| {
             random ^= random << 13;
             random ^= random >> 7;

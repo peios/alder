@@ -574,8 +574,9 @@ impl Drop for Helper {
 
 /// A private directory under this package's target directory.
 fn scratch() -> tempfile::TempDir {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    std::fs::create_dir_all(root).unwrap();
+    let root =
+        std::env::var_os("ALDER_TEST_DIR").unwrap_or_else(|| env!("CARGO_TARGET_TMPDIR").into());
+    std::fs::create_dir_all(&root).unwrap();
     tempfile::Builder::new()
         .prefix("alder-process-")
         .tempdir_in(root)
@@ -954,6 +955,13 @@ fn race(rounds: usize, acks_per_round: usize) {
 #[test]
 fn racing_writers_checkpoints_and_maintenance_recover_a_prefix() {
     race(2, 150);
+}
+
+/// Keep the number of acknowledged commits small on shared VM storage.
+#[test]
+#[ignore = "one process and recovery interruption for the endurance kit"]
+fn interrupt_once() {
+    race(1, 32);
 }
 
 /// Repeated kill and reopen. Set `ALDER_PROCESS_ROUNDS` to change the count.

@@ -70,6 +70,35 @@ fn random_entries(rng: &mut Rng, kind: Kind, alphabet: &[u8], target: usize) -> 
     owned
 }
 
+#[test]
+#[ignore = "seeded page and slot mutations for the endurance kit"]
+fn seeded_pages() {
+    let mut rng = crate::campaign::Rng::from_env();
+    let mut accepted = 0;
+    for _ in 0..100 {
+        let kind = if rng.below(2) == 0 {
+            Kind::Leaf
+        } else {
+            Kind::Branch
+        };
+        let target = rng.below(200);
+        let owned = random_entries(&mut Rng(rng.next().max(1)), kind, b"\0\xffabcdef", target);
+        let page = Page::pack(kind, &entries(&owned)).unwrap();
+        assert!(check_canonical(*page.bytes()));
+        for i in 0..128 {
+            let mut raw = *page.bytes();
+            let size = match i % 4 {
+                0 => HEADER + SLOT * page.len(),
+                1 => SIZE,
+                _ => page.used(),
+            };
+            rng.mutate(&mut raw[..size]);
+            accepted += usize::from(check_canonical(raw));
+        }
+    }
+    eprintln!("{accepted} of 12800 mutated page images were canonical");
+}
+
 fn sample_pages() -> Vec<Page> {
     let mut pages = vec![
         Page::pack(Kind::Leaf, &[]).unwrap(),

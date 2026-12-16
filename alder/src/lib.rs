@@ -6,6 +6,8 @@
 
 mod backup;
 mod budget;
+#[cfg(test)]
+mod campaign;
 mod commit;
 mod device;
 mod engine;
