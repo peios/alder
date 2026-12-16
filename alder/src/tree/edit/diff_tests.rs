@@ -245,7 +245,7 @@ fn ref_parents(edges: Vec<Child>, remaining: &mut usize) -> Result<Vec<Child>> {
     while i < edges.len() {
         let n = group_len(&entries[i..]);
         let group = &edges[i..i + n];
-        let mut memory = size_of::<Node>() + 16;
+        let mut memory = size_of::<Node>() + 16 + Branch::overhead(n);
         let mut shared = 0;
         let mut dirty = 1;
         for c in group {
@@ -262,7 +262,7 @@ fn ref_parents(edges: Vec<Child>, remaining: &mut usize) -> Result<Vec<Child>> {
                 .max()
                 .unwrap_or_default()
                 .saturating_add(1),
-            kind: NodeKind::Branch(group.into()),
+            kind: NodeKind::Branch(Branch::new(group.to_vec())),
             memory,
             dirty,
         };

@@ -6,6 +6,7 @@
 //! a minimum rebuilds the affected ancestors, so splits and deletes never leave
 //! stale lower bounds behind. Branches use shared keys in memory.
 mod blob;
+mod branch;
 #[cfg(test)]
 mod costs;
 mod edit;
@@ -21,6 +22,7 @@ use crate::pager::{Cached, Pager};
 use crate::range::Interval;
 use crate::{Error, Result};
 use blob::Blob;
+use branch::Branch;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -53,7 +55,7 @@ struct Node {
 
 enum NodeKind {
     Leaf(Box<Leaf>),
-    Branch(Box<[Child]>),
+    Branch(Branch),
 }
 
 struct Leaf {
@@ -123,7 +125,7 @@ impl<'a> Frame<'a> {
         }
     }
 
-    fn branch(&self) -> &'a [Child] {
+    fn branch(&self) -> &'a Branch {
         match self {
             Self::Resident(Node {
                 kind: NodeKind::Branch(c),
@@ -146,10 +148,7 @@ impl<'a> Frame<'a> {
                 Ok(i) => i,
                 Err(i) => i.saturating_sub(1),
             },
-            _ => self
-                .branch()
-                .partition_point(|edge| edge.minimum.as_ref() <= key)
-                .saturating_sub(1),
+            _ => self.branch().route(key),
         }
     }
 
@@ -176,7 +175,7 @@ impl<'a> Frame<'a> {
                     })
                 })
                 .collect(),
-            _ => Ok(self.branch().to_vec()),
+            _ => Ok(self.branch().iter().cloned().collect()),
         }
     }
 }

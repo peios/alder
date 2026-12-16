@@ -2,7 +2,8 @@
 //! transaction map. Each affected leaf is merged with its whole sub-batch.
 use super::blob::{self, Blob, DESCRIPTOR};
 use super::{
-    Child, Frame, INLINE_LIMIT, Leaf, LeafView, Link, MAX_DEPTH, Node, NodeKind, SEGMENT, Tree,
+    Branch, Child, Frame, INLINE_LIMIT, Leaf, LeafView, Link, MAX_DEPTH, Node, NodeKind, SEGMENT,
+    Tree,
 };
 use crate::format::{Block, Bytes, Changes, INTERNAL_KEY, MAX_VALUE};
 use crate::page::{Kind, Page, SplitEntry};
@@ -260,12 +261,14 @@ impl Patch<'_> {
         if frame.count() == 0 {
             return Err(Error::Corrupt("empty branch"));
         }
-        let mut out = Vec::with_capacity(frame.count());
+        let mut branch = match frame {
+            Frame::Resident(_) => Some(frame.branch().clone()),
+            Frame::Fetched(_) => None,
+        };
+        let mut out = Vec::with_capacity(if branch.is_none() { frame.count() } else { 0 });
         let mut cursor = 0;
-        let mut same_shape = true;
         while !edits.is_empty() {
             let index = frame.route(edits[0].0);
-            frame.copy_edges(cursor..index, &mut out)?;
             let n = if index + 1 == frame.count() {
                 edits.len()
             } else {
@@ -281,20 +284,33 @@ impl Patch<'_> {
                     self.rewrite(&frame.child(index)?, None, &edits[..n], depth + 1)?
                 }
             };
-            same_shape &= matches!(&replacement, Rewritten::One(child) if frame.same_edge(index,&child.minimum));
-            replacement.extend_into(&mut out);
+            match (&mut branch, replacement) {
+                (Some(saved), Rewritten::One(child))
+                    if Arc::ptr_eq(&saved[index].minimum, &child.minimum)
+                        || saved[index].minimum == child.minimum =>
+                {
+                    saved.replace(index, child.target);
+                }
+                (_, replacement) => {
+                    // First shape change materialises the already edited
+                    // prefix. Later changes stream into the same vector.
+                    if let Some(saved) = branch.take() {
+                        out.reserve(frame.count());
+                        out.extend(saved.iter().take(index).cloned());
+                    } else {
+                        frame.copy_edges(cursor..index, &mut out)?;
+                    }
+                    replacement.extend_into(&mut out);
+                }
+            }
             edits = &edits[n..];
             cursor = index + 1;
         }
-        frame.copy_edges(cursor..frame.count(), &mut out)?;
-        if same_shape {
-            Ok(Rewritten::One(build_single_branch(
-                out,
-                &mut self.remaining,
-            )?))
-        } else {
-            parents(out, &mut self.remaining)
+        if let Some(saved) = branch {
+            return Ok(Rewritten::One(finish_branch(saved, &mut self.remaining)?));
         }
+        frame.copy_edges(cursor..frame.count(), &mut out)?;
+        parents(out, &mut self.remaining)
     }
 
     fn merge_source<'a>(
@@ -630,19 +646,9 @@ impl Frame<'_> {
         }
     }
 
-    fn same_edge(&self, i: usize, key: &Bytes) -> bool {
-        match self {
-            Self::Resident(_) => {
-                let old = &self.branch()[i].minimum;
-                Arc::ptr_eq(old, key) || old == key
-            }
-            Self::Fetched(page) => page.compare(i, key).is_eq(),
-        }
-    }
-
     fn copy_edges(&self, range: std::ops::Range<usize>, out: &mut Vec<Child>) -> Result<()> {
         match self {
-            Self::Resident(_) => out.extend_from_slice(&self.branch()[range]),
+            Self::Resident(_) => out.extend(range.map(|i| self.branch()[i].clone())),
             Self::Fetched(page) => {
                 for i in range {
                     let (head, tail) = page.key_parts(i);
@@ -704,26 +710,10 @@ fn charge(remaining: &mut usize, n: usize) -> Result<()> {
     Ok(())
 }
 
-fn build_single_branch(edges: Vec<Child>, remaining: &mut usize) -> Result<Child> {
-    let mut memory = size_of::<Node>() + 16;
-    let mut shared = 0;
-    let mut dirty = 1;
-    let mut height = 0u8;
-    for c in &edges {
-        let (count, heap) = c.target.cost();
-        dirty += count;
-        shared += heap;
-        memory += size_of::<Child>() + 16 + c.minimum.len() + heap;
-        height = height.max(c.target.height());
-    }
-    charge(remaining, memory - shared)?;
+fn finish_branch(edges: Branch, remaining: &mut usize) -> Result<Child> {
     let minimum = edges[0].minimum.clone();
-    let node = Node {
-        height: height.saturating_add(1),
-        kind: NodeKind::Branch(edges.into_boxed_slice()),
-        memory,
-        dirty,
-    };
+    let (node, local) = edges.finish();
+    charge(remaining, local)?;
     Ok(Child {
         minimum,
         target: Link::Dirty(Arc::new(node)),
@@ -746,7 +736,10 @@ fn parents(edges: Vec<Child>, remaining: &mut usize) -> Result<Rewritten> {
         .collect();
     if Page::fits_split(&entries) {
         drop(entries);
-        return Ok(Rewritten::One(build_single_branch(edges, remaining)?));
+        return Ok(Rewritten::One(finish_branch(
+            Branch::new(edges),
+            remaining,
+        )?));
     }
     let mut groups = Vec::new();
     let mut i = 0;
@@ -760,7 +753,7 @@ fn parents(edges: Vec<Child>, remaining: &mut usize) -> Result<Rewritten> {
     let mut iter = edges.into_iter();
     for n in groups {
         let group: Vec<Child> = iter.by_ref().take(n).collect();
-        result.push(build_single_branch(group, remaining)?);
+        result.push(finish_branch(Branch::new(group), remaining)?);
     }
     Ok(Rewritten::Many(result))
 }

@@ -219,6 +219,84 @@ fn roll(x: &mut u64) -> u64 {
 }
 
 #[test]
+fn branch_routes_match_full_separators_after_run_replacement() {
+    fn target(slot: u64) -> Link {
+        Link::Disk(Block {
+            slot,
+            height: 1,
+            digest: [0; 16],
+        })
+    }
+    let mut seed = 47;
+    for prefix in [0, 1, 3, 4, 16, 24, 500] {
+        for count in [1, 2, 7, 8, 9, 15, 16, 17, 33, 100, 143] {
+            let base = vec![0x80; prefix];
+            // Include equal padded heads, a long cross-run tie and a
+            // mixture of minima shorter than, at and beyond four bytes.
+            let key = |seed: &mut u64| {
+                let mut key = base.clone();
+                let r = roll(seed);
+                match (r >> 32) % 5 {
+                    0 => key.extend([0; 6]),
+                    1 => key.extend([0xff; 4]),
+                    _ => (),
+                }
+                let len = (r >> 43) as usize % 12;
+                for _ in 0..len {
+                    key.push(match (roll(seed) >> 32) as u8 {
+                        0..=95 => 0,
+                        96..=191 => 0xff,
+                        b => b,
+                    });
+                }
+                key
+            };
+            let mut values = BTreeSet::from([base.clone()]);
+            while values.len() < count {
+                values.insert(key(&mut seed));
+            }
+            let keys: Vec<_> = values.into_iter().collect();
+            let branch = Branch::new(
+                keys.iter()
+                    .enumerate()
+                    .map(|(i, k)| Child {
+                        minimum: k.as_slice().into(),
+                        target: target(i as u64 + 2),
+                    })
+                    .collect(),
+            );
+            let mut next = branch.clone();
+            for i in (0..count).step_by(3) {
+                next.replace(i, target(i as u64 + 999));
+            }
+            for (i, k) in keys.iter().enumerate() {
+                assert_eq!(branch.route(k), i);
+                assert_eq!(next.route(k), i);
+                let Link::Disk(old) = branch[i].target else {
+                    unreachable!()
+                };
+                let Link::Disk(new) = next[i].target else {
+                    unreachable!()
+                };
+                assert_eq!(old.slot, i as u64 + 2);
+                assert_eq!(new.slot, i as u64 + if i % 3 == 0 { 999 } else { 2 });
+            }
+            for _ in 0..500 {
+                let mut probe = key(&mut seed);
+                match roll(&mut seed) >> 61 {
+                    0 => probe.truncate(roll(&mut seed) as usize % (probe.len() + 1)),
+                    1 if !probe.is_empty() => probe[0] ^= 1,
+                    _ => (),
+                }
+                let expected = keys.partition_point(|k| k <= &probe).saturating_sub(1);
+                assert_eq!(branch.route(&probe), expected);
+                assert_eq!(next.route(&probe), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn ordered_oracle_across_splits_reloads_and_deletes() {
     let mut db = Trial::new();
     let mut seed = 42;

@@ -1,7 +1,7 @@
 //! Seal only dirty pages, bottom up. An existing pointer is reused verbatim.
 //! Restart checks the entire graph before permitting any allocation.
 use super::blob::{self, Blob, DESCRIPTOR};
-use super::{Child, INLINE_LIMIT, Leaf, Link, MAX_DEPTH, NodeKind, SEGMENT, Tree};
+use super::{Branch, INLINE_LIMIT, Leaf, Link, MAX_DEPTH, NodeKind, SEGMENT, Tree};
 use crate::format::{Block, INTERNAL_KEY};
 use crate::page::{Kind, Page, SplitEntry};
 use crate::pager::{Pager, Sink};
@@ -50,7 +50,7 @@ impl Link {
             NodeKind::Leaf(leaf) => leaf.seal(sink, depth),
             NodeKind::Branch(edges) => {
                 let mut addresses = Vec::with_capacity(edges.len());
-                for edge in edges {
+                for edge in edges.iter() {
                     addresses.push(edge.target.seal(sink, depth + 1)?.encode());
                 }
                 emit_branch(sink, edges, &addresses)
@@ -64,7 +64,7 @@ impl Link {
 #[inline(never)]
 fn emit_branch(
     sink: &mut impl Sink,
-    edges: &[Child],
+    edges: &Branch,
     pointers: &[[u8; Block::WIDTH]],
 ) -> Result<Block> {
     let items: Vec<_> = edges
