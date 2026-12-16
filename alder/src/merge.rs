@@ -6,12 +6,10 @@
 //!
 //! Each call is stateless and takes nothing from the previous one but the
 //! resume key, so writers may replace the current tree between calls. Without
-//! upper-layer keys ("shadows") in range, one tree scan answers. Otherwise the
-//! tree's keys are read first, bounded like the output, and a capped read
-//! fixes the call's horizon at its last key. Shadows are gathered only up to
-//! that horizon, and a capped gather moves it back to its last shadow. Every
-//! key up to the horizon is then resolved from all three layers together, so a
-//! key is never half covered and nothing past the horizon is consumed.
+//! upper-layer keys ("shadows") in range, one tree scan answers. Otherwise
+//! the publication guard captures a bounded window of shadows for this
+//! exact root. A capped tree read can then narrow the window further.
+//! Neither stage consumes half a key, even on a tie at the boundary.
 use crate::format::{Bytes, Changes};
 use crate::history::History;
 use crate::pager::Pager;
@@ -35,48 +33,91 @@ pub(crate) struct Batch {
 /// A key the upper layers decide, with its visible value or `None` if hidden.
 type Shadow = (Bytes, Option<Bytes>);
 
-/// Read the next chunk of `range` as seen at `history`'s snapshot, if any, with
-/// `own` writes applied on top. Keys and range bounds are full internal keys.
-///
-/// The result holds at most `chunk.rows` rows and stops after the first row
-/// whose cumulative key and value bytes reach `chunk.bytes`. Values are empty
-/// for `keys_only`. One call resolves at most `chunk.rows` shadowed keys and
-/// reads at most `chunk.rows` tree keys, whether or not they are visible, and
-/// loads values only for rows it returns.
-///
-/// The history horizon also bounds work on entries that are still needed
-/// by older views but irrelevant to this one.
-pub(crate) fn batch(
-    tree: &Tree,
-    pager: &Pager,
-    history: Option<(&History, u64)>,
-    own: Option<&Changes>,
-    range: &Interval,
+/// Everything needed from history and the transaction after releasing
+/// the publication lock. Only this call's covered interval can be returned.
+pub(crate) struct Window<'a> {
+    range: &'a Interval,
     chunk: Chunk,
-) -> Result<Batch> {
-    // `BTreeMap::range` panics on inverted bounds, so this check comes first.
-    if chunk.rows == 0 || range.empty() {
-        return Ok(Batch {
-            rows: Vec::new(),
-            resume: None,
-        });
-    }
-    let cut = history.and_then(|(h, s)| h.horizon(s, range, chunk.reverse));
-    let clipped;
-    let range = if let Some(edge) = &cut {
-        clipped = range.through(edge.clone(), chunk.reverse);
-        &clipped
-    } else {
-        range
-    };
-    let mut batch = window(tree, pager, history, own, range, chunk)?;
-    if batch.resume.is_none() {
-        batch.resume = cut;
-    }
-    Ok(batch)
+    cut: Option<Bytes>,
+    shadows: Vec<Shadow>,
 }
 
-fn window(
+pub(crate) fn prepare<'a>(
+    history: Option<(&History, u64)>,
+    own: Option<&Changes>,
+    range: &'a Interval,
+    chunk: Chunk,
+) -> Window<'a> {
+    let mut result = Window {
+        range,
+        chunk,
+        cut: None,
+        shadows: Vec::new(),
+    };
+    if chunk.rows == 0 || range.empty() {
+        return result;
+    }
+    result.cut = history.and_then(|(h, s)| h.horizon(s, range, chunk.reverse));
+    let clipped = result
+        .cut
+        .as_ref()
+        .map(|k| range.through(k.clone(), chunk.reverse));
+    let span = clipped.as_ref().unwrap_or(range);
+    let mine = own.is_some_and(|c| c.range::<[u8], _>(span.bounds()).next().is_some());
+    let old = history.is_some_and(|(h, s)| h.touched(s, span));
+    if mine || old {
+        let (shadows, more) = gather(history, own, span, chunk);
+        if more {
+            result.cut = Some(shadows.last().unwrap().0.clone());
+        }
+        result.shadows = shadows;
+    }
+    result
+}
+
+impl Window<'_> {
+    pub(crate) fn read(self, tree: &Tree, pager: &Pager) -> Result<Batch> {
+        let Self {
+            range,
+            chunk,
+            cut,
+            mut shadows,
+        } = self;
+        let clipped = cut
+            .as_ref()
+            .map(|k| range.through(k.clone(), chunk.reverse));
+        let span = clipped.as_ref().unwrap_or(range);
+        let mut batch = if shadows.is_empty() {
+            values(tree, pager, span, chunk)?
+        } else {
+            // Defer values until we know which keys the overlay replaces.
+            let keys = Chunk {
+                keys_only: true,
+                ..chunk
+            };
+            let mut rows = tree.scan(pager, span, keys)?;
+            let truncated = full(&rows, keys);
+            if truncated {
+                let edge = &rows.last().unwrap().0;
+                let n = shadows.partition_point(|(k, _)| order(k, edge, chunk.reverse).is_le());
+                shadows.truncate(n);
+            }
+            if shadows.is_empty() {
+                // A second scan with values cannot cross the key-only cap.
+                values(tree, pager, span, chunk)?
+            } else {
+                resolve(tree, pager, &mut rows, &shadows, truncated, chunk)?
+            }
+        };
+        if batch.resume.is_none() {
+            batch.resume = cut;
+        }
+        Ok(batch)
+    }
+}
+
+#[cfg(test)]
+fn batch(
     tree: &Tree,
     pager: &Pager,
     history: Option<(&History, u64)>,
@@ -84,42 +125,7 @@ fn window(
     range: &Interval,
     chunk: Chunk,
 ) -> Result<Batch> {
-    let mine = own.is_some_and(|c| c.range::<[u8], _>(range.bounds()).next().is_some());
-    let old = history.is_some_and(|(h, s)| h.touched(s, range));
-    if !mine && !old {
-        // Latest data, or no change in range: the tree answers alone.
-        return values(tree, pager, range, chunk);
-    }
-    // Only keys: a value is loaded once a tree row is known to be visible
-    // and returned, never for one that a shadow replaces.
-    let keys = Chunk {
-        keys_only: true,
-        ..chunk
-    };
-    let mut tree_rows = tree.scan(pager, range, keys)?;
-    let (mut window, mut truncated) = (range.clone(), false);
-    if full(&tree_rows, keys) {
-        // Keys past the last tree row are unknown to this call, so neither
-        // gather nor resolve them.
-        let edge = Bytes::from(tree_rows.last().unwrap().0.as_slice());
-        window = range.through(edge, chunk.reverse);
-        truncated = true;
-    }
-    let (shadows, more) = gather(history, own, &window, chunk);
-    if more {
-        let edge = &shadows.last().unwrap().0;
-        let keep = tree_rows.partition_point(|(k, _)| order(k, edge, chunk.reverse).is_le());
-        tree_rows.truncate(keep);
-        truncated = true;
-    }
-    if shadows.is_empty() {
-        // Nothing loses within the window: read its values in one pass. If
-        // the window ends at a capped key read, the same rows with values
-        // reach the same row count or more bytes, so this read is full too.
-        debug_assert!(!more);
-        return values(tree, pager, &window, chunk);
-    }
-    resolve(tree, pager, &mut tree_rows, &shadows, truncated, chunk)
+    prepare(history, own, range, chunk).read(tree, pager)
 }
 
 /// The tree's rows alone. A read that may have stopped at a cap resumes.

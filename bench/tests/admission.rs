@@ -20,6 +20,39 @@ fn initialized() -> Arc<Readers> {
     slots
 }
 
+// Model a single stripe of Pager's physical read pins. The same stripe
+// must be safe after a wrap back to bank 0. The old checkpoint's slots
+// may be reused once the publisher has drained its bank. A reader never
+// needs to reacquire publication access to finish the I/O.
+#[test]
+fn handing_off_the_root_keeps_its_slots_until_the_last_read_finishes() {
+    use atomic::{AtomicUsize, Ordering::Relaxed};
+    loom::model(|| {
+        let root = Arc::new(RwLock::new(0_usize));
+        let pins = Arc::new([RwLock::new(()), RwLock::new(())]);
+        let retired = Arc::new(AtomicUsize::new(0));
+        let reader = {
+            let root = root.clone();
+            let pins = pins.clone();
+            let retired = retired.clone();
+            thread::spawn(move || {
+                let view = root.read().unwrap();
+                let captured = *view;
+                let pin = pins[captured % 2].read().unwrap();
+                drop(view);
+                assert!(retired.load(Relaxed) <= captured);
+                drop(pin);
+            })
+        };
+        for old in 0..2 {
+            *root.write().unwrap() = old + 1;
+            drop(pins[old % 2].write().unwrap());
+            retired.store(old + 1, Relaxed);
+        }
+        reader.join().unwrap();
+    });
+}
+
 #[test]
 fn shrink_and_private_edit_cannot_both_claim_the_same_credits() {
     loom::model(|| {

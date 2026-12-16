@@ -358,7 +358,7 @@ impl Storage {
         last: u64,
         durable: bool,
         spend: bool,
-    ) -> Result<Tree> {
+    ) -> Result<(Tree, usize)> {
         if self.stopped {
             return Err(Error::Stopped);
         }
@@ -429,7 +429,7 @@ impl Storage {
         self.peak = self.peak.max(live);
         self.retired.extend(plan.retired);
         self.current = plan.tree;
-        Ok(self.current.clone())
+        Ok((self.current.clone(), plan.built))
     }
 
     pub(crate) fn sync(&mut self) -> Result<()> {

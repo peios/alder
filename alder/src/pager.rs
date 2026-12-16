@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
 
 /// Covers a frame, its Arc, clock entry and hash table allocation estimate.
 const FRAME_COST: usize = SIZE + 256;
@@ -61,6 +61,7 @@ thread_local! {
 struct Shard {
     clock: Mutex<Clock>,
     hits: AtomicU64,
+    pins: [RwLock<()>; 2],
 }
 
 #[derive(Default)]
@@ -152,6 +153,30 @@ pub(crate) struct Pager {
 }
 
 impl Pager {
+    /// Pin a physical root while holding publication read access. Stripe
+    /// pins by thread so unrelated readers need not write one cache line.
+    /// A pin spans a single operation. Never reacquire publication access
+    /// while pinned. Only file-backed databases have physical slots.
+    pub(crate) fn pin(&self, bank: usize) -> RwLockReadGuard<'_, ()> {
+        let stripe = STRIPE.with(|i| *i);
+        self.shards[stripe].pins[bank].read().unwrap()
+    }
+
+    /// The publisher has switched banks under exclusive publication
+    /// access, so the old bank cannot gain readers. Wait only for those
+    /// already working on these pages before allowing any slot reuse.
+    pub(crate) fn drain(&self, bank: usize) {
+        for shard in &self.shards {
+            drop(shard.pins[bank].write().unwrap());
+        }
+    }
+
+    /// Called only with maintenance admission closed and publication
+    /// excluded. A read can still be in flight after its lease expired.
+    pub(crate) fn drained(&self, bank: usize) -> bool {
+        self.shards.iter().all(|s| s.pins[bank].try_write().is_ok())
+    }
+
     pub(crate) fn new(file: Option<Arc<dyn Device>>, capacity: usize) -> Self {
         let n = if file.is_some() { SHARDS } else { 0 };
         let pager = Self {

@@ -220,7 +220,12 @@ impl Transaction<Bulk> {
         let mut writer = db.writer.try_lock().map_err(busy)?;
         // Drain physical operations, including any operation spanning
         // expiry. No new registration can succeed while the gate is closed.
-        drop(db.visible.try_write().map_err(busy)?);
+        {
+            let view = db.visible.try_write().map_err(busy)?;
+            if !db.pager.drained(view.bank) {
+                return Err(Error::Busy);
+            }
+        }
         let storage = writer.as_mut().unwrap();
         let work = self.mode.work.as_mut().unwrap();
         let result = storage.finish_private(work, sequence);

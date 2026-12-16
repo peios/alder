@@ -22,6 +22,8 @@ type Edit<'a> = (&'a [u8], Option<&'a Bytes>);
 pub(crate) struct Plan {
     pub(crate) tree: Tree,
     pub(crate) retired: Vec<u64>,
+    /// New allocation charged by this edit, excluding shared subtrees.
+    pub(crate) built: usize,
 }
 
 struct Patch<'a> {
@@ -122,6 +124,7 @@ impl Tree {
             return Ok(Plan {
                 tree: self.clone(),
                 retired: Vec::new(),
+                built: 0,
             });
         }
         let mut patch = Patch {
@@ -157,6 +160,7 @@ impl Tree {
         Ok(Plan {
             tree,
             retired: patch.retired,
+            built: bytes - patch.remaining,
         })
     }
 }

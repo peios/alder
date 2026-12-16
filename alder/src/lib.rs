@@ -26,6 +26,8 @@ mod position;
 mod public_faults;
 mod range;
 mod read;
+#[cfg(test)]
+mod read_progress;
 mod redo;
 #[cfg(test)]
 mod reserve_tests;

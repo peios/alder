@@ -1,6 +1,6 @@
 //! Snapshot registration and the maintenance gate. Registration takes a
-//! publication read guard before reserving a slot. Pruning, expiration
-//! that permits reuse, and a root switch must also exclude in-flight reads.
+//! publication read guard before reserving a slot. This also protects the
+//! handoff of a read to a physical pin and an owned set of history rows.
 mod readers;
 use self::readers::Readers;
 use crate::engine::Inner;

@@ -382,7 +382,7 @@ impl Inner {
             guard = Some(view);
             before
         };
-        let next = if let Some(storage) = disk {
+        let (next, built) = if let Some(storage) = disk {
             storage.commit(
                 &self.pager,
                 &group.changes,
@@ -391,7 +391,7 @@ impl Inner {
                 jobs[0].spend,
             )?
         } else {
-            prepared.expect("memory publication has a prepared tree")
+            (prepared.expect("memory publication has a prepared tree"), 0)
         };
         let mut view = guard.unwrap_or_else(|| self.visible.write().unwrap());
         for job in jobs {
@@ -402,7 +402,14 @@ impl Inner {
         }
         let mut registry = self.registry.lock().unwrap();
         registry.expire();
-        self.install(&mut view, &registry, group, next, ready);
+        let obsolete = self.install(&mut view, &registry, group, next, ready);
+        let prior = view.charge(built);
+        drop(registry);
+        drop(view);
+        drop(obsolete);
+        if let Some(bank) = prior {
+            self.pager.drain(bank);
+        }
         Ok(())
     }
 
@@ -445,14 +452,14 @@ impl Inner {
         g: Group,
         tree: Tree,
         before: Changes,
-    ) {
+    ) -> Option<crate::history::History> {
         let durable = g.level == Durability::Durable;
         let mut newest = reg.newest();
         if self.persistent && !durable {
             newest = newest.max(Some(state.durable));
         }
-        if newest.is_none() {
-            state.history.clear();
+        let obsolete = if newest.is_none() {
+            Some(std::mem::take(&mut state.history))
         } else {
             // Steady traffic can keep a few snapshots open forever,
             // without any single snapshot actually being old. Retire
@@ -467,7 +474,8 @@ impl Inner {
                     .reclaim(oldest, before.len().saturating_mul(2).clamp(16, 256));
             }
             state.history.publish(newest, g.end, before);
-        }
+            None
+        };
         state.tree = tree;
         state.seq = g.end;
         if let Some(catalog) = g.catalog {
@@ -479,6 +487,7 @@ impl Inner {
         }
         self.groups.fetch_add(1, Relaxed);
         self.commits.fetch_add(g.accepted, Relaxed);
+        obsolete
     }
 }
 

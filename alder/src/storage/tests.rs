@@ -63,7 +63,8 @@ impl Trial {
     fn append(&mut self, changes: &Changes, last: u64, durable: bool) -> Result<()> {
         self.tree = self
             .disk
-            .commit(&self.pager, changes, last, durable, false)?;
+            .commit(&self.pager, changes, last, durable, false)?
+            .0;
         Ok(())
     }
 

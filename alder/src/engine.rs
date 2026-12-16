@@ -50,10 +50,12 @@ pub(crate) struct Inner {
     stopped: AtomicBool,
 }
 
-/// Snapshot admission and physical reads share this publication barrier.
+/// Snapshot admission, physical pin acquisition and history share this barrier.
 /// Lock order is writer -> visible -> registry. There are no database locks
 /// across user code. The queue lock is only for electing and handing off.
 pub(crate) struct Published {
+    pub(crate) bank: usize,
+    built: usize,
     pub(crate) budget: crate::MemoryBudget,
     pub(crate) tree: Tree,
     pub(crate) history: History,
@@ -65,6 +67,22 @@ pub(crate) struct Published {
 }
 
 impl Published {
+    /// A stalled I/O can retain an earlier immutable root until its call
+    /// finishes. End a bank after one dirty budget of fresh allocations,
+    /// even during repeated overwrites with no need to checkpoint. Thus
+    /// overlapping roots cannot pin arbitrary amounts of obsolete data.
+    pub(crate) fn charge(&mut self, bytes: usize) -> Option<usize> {
+        self.built = self.built.saturating_add(bytes);
+        (self.built >= self.budget.dirty_bytes).then(|| self.rotate())
+    }
+
+    fn rotate(&mut self) -> usize {
+        self.built = 0;
+        let prior = self.bank;
+        self.bank ^= 1;
+        prior
+    }
+
     pub(crate) fn advance(&mut self) {
         self.durable = self.seq;
         self.stable_catalog = self.catalog.clone();
@@ -98,18 +116,21 @@ impl Inner {
         }
     }
 
-    /// No other publisher can run. The rebind drains readers that might
-    /// still obtain a reference to storage reusable at the next checkpoint.
+    /// Hold the writer position until the prior readers have drained. New
+    /// readers may already use the new physical root during this wait.
     pub(crate) fn checkpoint(&self, storage: &mut Storage) -> Result<()> {
         let next = storage.checkpoint().inspect_err(|_| self.stop())?;
         let mut view = self.visible.write().unwrap();
-        view.tree = next;
+        let old = std::mem::replace(&mut view.tree, next);
+        let prior = view.rotate();
         view.advance();
         let mut registry = self.registry.lock().unwrap();
         registry.expire();
-        if registry.len() == 0 {
-            view.history.clear()
-        }
+        let history = (registry.len() == 0).then(|| std::mem::take(&mut view.history));
+        drop(registry);
+        drop(view);
+        drop((old, history));
+        self.pager.drain(prior);
         Ok(())
     }
 
@@ -197,6 +218,8 @@ impl Database {
         };
         let catalog = Catalog::load(&tree, &pager)?;
         let state = Published {
+            bank: 0,
+            built: 0,
             budget: options.memory_budget(),
             tree,
             history: History::default(),
@@ -287,12 +310,14 @@ impl Database {
         disk.sync().inspect_err(|_| db.stop())?;
         let mut view = db.visible.write().unwrap();
         view.advance();
-        if db.registry.lock().unwrap().len() == 0 {
-            view.history.clear()
-        }
+        let obsolete =
+            (db.registry.lock().unwrap().len() == 0).then(|| std::mem::take(&mut view.history));
+        let sequence = view.seq;
+        drop(view);
+        drop(obsolete);
         Ok(Position {
             database: db.id,
-            sequence: view.seq,
+            sequence,
         })
     }
 

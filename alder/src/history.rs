@@ -93,9 +93,13 @@ impl History {
     /// The value of `key` at snapshot `s`. `None` means the current data
     /// answers; `Some(None)` means the key was absent.
     pub(crate) fn before(&self, s: u64, key: &[u8]) -> Option<Option<&[u8]>> {
+        self.prior(s, key).map(Option::as_deref)
+    }
+
+    pub(crate) fn prior(&self, s: u64, key: &[u8]) -> Option<&Option<Bytes>> {
         let versions = self.keys.get(key)?;
         let i = versions.partition_point(|v| v.0 <= s);
-        versions.get(i).map(|v| v.1.as_deref())
+        versions.get(i).map(|v| &v.1)
     }
 
     /// Whether any group after snapshot `s` wrote a key inside `range`,

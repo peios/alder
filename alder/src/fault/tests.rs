@@ -878,7 +878,8 @@ mod recovered_growth {
             self.tree = self
                 .storage
                 .commit(&self.pager, &changes, sequence, true, false)
-                .unwrap();
+                .unwrap()
+                .0;
         }
 
         fn reserve(&mut self, blocks: (u64, u64)) {

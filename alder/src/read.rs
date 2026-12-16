@@ -152,12 +152,13 @@ impl ReadTransaction {
     }
 
     fn lookup_internal(&self, key: &[u8], out: Option<&mut Vec<u8>>) -> Result<bool> {
-        self.with_tree(|tree, pager, history| {
-            if let Some(old) = history.and_then(|h| h.before(self.seq, key)) {
-                return Ok(copy(old, out));
-            }
-            tree.lookup(pager, key, out)
-        })
+        self.with_tree(
+            |history| history.and_then(|h| h.prior(self.seq, key)).cloned(),
+            |tree, pager, old| match old {
+                Some(value) => Ok(copy(value.as_deref(), out)),
+                None => tree.lookup(pager, key, out),
+            },
+        )
     }
 
     /// Return the first pair in the requested direction, respecting a zero limit.
@@ -201,12 +202,14 @@ impl ReadTransaction {
         self.cursor(journal, Scan::range(position.after()..))
     }
 
-    // Every raw physical read occurs under this guard or the private
-    // maintenance lease. Recheck expiry after acquiring the publication
-    // guard, since acquisition can span expiry and history reclamation.
-    fn with_tree<T>(
+    // Capture a coherent logical view before dropping the publication
+    // guard. Only the physical bank pin spans disk waits. An expiry can
+    // reclaim history, but it cannot reclaim the root or the shadow values
+    // already owned by this call.
+    fn with_tree<P, T>(
         &self,
-        f: impl FnOnce(&Tree, &Pager, Option<&History>) -> Result<T>,
+        prepare: impl FnOnce(Option<&History>) -> P,
+        read: impl FnOnce(&Tree, &Pager, P) -> Result<T>,
     ) -> Result<T> {
         let db = &self.lease.db;
         let on_error = |e: &Error| {
@@ -218,12 +221,19 @@ impl ReadTransaction {
         };
         if let Some(tree) = &self.private {
             self.check()?;
-            return f(tree, &db.pager, None).inspect_err(on_error);
+            return read(tree, &db.pager, prepare(None)).inspect_err(on_error);
         }
         let current = db.visible.read().unwrap();
         self.check()?;
         let history = (current.seq != self.seq).then_some(&current.history);
-        f(&current.tree, &db.pager, history).inspect_err(on_error)
+        let prepared = prepare(history);
+        if !db.persistent {
+            return read(&current.tree, &db.pager, prepared).inspect_err(on_error);
+        }
+        let _pin = db.pager.pin(current.bank);
+        let tree = current.tree.clone();
+        drop(current);
+        read(&tree, &db.pager, prepared).inspect_err(on_error)
     }
 
     pub(crate) fn chunk(&self, range: &Interval, chunk: Chunk) -> Result<Batch> {
@@ -232,16 +242,10 @@ impl ReadTransaction {
             .as_ref()
             .map(|p| &p.changes)
             .filter(|c| !c.is_empty());
-        self.with_tree(|tree, pager, history| {
-            merge::batch(
-                tree,
-                pager,
-                history.map(|h| (h, self.seq)),
-                own,
-                range,
-                chunk,
-            )
-        })
+        self.with_tree(
+            |history| merge::prepare(history.map(|h| (h, self.seq)), own, range, chunk),
+            |tree, pager, window| window.read(tree, pager),
+        )
     }
 }
 

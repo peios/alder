@@ -43,6 +43,7 @@ fn ref_edit_bounded(tree: &Tree, src: &Pager, edits: &Changes, bytes: usize) -> 
         return Ok(Plan {
             tree: tree.clone(),
             retired: Vec::new(),
+            built: 0,
         });
     }
     let mut patch = RefPatch {
@@ -67,6 +68,7 @@ fn ref_edit_bounded(tree: &Tree, src: &Pager, edits: &Changes, bytes: usize) -> 
     Ok(Plan {
         tree: Tree { root },
         retired: patch.retired,
+        built: bytes - patch.remaining,
     })
 }
 

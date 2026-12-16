@@ -1,0 +1,586 @@
+//! Read progress while storage is slow (UND-41, audit F2 and F3).
+//!
+//! A test device holds one chosen reader inside a real data-block read. While it is held,
+//! unrelated work must finish, racing commits must not change what the held reader returns,
+//! and checkpoints may reuse the blocks it was reading. Everything else uses the public API.
+//!
+//! Waits are bounded: the main thread touches the database only through helper threads and
+//! channels while a reader is held, and the hold is released on drop, so a failure ends in a
+//! message rather than a hang. Elapsed time is never asserted.
+
+use crate::device::{Device, FileId};
+use crate::fault::{FaultDevice, Image};
+use crate::{
+    Database, Durability::Volatile, Error, Options, Receipt, Result, Row, Scan, Store,
+    WriteTransaction,
+};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::{Scope, scope, sleep};
+use std::time::{Duration, Instant};
+
+/// How long work that must not depend on the held reader may take.
+const SAFETY: Duration = Duration::from_secs(5);
+/// Last resort inside the device, in case a test loses its release handle.
+const BACKSTOP: Duration = Duration::from_secs(30);
+/// Quiet period after which the checkpoint churn is assumed to wait for the reader.
+const STALL: Duration = Duration::from_millis(300);
+const ROWS: u32 = 2000;
+const CACHE: usize = 8 << 20;
+const BIG: &[u8] = b"key001500~big";
+
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+type Edits = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+
+thread_local! {
+    /// Number of further data reads this thread may make before it is held.
+    static ARM: Cell<Option<usize>> = const { Cell::new(None) };
+    /// Data reads made by this thread.
+    static SEEN: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Holds an armed thread at a data read until released, before the bytes are read,
+/// so a released reader sees whatever the block holds by then.
+struct Trap {
+    inner: FaultDevice,
+    entered: Mutex<Option<Sender<u64>>>,
+    release: Mutex<Option<Receiver<()>>>,
+    held: Mutex<Option<u64>>,
+    /// A data write overlapped the held block while it was held. Coverage only.
+    overwritten: AtomicBool,
+}
+
+impl Trap {
+    /// One hold: a receiver for the held offset and the release handle (drop to release).
+    fn episode(&self) -> (Receiver<u64>, Sender<()>) {
+        let ((etx, erx), (rtx, rrx)) = (channel(), channel());
+        *self.entered.lock().unwrap() = Some(etx);
+        *self.release.lock().unwrap() = Some(rrx);
+        (erx, rtx)
+    }
+    fn hold(&self, at: u64) {
+        *self.held.lock().unwrap() = Some(at);
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(at);
+        }
+        if let Some(rx) = self.release.lock().unwrap().take() {
+            let _ = rx.recv_timeout(BACKSTOP);
+        }
+        *self.held.lock().unwrap() = None;
+    }
+}
+
+impl Device for Trap {
+    fn len(&self, f: FileId) -> io::Result<u64> {
+        self.inner.len(f)
+    }
+    fn read(&self, f: FileId, o: u64, b: &mut [u8]) -> io::Result<()> {
+        if f == FileId::Data {
+            SEEN.set(SEEN.get() + 1);
+            match ARM.get() {
+                Some(0) => {
+                    ARM.set(None);
+                    self.hold(o)
+                }
+                Some(n) => ARM.set(Some(n - 1)),
+                None => (),
+            }
+        }
+        self.inner.read(f, o, b)
+    }
+    fn write(&self, f: FileId, o: u64, b: &[u8]) -> io::Result<()> {
+        let held = *self.held.lock().unwrap();
+        if f == FileId::Data && held.is_some_and(|h| h < o + b.len() as u64 && o < h + 4096) {
+            self.overwritten.store(true, Relaxed);
+        }
+        self.inner.write(f, o, b)
+    }
+    fn grow(&self, f: FileId, m: u64) -> io::Result<()> {
+        self.inner.grow(f, m)
+    }
+    fn recover_length(&self, f: FileId, t: u64) -> io::Result<()> {
+        self.inner.recover_length(f, t)
+    }
+    fn sync(&self, f: FileId) -> io::Result<()> {
+        self.inner.sync(f)
+    }
+}
+
+fn key(i: u32) -> Vec<u8> {
+    format!("key{i:06}").into_bytes()
+}
+fn val(i: u32, generation: u32) -> Vec<u8> {
+    let mut v = format!("{generation}/{i}/").into_bytes();
+    v.resize(100, b'.');
+    v
+}
+/// About six overflow blocks.
+fn big(generation: u8) -> Vec<u8> {
+    (0..24_000u32).map(|i| i as u8 ^ generation).collect()
+}
+fn put(k: Vec<u8>, v: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
+    (k, Some(v))
+}
+
+/// A checkpointed store of `ROWS` small rows and one overflow value.
+fn fixture(options: Options) -> (Database, Arc<Trap>, Store, Model) {
+    let dev = Arc::new(Trap {
+        inner: FaultDevice::new(Image::empty()),
+        entered: Mutex::default(),
+        release: Mutex::default(),
+        held: Mutex::default(),
+        overwritten: AtomicBool::new(false),
+    });
+    let db = Database::from_device(options, Some((dev.clone() as Arc<dyn Device>, true))).unwrap();
+    let mut model = Model::new();
+    let mut tx = db.write().unwrap();
+    let s = tx.create_store("s").unwrap();
+    let mut seed: Edits = (0..ROWS).map(|i| put(key(i), val(i, 0))).collect();
+    seed.push(put(BIG.to_vec(), big(0)));
+    stage(&mut tx, &s, &seed).unwrap();
+    tx.commit().unwrap();
+    update(&mut model, &seed);
+    db.checkpoint().unwrap();
+    (db, dev, s, model)
+}
+fn cached() -> Options {
+    Options {
+        cache_bytes: CACHE,
+        ..Options::default()
+    }
+}
+
+/// Evicts every clean page, then warms only the path to an unrelated key.
+fn cold(db: &Database, s: &Store) {
+    db.resize_cache(0);
+    db.resize_cache(CACHE);
+    db.read().unwrap().get(s, key(1900)).unwrap();
+}
+
+fn stage(tx: &mut WriteTransaction, s: &Store, edits: &Edits) -> Result<()> {
+    for (k, v) in edits {
+        match v {
+            Some(v) => tx.put(s, k, v)?,
+            None => tx.remove(s, k)?,
+        }
+    }
+    Ok(())
+}
+fn commit(db: &Database, s: &Store, edits: &Edits) -> Result<Receipt> {
+    let mut tx = db.write()?;
+    stage(&mut tx, s, edits)?;
+    tx.commit_with(Volatile)
+}
+fn update(model: &mut Model, edits: &Edits) {
+    for (k, v) in edits {
+        match v {
+            Some(v) => model.insert(k.clone(), v.clone()),
+            None => model.remove(k),
+        };
+    }
+}
+
+/// Runs `f` on a scoped thread and returns a receiver for its result.
+fn bg<'s, T: Send + 's>(sc: &'s Scope<'s, '_>, f: impl FnOnce() -> T + Send + 's) -> Receiver<T> {
+    let (tx, rx) = channel();
+    sc.spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx
+}
+fn within<T>(rx: &Receiver<T>, wait: Duration, what: &str) -> std::result::Result<T, String> {
+    rx.recv_timeout(wait)
+        .map_err(|_| format!("{what} did not finish within {wait:?}"))
+}
+
+#[test]
+fn unrelated_work_completes_while_a_read_waits_for_storage() {
+    let (db, dev, s, _) = fixture(cached());
+    let view = db.read().unwrap();
+    cold(&db, &s);
+    let (db, s, dev) = (&db, &s, &dev);
+    scope(|sc| {
+        let (entered, release) = dev.episode();
+        let reader = bg(sc, move || {
+            ARM.set(Some(0));
+            view.get(s, key(1200))
+        });
+        let held = within(&entered, SAFETY, "the reader's data read");
+        let edit = vec![put(key(10), val(10, 1))];
+        let wrote = bg(sc, move || commit(db, s, &edit));
+        let read = bg(sc, move || {
+            SEEN.set(0);
+            let got = db.read().and_then(|v| v.get(s, key(1900)));
+            (got, SEEN.get())
+        });
+        let wrote = within(&wrote, SAFETY, "a volatile unrelated commit");
+        let read = within(&read, SAFETY, "a resident unrelated read");
+        drop(release);
+        let got = within(&reader, SAFETY, "the released reader").unwrap();
+        held.unwrap();
+        wrote.unwrap().unwrap();
+        let (read, reads) = read.unwrap();
+        assert_eq!(read.unwrap(), Some(val(1900, 0)));
+        assert_eq!(reads, 0, "the unrelated read was not resident");
+        assert_eq!(got.unwrap(), Some(val(1200, 0)));
+    });
+    assert!(!db.stats().stopped);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    Point,
+    Overflow,
+    Scan,
+}
+/// `Io` holds inside a data read. `BeforeRead` holds the same reader before it starts: a
+/// control that runs the same race and assertions without depending on read progress.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hold {
+    Io,
+    BeforeRead,
+}
+
+struct Plan {
+    /// Committed after the reader's snapshot and checkpointed, so the read meets history.
+    history: Edits,
+    /// The reader's own uncommitted edits.
+    pending: Edits,
+    /// Two commits made while the reader is held.
+    race: [Edits; 2],
+    range: (Vec<u8>, Vec<u8>),
+}
+
+fn plan(shape: Shape) -> Plan {
+    let run = |a: u32, b: u32, step: usize, g: u32| -> Edits {
+        (a..b)
+            .step_by(step)
+            .map(|i| put(key(i), val(i, g)))
+            .collect()
+    };
+    let tag = |i: u32, t: &str| [key(i), t.as_bytes().to_vec()].concat();
+    match shape {
+        Shape::Point => Plan {
+            history: vec![put(key(1199), val(1199, 1)), (key(1201), None)],
+            pending: vec![put(key(1202), val(1202, 9))],
+            race: [
+                vec![put(key(1200), val(1200, 2)), (key(1198), None)],
+                run(1200, 1201, 1, 3),
+            ],
+            range: (key(1200), key(1201)),
+        },
+        Shape::Overflow => Plan {
+            history: vec![put(key(1499), val(1499, 1))],
+            pending: vec![put(key(1501), val(1501, 9))],
+            race: [vec![put(BIG.to_vec(), big(2))], vec![(BIG.to_vec(), None)]],
+            range: (BIG.to_vec(), key(1501)),
+        },
+        Shape::Scan => Plan {
+            history: [
+                run(100, 700, 50, 1),
+                vec![(key(450), None), put(tag(300, "h"), val(300, 1))],
+            ]
+            .concat(),
+            pending: vec![
+                put(key(150), val(150, 9)),
+                (key(160), None),
+                put(tag(500, "p"), val(500, 9)),
+            ],
+            race: [
+                [
+                    run(100, 700, 37, 2),
+                    vec![(key(333), None), put(tag(600, "r"), val(600, 2))],
+                ]
+                .concat(),
+                [
+                    run(101, 700, 23, 3),
+                    vec![(key(650), None), (tag(300, "h"), None)],
+                ]
+                .concat(),
+            ],
+            range: (key(100), key(700)),
+        },
+    }
+}
+
+fn snapshot_survives_racing_commits(shape: Shape, hold: Hold) {
+    let (db, dev, s, mut model) = fixture(cached());
+    let plan = plan(shape);
+    let mut t = db.write().unwrap();
+    stage(&mut t, &s, &plan.pending).unwrap();
+    let mut expected = model.clone();
+    update(&mut expected, &plan.pending);
+    let expected: Vec<Row> = expected
+        .range(plan.range.0.clone()..plan.range.1.clone())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    commit(&db, &s, &plan.history).unwrap();
+    update(&mut model, &plan.history);
+    db.checkpoint().unwrap();
+    let range = Scan::range(plan.range.0.clone()..plan.range.1.clone());
+    // Hold the overflow read late in its chain, wherever the chain lies.
+    let skip = match shape {
+        Shape::Overflow => {
+            cold(&db, &s);
+            SEEN.set(0);
+            t.get(&s, BIG).unwrap();
+            SEEN.get()
+                .checked_sub(2)
+                .expect("a cold overflow read reads several blocks")
+        }
+        _ => 0,
+    };
+    cold(&db, &s);
+    let (db, s, dev, plan, scan) = (&db, &s, &dev, &plan, &range);
+    let (t, receipts) = scope(|sc| {
+        let (entered, release) = dev.episode();
+        let reader = bg(sc, move || {
+            let read = |t: &crate::WriteTransaction| -> Result<Vec<Row>> {
+                let mut cursor = t.cursor(s, scan.clone())?;
+                let mut rows: Vec<Row> = cursor.by_ref().take(128).collect::<Result<_>>()?;
+                if hold == Hold::Io {
+                    ARM.set(Some(skip));
+                }
+                rows.extend(cursor.collect::<Result<Vec<_>>>()?);
+                Ok(rows)
+            };
+            let got = match (hold, shape) {
+                (Hold::BeforeRead, _) => {
+                    dev.hold(u64::MAX);
+                    read(&t)
+                }
+                (Hold::Io, Shape::Scan) => read(&t),
+                (Hold::Io, _) => {
+                    ARM.set(Some(skip));
+                    t.get(s, &plan.range.0)
+                        .map(|v| v.map(|v| (plan.range.0.clone(), v)).into_iter().collect())
+                }
+            };
+            (t, got)
+        });
+        let held = within(&entered, SAFETY, "the reader's hold");
+        let race = bg(sc, move || {
+            plan.race
+                .iter()
+                .map(|e| commit(db, s, e))
+                .collect::<Result<Vec<_>>>()
+        });
+        let race = within(&race, SAFETY, "commits racing the held reader");
+        drop(release);
+        let (t, got) = within(&reader, SAFETY, "the released reader").unwrap();
+        held.unwrap();
+        assert_eq!(
+            got.unwrap(),
+            expected,
+            "{shape:?} {hold:?}: the held reader left its snapshot"
+        );
+        (t, race.unwrap().unwrap())
+    });
+    assert!(
+        receipts[0].sequence() > t.sequence() && receipts[1].sequence() > receipts[0].sequence()
+    );
+    for e in &plan.race {
+        update(&mut model, e);
+    }
+    assert_eq!(
+        t.scan(s, range).unwrap(),
+        expected,
+        "{shape:?}: a second look moved"
+    );
+    for (k, v) in &plan.pending {
+        assert_eq!(&t.get(s, k).unwrap(), v);
+    }
+    let err = t.commit().unwrap_err();
+    assert!(
+        err.is_conflict(),
+        "{shape:?}: the reader's commit gave {err:?}"
+    );
+    let now: Model = db
+        .read()
+        .unwrap()
+        .scan(s, Scan::all())
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert!(
+        now == model,
+        "{shape:?}: contents after the race differ from the model"
+    );
+    db.verify().unwrap();
+    assert!(!db.stats().stopped);
+}
+
+#[test]
+fn held_point_read_keeps_its_snapshot() {
+    snapshot_survives_racing_commits(Shape::Point, Hold::Io);
+}
+#[test]
+fn held_overflow_read_keeps_its_snapshot() {
+    snapshot_survives_racing_commits(Shape::Overflow, Hold::Io);
+}
+#[test]
+fn held_chunked_scan_keeps_its_snapshot() {
+    snapshot_survives_racing_commits(Shape::Scan, Hold::Io);
+}
+#[test]
+fn race_control_holds_before_the_read() {
+    for shape in [Shape::Point, Shape::Overflow, Shape::Scan] {
+        snapshot_survives_racing_commits(shape, Hold::BeforeRead);
+    }
+}
+
+/// Checkpoints while a reader is held may retire and reuse the block it is reading, or may
+/// wait for it. Either way the reader returns its snapshot and nothing reports corruption.
+#[test]
+fn checkpoints_may_reuse_blocks_under_a_held_reader() {
+    const ROUNDS: u32 = 40;
+    let (db, dev, s, mut model) = fixture(cached());
+    let snapshot = model.clone();
+    let view = db.read().unwrap();
+    cold(&db, &s);
+    let round = |g: u32| -> Edits {
+        let mut e: Edits = (1150..1250).map(|i| put(key(i), val(i, g))).collect();
+        e.push(put(BIG.to_vec(), big(g as u8)));
+        e
+    };
+    let (db, s, dev) = (&db, &s, &dev);
+    let (view, during) = scope(|sc| {
+        let (entered, release) = dev.episode();
+        let reader = bg(sc, move || {
+            ARM.set(Some(0));
+            let got = view.get(s, key(1200));
+            (view, got)
+        });
+        let held = within(&entered, SAFETY, "the reader's data read");
+        let (tx, progress) = channel();
+        let round = &round;
+        let churn = sc.spawn(move || -> Result<()> {
+            for g in 1..=ROUNDS {
+                commit(db, s, &round(g))?;
+                let _ = tx.send(false);
+                db.checkpoint()?;
+                let _ = tx.send(true);
+            }
+            Ok(())
+        });
+        let first = within(&progress, SAFETY, "the first commit under a held reader");
+        let mut checkpoints = 0;
+        while checkpoints < ROUNDS {
+            match progress.recv_timeout(STALL) {
+                Ok(done) => checkpoints += u32::from(done),
+                Err(_) => break,
+            }
+        }
+        let overwritten = dev.overwritten.load(Relaxed);
+        drop(release);
+        let (view, got) = within(&reader, SAFETY, "the released reader").unwrap();
+        churn.join().unwrap().unwrap();
+        held.unwrap();
+        first.unwrap();
+        assert_eq!(
+            got.unwrap(),
+            Some(val(1200, 0)),
+            "the held reader did not return its snapshot"
+        );
+        (view, (checkpoints, overwritten))
+    });
+    eprintln!(
+        "checkpoints while held: {}, held block overwritten: {}",
+        during.0, during.1
+    );
+    let seen: Model = view.scan(s, Scan::all()).unwrap().into_iter().collect();
+    assert!(
+        seen == snapshot,
+        "the old snapshot changed after {ROUNDS} checkpoints"
+    );
+    drop(view);
+    update(&mut model, &round(ROUNDS));
+    let now: Model = db
+        .read()
+        .unwrap()
+        .scan(s, Scan::all())
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert!(now == model);
+    db.verify().unwrap();
+    assert!(!db.stats().stopped);
+}
+
+/// A view that expires while its read waits for storage either returns its snapshot or
+/// reports expiry, even after history it needed has been reclaimed.
+#[test]
+fn expiry_during_a_held_read_never_returns_newer_data() {
+    // A slow host can expire the view before its read reaches storage: retry longer.
+    for secs in [1, 2, 4] {
+        if expire_while_held(Duration::from_secs(secs)) {
+            return;
+        }
+    }
+    panic!("the view always expired before its read reached storage");
+}
+
+/// False if the view expired before the read was held.
+fn expire_while_held(lifetime: Duration) -> bool {
+    let options = Options {
+        view_lifetime: Some(lifetime),
+        ..cached()
+    };
+    let (db, dev, s, _) = fixture(options);
+    let view = db.read().unwrap();
+    let deadline = Instant::now() + lifetime;
+    cold(&db, &s);
+    let (db, s, dev) = (&db, &s, &dev);
+    let Some((view, got)) = scope(|sc| {
+        let (entered, release) = dev.episode();
+        let reader = bg(sc, move || {
+            ARM.set(Some(0));
+            let got = view.get(s, key(1200));
+            (view, got)
+        });
+        if entered.recv_timeout(SAFETY).is_err() {
+            let (_, got) = within(&reader, SAFETY, "an early expiry").unwrap();
+            assert!(matches!(got, Err(Error::Expired)), "never held: {got:?}");
+            return None;
+        }
+        let edit = vec![put(key(1200), val(1200, 5))];
+        let wrote = within(
+            &bg(sc, move || commit(db, s, &edit)),
+            SAFETY,
+            "a commit under a held reader",
+        );
+        sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(20));
+        let trimmed = within(
+            &bg(sc, move || db.trim(CACHE)),
+            SAFETY,
+            "history reclamation",
+        );
+        drop(release);
+        let out = within(&reader, SAFETY, "the released reader").unwrap();
+        wrote.unwrap().unwrap();
+        trimmed.unwrap().unwrap();
+        Some(out)
+    }) else {
+        return false;
+    };
+    match &got {
+        Ok(v) => assert_eq!(
+            v,
+            &Some(val(1200, 0)),
+            "an expired read returned newer data"
+        ),
+        Err(e) => assert!(matches!(e, Error::Expired), "{e:?}"),
+    }
+    eprintln!("expiry spanning a held read: Expired = {}", got.is_err());
+    assert!(matches!(view.get(s, key(1)), Err(Error::Expired)));
+    assert!(!db.stats().stopped);
+    assert_eq!(
+        db.read().unwrap().get(s, key(1200)).unwrap(),
+        Some(val(1200, 5))
+    );
+    true
+}
