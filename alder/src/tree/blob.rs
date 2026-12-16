@@ -28,6 +28,10 @@ impl Blob {
         raw
     }
 
+    pub(super) fn len(self) -> usize {
+        self.len
+    }
+
     pub(super) fn read(self, src: &Pager, out: &mut Vec<u8>) -> Result<()> {
         out.reserve(self.len);
         if self.len <= PAYLOAD {
@@ -42,6 +46,26 @@ impl Blob {
 
     pub(super) fn visit(self, src: &Pager, visit: impl FnMut(Block) -> Result<()>) -> Result<()> {
         self.walk(src, visit, |_| {})
+    }
+
+    pub(super) fn visit_read(
+        self,
+        src: &Pager,
+        visit: impl FnMut(Block) -> Result<()>,
+    ) -> Result<Bytes> {
+        if self.len <= PAYLOAD {
+            let mut single = None;
+            self.walk(src, visit, |bytes| single = Some(Bytes::from(bytes)))?;
+            return Ok(single.expect("blob has non-zero length"));
+        }
+        let mut out = Vec::new();
+        self.walk(src, visit, |bytes| {
+            if out.is_empty() {
+                out.reserve_exact(self.len);
+            }
+            out.extend_from_slice(bytes);
+        })?;
+        Ok(Bytes::from(out))
     }
 
     fn walk(

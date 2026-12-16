@@ -319,27 +319,38 @@ impl Inner {
         if self.registry.lock().unwrap().gate() != Gate::Open {
             return Err(Error::Busy);
         }
-        let tree = view.tree.clone();
-        // During file I/O, a late reader can still register at the current
-        // release point. Provide for that newest possible reader in advance.
-        let before = if disk.is_some() {
-            self.before(&view, &group.changes, Some(view.seq))?
-        } else {
-            None
-        };
         let needs_sync = self.persistent && view.durable < view.seq;
         let dirty_budget = view.budget.dirty_bytes;
+        let remaining = view
+            .budget
+            .history_bytes
+            .saturating_sub(view.history.bytes());
+        let tree = view.tree.clone();
         drop(view);
-        // The publisher owns the only install position. A memory-only edit
-        // is a private immutable tree until publication, so build it without
-        // excluding readers. This also keeps failed plans out of their way.
-        let prepared = if disk.is_none() {
+
+        // A reader can still register at the current release point during
+        // I/O. Reserve its history while we visit the pages we are changing.
+        let mut prepared = None;
+        let mut memory = None;
+        let before = if let Some(storage) = disk {
+            let (plan, captured) = storage.prepare(
+                &self.pager,
+                &group.changes,
+                group.end,
+                jobs[0].spend,
+                remaining,
+            )?;
+            prepared = Some(plan);
+            captured.filter(|old| {
+                let view = self.visible.read().unwrap();
+                view.history.additional(Some(view.seq), old) <= remaining
+            })
+        } else {
             let plan = tree.edit_bounded(&self.pager, &group.changes, dirty_budget)?;
             if plan.tree.memory() > dirty_budget {
                 return Err(Error::Pressure("memory database size"));
             }
-            Some(plan.tree)
-        } else {
+            memory = Some(plan.tree);
             None
         };
         let mut guard = None;
@@ -353,7 +364,7 @@ impl Inner {
             // Hold the writer position across the flush, but let readers
             // register at either old boundary until admission closes.
             if needs_sync {
-                disk.as_mut().unwrap().sync()?;
+                prepared.as_mut().unwrap().sync()?;
             }
             let mut view = self.visible.write().unwrap();
             if needs_sync {
@@ -382,16 +393,10 @@ impl Inner {
             guard = Some(view);
             before
         };
-        let (next, built) = if let Some(storage) = disk {
-            storage.commit(
-                &self.pager,
-                &group.changes,
-                group.end,
-                group.level == Durability::Durable,
-                jobs[0].spend,
-            )?
+        let (next, built) = if let Some(plan) = prepared {
+            plan.commit(group.level == Durability::Durable)?
         } else {
-            (prepared.expect("memory publication has a prepared tree"), 0)
+            (memory.expect("memory publication has a prepared tree"), 0)
         };
         let mut view = guard.unwrap_or_else(|| self.visible.write().unwrap());
         for job in jobs {

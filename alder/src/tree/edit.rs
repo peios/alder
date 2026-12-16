@@ -12,6 +12,7 @@ use crate::{Error, Result};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+mod capture;
 #[cfg(test)]
 mod diff_tests;
 
@@ -30,6 +31,7 @@ struct Patch<'a> {
     src: &'a Pager,
     retired: Vec<u64>,
     remaining: usize,
+    capture: capture::Capture<'a>,
 }
 
 enum Rewritten {
@@ -120,17 +122,35 @@ impl Tree {
     /// touch a page per key. Counting only after construction can transiently
     /// materialise orders of magnitude more data than the host permits.
     pub(crate) fn edit_bounded(&self, src: &Pager, edits: &Changes, bytes: usize) -> Result<Plan> {
+        self.edit_recording(src, edits, bytes, 0)
+            .map(|(plan, _)| plan)
+    }
+
+    /// While each leaf is open, collect the old values in edit order.
+    /// Exhausting the capture allowance discards only the optional result.
+    /// The physical plan and its accounting are independent of that budget.
+    pub(crate) fn edit_recording(
+        &self,
+        src: &Pager,
+        edits: &Changes,
+        bytes: usize,
+        before_bytes: usize,
+    ) -> Result<(Plan, Option<Changes>)> {
         if edits.is_empty() {
-            return Ok(Plan {
-                tree: self.clone(),
-                retired: Vec::new(),
-                built: 0,
-            });
+            return Ok((
+                Plan {
+                    tree: self.clone(),
+                    retired: Vec::new(),
+                    built: 0,
+                },
+                Some(Changes::new()),
+            ));
         }
         let mut patch = Patch {
             src,
             retired: Vec::new(),
             remaining: bytes,
+            capture: capture::Capture::new(edits, before_bytes),
         };
         let root = if edits.len() == 1 {
             let (k, v) = edits.iter().next().unwrap();
@@ -157,11 +177,14 @@ impl Tree {
         }
         let tree = Self { root };
         debug_assert!(tree.dirty_count() <= (tree.memory() / 64) as u64);
-        Ok(Plan {
-            tree,
-            retired: patch.retired,
-            built: bytes - patch.remaining,
-        })
+        Ok((
+            Plan {
+                tree,
+                retired: patch.retired,
+                built: bytes - patch.remaining,
+            },
+            patch.capture.finish(),
+        ))
     }
 }
 
@@ -354,7 +377,7 @@ impl Patch<'_> {
         (k, v): Edit<'_>,
     ) -> Result<Option<Rewritten>> {
         let view = src.view();
-        let (new_page, min_inserted, min_deleted) = match view.page.search(k) {
+        let (new_page, old_value, min_inserted, min_deleted) = match view.page.search(k) {
             Ok(idx) => {
                 if view.page.overflow(idx) {
                     return Ok(None);
@@ -369,7 +392,12 @@ impl Patch<'_> {
                 let Some(page) = page else {
                     return Ok(None);
                 };
-                (page, false, idx == 0 && v.is_none())
+                (
+                    page,
+                    Some(view.page.value(idx)),
+                    false,
+                    idx == 0 && v.is_none(),
+                )
             }
             Err(idx) => {
                 if matches!(src, SourceLeaf::Fetched(_)) && !view.page.all_short_inline(SEGMENT) {
@@ -382,7 +410,7 @@ impl Patch<'_> {
                 let Some(page) = page else {
                     return Ok(None);
                 };
-                (page, idx == 0 && v.is_some(), false)
+                (page, None, idx == 0 && v.is_some(), false)
             }
         };
         let (memory, dirty, height, pending, suffixes) = match src {
@@ -403,6 +431,7 @@ impl Patch<'_> {
                 )
             }
         };
+        self.capture.inline(k, old_value);
         let minimum = if min_inserted {
             Arc::from(k)
         } else if !min_deleted
@@ -594,12 +623,26 @@ impl Patch<'_> {
                 }
                 edits = &edits[end..];
             } else {
-                if let Some(l) = equal
-                    && l.page.overflow(i - 1)
-                {
-                    let raw = l.page.value(i - 1);
-                    if blob::resident(raw, l.pending)?.is_none() {
-                        Blob::decode(raw)?.visit(self.src, |at| self.retire(at.slot))?;
+                match equal {
+                    None => self.capture.inline(key, None),
+                    Some(l) if !l.page.overflow(i - 1) => {
+                        self.capture.inline(key, Some(l.page.value(i - 1)));
+                    }
+                    Some(l) => {
+                        let raw = l.page.value(i - 1);
+                        if let Some(bytes) = blob::resident(raw, l.pending)? {
+                            if self.capture.charge(bytes.len()) {
+                                self.capture.push(key, Some(bytes.clone()));
+                            }
+                        } else {
+                            let blob = Blob::decode(raw)?;
+                            if self.capture.charge(blob.len()) {
+                                let bytes = blob.visit_read(self.src, |at| self.retire(at.slot))?;
+                                self.capture.push(key, Some(bytes));
+                            } else {
+                                blob.visit(self.src, |at| self.retire(at.slot))?;
+                            }
+                        }
                     }
                 }
                 if let Some(bytes) = value {

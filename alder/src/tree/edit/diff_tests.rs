@@ -1,3 +1,4 @@
+mod capture;
 use super::*;
 use crate::device::{Device, FileId, Files};
 use crate::format::{Block, Bytes, Changes, INTERNAL_KEY, MAX_VALUE, hash};
@@ -417,6 +418,7 @@ fn assert_links_identical(got: &Link, want: &Link) {
 }
 
 fn assert_plans_identical(got: &Plan, want: &Plan) {
+    assert_eq!(got.built, want.built, "planning charge mismatch");
     assert_eq!(got.retired, want.retired, "retired slots mismatch");
     assert_eq!(
         got.tree.memory(),
@@ -484,7 +486,7 @@ impl DiskFixture {
         block
     }
 
-    fn seal_and_check(&mut self, tree: &Tree) -> Tree {
+    fn seal(&mut self, tree: &Tree) -> Tree {
         let before = self.at;
         let root = tree.seal(&mut Writer(&mut self.at, &self.device)).unwrap();
         assert_eq!(tree.dirty_count(), self.at - before);
@@ -492,6 +494,11 @@ impl DiskFixture {
         let sealed = Tree::from_disk(root);
         self.pager.resize(0);
         self.pager.resize(128 * 1024);
+        sealed
+    }
+
+    fn seal_and_check(&mut self, tree: &Tree) -> Tree {
+        let sealed = self.seal(tree);
         let mut seen = BTreeSet::new();
         sealed
             .inventory(&self.pager, |b| {

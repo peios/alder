@@ -351,6 +351,7 @@ impl Storage {
         Ok((self.peak + dirty, live))
     }
 
+    #[cfg(test)]
     pub(crate) fn commit(
         &mut self,
         pager: &Pager,
@@ -359,6 +360,22 @@ impl Storage {
         durable: bool,
         spend: bool,
     ) -> Result<(Tree, usize)> {
+        self.prepare(pager, changes, last, spend, 0)?
+            .0
+            .commit(durable)
+    }
+
+    /// Bind the plan to this root and to exactly the changes that will
+    /// be encoded. While it exists the caller can flush earlier groups,
+    /// but cannot checkpoint, replace the tree or substitute another log.
+    pub(crate) fn prepare<'a>(
+        &'a mut self,
+        pager: &Pager,
+        changes: &'a Changes,
+        last: u64,
+        spend: bool,
+        before_bytes: usize,
+    ) -> Result<(Prepared<'a>, Option<Changes>)> {
         if self.stopped {
             return Err(Error::Stopped);
         }
@@ -377,9 +394,9 @@ impl Storage {
         }
         // One plan, from the exact current physical root, in exactly the
         // grouping the replay engine will see. Never accept a caller's plan.
-        let plan = self
+        let (plan, before) = self
             .current
-            .edit_bounded(pager, changes, self.limits.dirty)
+            .edit_recording(pager, changes, self.limits.dirty, before_bytes)
             .map_err(|e| match e {
                 Error::Pressure("tree planning memory") if !self.pending() => {
                     Error::Limit("dirty memory budget")
@@ -394,42 +411,17 @@ impl Storage {
                 Error::Limit("dirty memory budget")
             });
         }
-        let (mut slots, live) = self.requirements(&plan)?;
-        if live > self.live() {
-            // Keep space for a later copy of one route even if the host
-            // cannot grow the file again. This is independent of replay.
-            let extra = if spend {
-                0
-            } else {
-                self.reserve.data_bytes / BLOCK
-            };
-            slots = slots.max(live + plan.tree.height().max(extra));
-        }
-        self.retired
-            .try_reserve(plan.retired.len())
-            .map_err(|_| Error::Pressure("retired slots"))?;
-        match self
-            .log
-            .ensure(self.device.as_ref(), self.limits, slots, bytes)
-        {
-            Ok(()) => (),
-            Err(e @ Error::Pressure(_)) => return Err(e),
-            Err(e) => {
-                self.stopped = true;
-                return Err(e);
-            }
-        }
-        if let Err(e) = self
-            .log
-            .append(self.device.as_ref(), last, changes, durable)
-        {
-            self.stopped = true;
-            return Err(e);
-        }
-        self.peak = self.peak.max(live);
-        self.retired.extend(plan.retired);
-        self.current = plan.tree;
-        Ok((self.current.clone(), plan.built))
+        Ok((
+            Prepared {
+                storage: self,
+                changes,
+                last,
+                spend,
+                bytes,
+                plan,
+            },
+            before,
+        ))
     }
 
     pub(crate) fn sync(&mut self) -> Result<()> {
@@ -505,5 +497,68 @@ impl Storage {
         self.log.tip = next.tip;
         self.peak = live;
         Ok(Tree::from_disk(root))
+    }
+}
+
+pub(crate) struct Prepared<'a> {
+    storage: &'a mut Storage,
+    changes: &'a Changes,
+    last: u64,
+    spend: bool,
+    bytes: u64,
+    plan: Plan,
+}
+
+impl Prepared<'_> {
+    pub(crate) fn sync(&mut self) -> Result<()> {
+        self.storage.sync()
+    }
+
+    pub(crate) fn commit(self, durable: bool) -> Result<(Tree, usize)> {
+        let Self {
+            storage,
+            changes,
+            last,
+            spend,
+            bytes,
+            plan,
+        } = self;
+        let (mut slots, live) = storage.requirements(&plan)?;
+        if live > storage.live() {
+            // Keep space for a later copy of one route even if the host
+            // cannot grow the file again. This is independent of replay.
+            let extra = if spend {
+                0
+            } else {
+                storage.reserve.data_bytes / BLOCK
+            };
+            slots = slots.max(live + plan.tree.height().max(extra));
+        }
+        storage
+            .retired
+            .try_reserve(plan.retired.len())
+            .map_err(|_| Error::Pressure("retired slots"))?;
+        match storage
+            .log
+            .ensure(storage.device.as_ref(), storage.limits, slots, bytes)
+        {
+            Ok(()) => (),
+            Err(e @ Error::Pressure(_)) => return Err(e),
+            Err(e) => {
+                storage.stopped = true;
+                return Err(e);
+            }
+        }
+        if let Err(e) = storage
+            .log
+            .append(storage.device.as_ref(), last, changes, durable)
+        {
+            storage.stopped = true;
+            return Err(e);
+        }
+        storage.peak = storage.peak.max(live);
+        storage.retired.extend(plan.retired);
+        storage.current = plan.tree;
+        Ok((storage.current.clone(), plan.built))
     }
 }
