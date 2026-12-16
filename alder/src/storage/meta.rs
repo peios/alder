@@ -3,11 +3,13 @@
 //! Log records alternate. A surviving witness must always prove a recoverable
 //! prefix, even if interrupted before its own barrier. Either that entire
 //! prefix crossed an earlier barrier, or the only exception is a final
-//! one-block frame stored in full in this witness as well as in the log.
+//! frame stored in full in this witness as well as in the log. An extended
+//! witness owns one dedicated 64 KiB area. Neither the other witness nor
+//! the log can overwrite that area. The header authenticates the copy.
 use super::{BLOCK, DATA_START, LOG_START};
 use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Block, FORMAT, Id, hash};
-use crate::{Error, Result};
+use crate::{Error, LogLayout, Result};
 
 const CHECK: usize = BLOCK_SIZE - 16;
 // Replay must use exactly the group layout charged at admission. Revision
@@ -16,14 +18,39 @@ const SPLITS: u32 = 2;
 // Both log slots use this version, including plain (zero payload) records.
 // A reader which cannot repair interrupted copies must reject both slots.
 const LOG_FORMAT: u32 = 2;
+// Use a distinct version in BOTH files. An older opener must refuse an
+// extended database even if the newest witness is torn or has no copy.
+const EXTENDED_FORMAT: u32 = 3;
+const AREA: u64 = 64 << 10;
+// Leave the final block unused so the last copy cannot be contiguous
+// with the first frame. This still assumes the storage honours barriers.
+const MAX_COPY: u64 = AREA - BLOCK;
+const EXTERNAL: &[u8; 8] = b"ALDX0001";
 const COPY_START: usize = 88;
 const CAPACITY: usize = CHECK - COPY_START;
 /// Conservative body size for a single-barrier commit. The actual frame
 /// can still fit if a longer record happens to end with enough zero bytes.
 pub(crate) const COPY_BODY: usize = CAPACITY - crate::redo::HEADER;
 
+impl LogLayout {
+    pub(super) fn start(self) -> u64 {
+        match self {
+            Self::Compact => LOG_START,
+            Self::Extended => LOG_START + 2 * AREA,
+        }
+    }
+
+    pub(crate) fn copy_body(self) -> usize {
+        match self {
+            Self::Compact => COPY_BODY,
+            Self::Extended => MAX_COPY as usize - crate::redo::HEADER - 16,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Tip {
+    pub layout: LogLayout,
     pub seq: u64,
     pub offset: u64,
     pub previous: Id,
@@ -68,7 +95,11 @@ pub(super) trait Record: Sized + Copy + Eq {
         let (db, generation, tip) = self.fields();
         let mut raw = [0; BLOCK_SIZE];
         raw[..8].copy_from_slice(&Self::MAGIC);
-        raw[8..12].copy_from_slice(&Self::VERSION.to_le_bytes());
+        let version = match tip.layout {
+            LogLayout::Compact => Self::VERSION,
+            LogLayout::Extended => EXTENDED_FORMAT,
+        };
+        raw[8..12].copy_from_slice(&version.to_le_bytes());
         raw[12..16].copy_from_slice(&SPLITS.to_le_bytes());
         raw[16..32].copy_from_slice(&db);
         raw[32..40].copy_from_slice(&generation.to_le_bytes());
@@ -105,13 +136,20 @@ pub(super) trait Record: Sized + Copy + Eq {
         if raw[..8] != Self::MAGIC {
             return Err(Error::Corrupt("unexpected file header"));
         }
-        let current = raw[8..12] == Self::VERSION.to_le_bytes();
-        if (!current && raw[8..12] != FORMAT.to_le_bytes()) || raw[12..16] != SPLITS.to_le_bytes() {
+        let version = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let (layout, current) = match version {
+            EXTENDED_FORMAT => (LogLayout::Extended, true),
+            v if v == Self::VERSION => (LogLayout::Compact, true),
+            FORMAT => (LogLayout::Compact, false),
+            _ => return Err(Error::UnsupportedFormat),
+        };
+        if raw[12..16] != SPLITS.to_le_bytes() {
             return Err(Error::UnsupportedFormat);
         }
         let db = raw[16..32].try_into().unwrap();
         let generation = number(&raw[32..]);
         let tip = Tip {
+            layout,
             seq: number(&raw[40..]),
             offset: number(&raw[48..]),
             previous: raw[56..72].try_into().unwrap(),
@@ -119,7 +157,7 @@ pub(super) trait Record: Sized + Copy + Eq {
         if db == [0; 16]
             || generation == 0
             || tip.seq == u64::MAX
-            || tip.offset < LOG_START
+            || tip.offset < layout.start()
             || !tip.offset.is_multiple_of(BLOCK)
         {
             return Err(Error::Corrupt("invalid persistent metadata"));
@@ -128,7 +166,12 @@ pub(super) trait Record: Sized + Copy + Eq {
         if Self::FILE == FileId::Log && current && has_copy(&raw) {
             // All bytes through COPY_START are mandatory witness fields.
             // Verify the data even when the primary frame happens to be intact.
-            recover_copy(&raw, tip)?;
+            if recover_copy(device, slot, &raw, tip)?.is_none() {
+                // The header can reach disk before its companion copy.
+                // A broken pair is an interrupted slot, even when the
+                // primary frame happens to be complete.
+                return Ok(None);
+            }
         } else if record.header()[12..CHECK] != raw[12..CHECK] {
             return Err(Error::Corrupt("noncanonical persistent metadata"));
         }
@@ -151,6 +194,7 @@ pub(super) trait Record: Sized + Copy + Eq {
                 let (aid, ag, at) = a.fields();
                 let (bid, bg, bt) = b.fields();
                 if aid != bid
+                    || at.layout != bt.layout
                     || (ag == bg && a != b)
                     || (ag < bg && at.seq > bt.seq)
                     || (bg < ag && bt.seq > at.seq)
@@ -239,32 +283,54 @@ impl Record for Witness {
 /// bytes of a small frame are its leading CAPACITY bytes and a run of zeros.
 /// Check the exact bytes, so this also works for values ending in zeros.
 impl Witness {
-    pub(super) fn fits(frame: &[u8]) -> bool {
+    pub(super) fn fits(&self, frame: &[u8]) -> bool {
+        Self::inline(frame)
+            || (self.tip.layout == LogLayout::Extended && frame.len() as u64 <= MAX_COPY)
+    }
+
+    fn inline(frame: &[u8]) -> bool {
         frame.len() == BLOCK_SIZE && frame[CAPACITY..CHECK].iter().all(|b| *b == 0)
     }
 
-    pub(super) fn with_copy(self, frame: &[u8]) -> [u8; BLOCK_SIZE] {
-        debug_assert!(Self::fits(frame));
-        debug_assert_eq!(frame[CHECK..], self.tip.previous);
+    /// Overwrite only the losing slot and its own area. The caller must
+    /// apply the appropriate log barrier before changing the winner.
+    pub(super) fn write_copy(self, d: &dyn Device, slot: usize, frame: &[u8]) -> Result<()> {
+        debug_assert!(self.fits(frame));
+        debug_assert_eq!(frame[frame.len() - 16..], self.tip.previous);
         let mut raw = self.header();
-        raw[COPY_START..CHECK].copy_from_slice(&frame[..CAPACITY]);
+        if Self::inline(frame) {
+            raw[COPY_START..CHECK].copy_from_slice(&frame[..CAPACITY]);
+        } else {
+            raw[COPY_START..COPY_START + 8].copy_from_slice(EXTERNAL);
+            raw[COPY_START + 8..COPY_START + 16]
+                .copy_from_slice(&(frame.len() as u64).to_le_bytes());
+            d.write(FileId::Log, area(slot), frame)?;
+        }
         let seal = hash(&raw[..CHECK]);
         raw[CHECK..].copy_from_slice(&seal);
-        raw
+        d.write(FileId::Log, slot as u64 * BLOCK, &raw)?;
+        Ok(())
     }
 
-    pub(super) fn copy(self, d: &dyn Device, slot: usize) -> Result<Option<Box<[u8; BLOCK_SIZE]>>> {
+    pub(super) fn copy(self, d: &dyn Device, slot: usize) -> Result<Option<Box<[u8]>>> {
         let mut raw = [0; BLOCK_SIZE];
         d.read(Self::FILE, slot as u64 * BLOCK, &mut raw)?;
-        if raw[8..12] != LOG_FORMAT.to_le_bytes() || !has_copy(&raw) {
+        if !has_copy(&raw) {
             return Ok(None);
         }
         let expected = self.header();
         if raw[..COPY_START] != expected[..COPY_START] || raw[CHECK..] != hash(&raw[..CHECK]) {
             return Err(Error::Corrupt("log witness changed during recovery"));
         }
-        Ok(Some(recover_copy(&raw, self.tip)?))
+        let frame = recover_copy(d, slot, &raw, self.tip)?
+            .ok_or(Error::Corrupt("log copy changed during recovery"))?;
+        Ok(Some(frame))
     }
+}
+
+fn area(slot: usize) -> u64 {
+    debug_assert!(slot < 2);
+    LOG_START + slot as u64 * AREA
 }
 
 fn has_copy(raw: &[u8; BLOCK_SIZE]) -> bool {
@@ -286,11 +352,7 @@ impl Selected<Witness> {
             self.record.write(d, other)?;
             self.record.write(d, self.slot)
         } else if let Some(frame) = self.record.copy(d, self.slot)? {
-            d.write(
-                FileId::Log,
-                other as u64 * BLOCK,
-                &self.record.with_copy(&frame[..]),
-            )?;
+            self.record.write_copy(d, other, &frame)?;
             d.sync(FileId::Log)?;
             Ok(())
         } else {
@@ -299,12 +361,33 @@ impl Selected<Witness> {
     }
 }
 
-fn recover_copy(raw: &[u8; BLOCK_SIZE], tip: Tip) -> Result<Box<[u8; BLOCK_SIZE]>> {
+fn recover_copy(
+    d: &dyn Device,
+    slot: usize,
+    raw: &[u8; BLOCK_SIZE],
+    tip: Tip,
+) -> Result<Option<Box<[u8]>>> {
+    if &raw[COPY_START..COPY_START + 8] == EXTERNAL {
+        let len = number(&raw[COPY_START + 8..]);
+        if tip.layout != LogLayout::Extended
+            || len == 0
+            || len > MAX_COPY
+            || !len.is_multiple_of(BLOCK)
+            || tip.offset < tip.layout.start() + len
+            || raw[COPY_START + 16..CHECK].iter().any(|b| *b != 0)
+        {
+            return Err(Error::Corrupt("invalid extended log copy"));
+        }
+        let mut frame = vec![0; len as usize].into_boxed_slice();
+        d.read(FileId::Log, area(slot), &mut frame)?;
+        let (body, seal) = frame.split_at(frame.len() - 16);
+        return Ok((seal == tip.previous && hash(body) == tip.previous).then_some(frame));
+    }
     let mut frame = Box::new([0; BLOCK_SIZE]);
     frame[..CAPACITY].copy_from_slice(&raw[COPY_START..CHECK]);
     frame[CHECK..].copy_from_slice(&tip.previous);
-    if tip.offset < LOG_START + BLOCK || hash(&frame[..CHECK]) != tip.previous {
+    if tip.offset < tip.layout.start() + BLOCK || hash(&frame[..CHECK]) != tip.previous {
         return Err(Error::Corrupt("invalid embedded log frame"));
     }
-    Ok(frame)
+    Ok(Some(frame))
 }

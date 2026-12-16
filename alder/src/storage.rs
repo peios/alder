@@ -9,6 +9,7 @@
 mod arena;
 mod log;
 mod meta;
+#[cfg(test)]
 pub(crate) use meta::COPY_BODY;
 mod private;
 #[cfg(target_os = "linux")]
@@ -24,7 +25,7 @@ use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Changes, Id, fresh_id};
 use crate::pager::Pager;
 use crate::tree::{Plan, Tree};
-use crate::{Error, PageChecks, Result, SpaceReserve, redo};
+use crate::{Error, LogLayout, PageChecks, Result, SpaceReserve, redo};
 use std::sync::{Arc, Weak};
 
 pub(crate) const BLOCK: u64 = BLOCK_SIZE as u64;
@@ -33,6 +34,7 @@ pub(crate) const LOG_START: u64 = 2 * BLOCK;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
+    pub(crate) layout: Option<LogLayout>,
     pub(crate) checks: PageChecks,
     pub(crate) data: u64,
     pub(crate) log: u64,
@@ -49,6 +51,11 @@ impl Limits {
         {
             return Err(Error::Invalid(
                 "file limits must be multiples of 4096 and at least 12288",
+            ));
+        }
+        if self.log < self.layout.unwrap_or_default().start() + BLOCK {
+            return Err(Error::Invalid(
+                "log limit too small for the selected layout",
             ));
         }
         Ok(())
@@ -73,10 +80,12 @@ pub(crate) struct Storage {
 impl Storage {
     pub(crate) fn create(device: Arc<dyn Device>, limits: Limits) -> Result<Self> {
         limits.validate()?;
+        let layout = limits.layout.unwrap_or_default();
         let db = fresh_id()?;
         let tip = Tip {
+            layout,
             seq: 0,
-            offset: LOG_START,
+            offset: layout.start(),
             previous: fresh_id()?,
         };
         let anchor = Anchor {
@@ -91,13 +100,13 @@ impl Storage {
             generation: 1,
             tip,
             data_len: DATA_START,
-            log_len: LOG_START,
+            log_len: layout.start(),
         };
         let d = device.as_ref();
         if d.len(FileId::Data)? != 0 || d.len(FileId::Log)? != 0 {
             return Err(Error::AlreadyExists);
         }
-        d.grow(FileId::Log, LOG_START)?;
+        d.grow(FileId::Log, layout.start())?;
         d.grow(FileId::Data, DATA_START)?;
         d.write(FileId::Log, 0, &proof.bytes())?;
         proof.write(d, 1)?;
@@ -134,8 +143,25 @@ impl Storage {
         log::check_lengths(d, DATA_START, LOG_START, limits)?;
         let selected = Anchor::latest(d)?;
         let anchor = selected.record;
+        let layout = anchor.tip.layout;
+        if limits.layout.is_some_and(|wanted| wanted != layout) {
+            return Err(Error::Invalid(
+                "log layout differs from the existing database",
+            ));
+        }
+        Limits {
+            layout: Some(layout),
+            ..limits
+        }
+        .validate()?;
+        if layout != LogLayout::Compact {
+            log::check_lengths(d, DATA_START, layout.start(), limits)?;
+        }
         let witnesses = Witness::latest(d)?;
         let proof = witnesses.record;
+        if proof.tip.layout != layout {
+            return Err(Error::Corrupt("log layout differs between files"));
+        }
         if proof.db != anchor.db {
             return Err(Error::Corrupt("different database identities"));
         }
@@ -224,12 +250,16 @@ impl Storage {
             tree = plan.tree;
             storage.log.tip = next;
         }
-        if proof.log_len > LOG_START {
+        if proof.log_len > anchor.tip.layout.start() {
             // Even where the first frame was torn, never reuse its seed.
             tree = storage.seal(&tree, true, None)?;
         }
         storage.current = tree.clone();
         Ok((storage, tree))
+    }
+
+    pub(crate) fn layout(&self) -> LogLayout {
+        self.anchor.tip.layout
     }
 
     pub(crate) fn id(&self) -> Id {
@@ -293,7 +323,7 @@ impl Storage {
         (self.log.proof.data_len, self.log.proof.log_len)
     }
     pub(crate) fn log_used(&self) -> u64 {
-        self.log.tip.offset - LOG_START
+        self.log.tip.offset - self.layout().start()
     }
     pub(crate) fn overhead(&self) -> usize {
         self.arena.bytes() + 8 * self.retired.capacity()
@@ -309,7 +339,7 @@ impl Storage {
     pub(crate) fn available(&self) -> SpaceReserve {
         SpaceReserve {
             data_bytes: (self.log.slots() - self.live()) * BLOCK,
-            log_bytes: self.log.proof.log_len - LOG_START,
+            log_bytes: self.log.proof.log_len - self.layout().start(),
         }
     }
 
@@ -329,7 +359,7 @@ impl Storage {
             log_bytes: round(request.log_bytes)?,
         };
         if reserve.data_bytes > self.limits.data - DATA_START
-            || reserve.log_bytes > self.limits.log - LOG_START
+            || reserve.log_bytes > self.limits.log - self.layout().start()
         {
             return Err(Error::Limit("reserve exceeds file limits"));
         }
@@ -408,7 +438,7 @@ impl Storage {
             return Err(Error::Limit("commit sequence"));
         }
         let bytes = redo::encoded_len(changes)? as u64;
-        if bytes > self.limits.log - LOG_START {
+        if bytes > self.limits.log - self.layout().start() {
             return Err(Error::Limit("frame exceeds log capacity"));
         }
         // One plan, from the exact current physical root, in exactly the
@@ -488,7 +518,8 @@ impl Storage {
         let tip = if reset {
             Tip {
                 seq: self.seq(),
-                offset: LOG_START,
+                layout: self.layout(),
+                offset: self.layout().start(),
                 previous: fresh_id()?,
             }
         } else {

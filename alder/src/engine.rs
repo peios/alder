@@ -234,7 +234,7 @@ impl Database {
     }
 
     pub(crate) fn from_device(
-        options: Options,
+        mut options: Options,
         backend: Option<(Arc<dyn Device>, bool)>,
     ) -> Result<Self> {
         let limits = options.limits()?;
@@ -246,6 +246,7 @@ impl Database {
             } else {
                 Storage::open(device, &pager, limits)?
             };
+            options.log_layout = Some(storage.layout());
             let seq = storage.seq();
             let id = storage.id();
             (Some(storage), pager, tree, seq, id)

@@ -14,9 +14,11 @@
 use super::{Arena, START, WORDS, bit};
 use crate::device::{Device, FileId};
 use crate::format::hash;
+use crate::storage::BLOCK;
+#[cfg(test)]
+use crate::storage::LOG_START;
 use crate::storage::log::Log;
 use crate::storage::meta::{Anchor, Tip};
-use crate::storage::{BLOCK, LOG_START};
 use crate::{Error, PageChecks, Result};
 
 const MAGIC: &[u8; 8] = b"ALDERMAP";
@@ -32,7 +34,8 @@ pub(in crate::storage) struct Index {
 
 impl Index {
     fn empty(checks: PageChecks, log: &Log, start: Tip, end: u64) -> Option<Self> {
-        if checks != PageChecks::OnRead || start.offset != LOG_START || log.slots() == 0 {
+        if checks != PageChecks::OnRead || start.offset != start.layout.start() || log.slots() == 0
+        {
             return None;
         }
         let size = (HEADER as u64 + log.slots().div_ceil(8)).next_multiple_of(BLOCK);
@@ -57,7 +60,7 @@ impl Index {
         if next.live != arena.live {
             return Err(Error::Corrupt("incorrect checkpoint allocation count"));
         }
-        let Some(mut index) = Self::empty(checks, log, next.tip, LOG_START) else {
+        let Some(mut index) = Self::empty(checks, log, next.tip, next.tip.layout.start()) else {
             return Ok(None);
         };
         let bytes = &mut index.bytes;

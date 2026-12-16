@@ -19,7 +19,7 @@ pub(super) struct Log {
 pub(super) struct Verified {
     pub(super) end: Tip,
     // Only the frame ending exactly at the latest witness can need repair.
-    pub(super) repair: Option<(u64, Box<[u8; BLOCK_SIZE]>)>,
+    pub(super) repair: Option<(u64, Box<[u8]>)>,
 }
 
 impl Log {
@@ -45,8 +45,8 @@ impl Log {
             let next = if let Some((next, _)) = read(d, here, physical)? {
                 next
             } else if !proved
-                && here.offset + BLOCK == self.proof.tip.offset
                 && let Some(raw) = self.proof.copy(d, self.slot)?
+                && here.offset + raw.len() as u64 == self.proof.tip.offset
             {
                 // Never bridge a gap, hide an I/O error, substitute for
                 // another linked frame, or install a copy from an old epoch.
@@ -143,11 +143,11 @@ impl Log {
             Update::Contents(copy) => {
                 debug_assert_eq!(self.proof.log_len, next.log_len);
                 debug_assert_eq!(self.proof.data_len, next.data_len);
-                let bytes = match copy {
-                    Some(frame) => next.with_copy(frame),
-                    None => next.bytes(),
-                };
-                d.write(FileId::Log, slot as u64 * BLOCK, &bytes)?;
+                if let Some(frame) = copy {
+                    next.write_copy(d, slot, frame)?;
+                } else {
+                    d.write(FileId::Log, slot as u64 * BLOCK, &next.bytes())?;
+                }
                 d.sync_log_contents()?;
             }
         }
@@ -174,11 +174,12 @@ impl Log {
         // witness of the preceding frame. A weak prefix always needs the
         // ordinary two barriers, even if its last edit would fit.
         let copy = durable
-            && (self.tip.offset == LOG_START || self.tip == self.proof.tip)
-            && Witness::fits(&raw);
+            && (self.tip.offset == self.tip.layout.start() || self.tip == self.proof.tip)
+            && self.proof.fits(&raw);
         d.write(FileId::Log, self.tip.offset, &raw)
             .map_err(Error::Indeterminate)?;
         self.tip = Tip {
+            layout: self.tip.layout,
             seq: last,
             offset,
             previous,
@@ -242,6 +243,7 @@ pub(super) fn read(d: &dyn Device, tip: Tip, through: u64) -> Result<Option<(Tip
         redo::decode(bytes, first, tip.previous)?.map(|(seq, previous, changes)| {
             (
                 Tip {
+                    layout: tip.layout,
                     seq,
                     offset: tip.offset + len as u64,
                     previous,

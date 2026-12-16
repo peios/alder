@@ -4,7 +4,7 @@
 //! as the next private batch no longer needs it.
 use super::arena::index::Index;
 use super::meta::{Anchor, Record, Tip};
-use super::{Arena, LOG_START, Storage};
+use super::{Arena, Storage};
 use crate::device::FileId;
 use crate::format::{Block, Changes, fresh_id};
 use crate::pager::Pager;
@@ -209,7 +209,8 @@ impl Storage {
         }
         let tip = Tip {
             seq: last,
-            offset: LOG_START,
+            layout: self.layout(),
+            offset: self.layout().start(),
             previous: fresh_id()?,
         };
         let generation = self

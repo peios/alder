@@ -59,6 +59,22 @@ pub enum PageChecks {
     OnRead,
 }
 
+/// Persistent log layout chosen at database creation. Both layouts
+/// provide the same durability guarantees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum LogLayout {
+    /// Two 4 KiB headers. A small durable group that fits in its
+    /// confirming header can commit with one storage barrier.
+    #[default]
+    Compact,
+    /// Reserve 128 KiB more in the log file for two independent copies.
+    /// Padded frames up to 60 KiB can use a single barrier by writing them
+    /// twice. Choose this when medium-sized durable commits are limited
+    /// by flush latency and the extra write volume is acceptable.
+    Extended,
+}
+
 /// Per-opening host controls. File and memory sizes are in bytes.
 ///
 /// Memory budgets bound charged data structures. They exclude temporary
@@ -67,6 +83,11 @@ pub enum PageChecks {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Options {
+    /// Set to require a specific file layout. The default, `None`, creates
+    /// a compact log and accepts either layout on open. An explicit
+    /// mismatch fails before recovery. Use [crate::ReadTransaction::backup_with]
+    /// to change layouts by copying into a new database.
+    pub log_layout: Option<LogLayout>,
     /// When to check the contents of persistent pages.
     pub page_checks: PageChecks,
     /// Capacity of the clean page cache. Zero disables caching.
@@ -108,6 +129,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            log_layout: None,
             page_checks: PageChecks::OnOpen,
             cache_bytes: 64 << 20,
             dirty_bytes: 64 << 20,
@@ -135,7 +157,8 @@ impl Options {
         if matches!(
             self.durability,
             Some(Durability::Process | Durability::Durable)
-        ) || self.data_file_bytes != defaults.data_file_bytes
+        ) || self.log_layout.is_some()
+            || self.data_file_bytes != defaults.data_file_bytes
             || self.log_file_bytes != defaults.log_file_bytes
             || self.page_checks != defaults.page_checks
         {
@@ -167,6 +190,7 @@ impl Options {
             return Err(Error::Invalid("invalid transaction or memory limits"));
         }
         let limits = Limits {
+            layout: self.log_layout,
             data: self.data_file_bytes,
             log: self.log_file_bytes,
             dirty: self.dirty_bytes,

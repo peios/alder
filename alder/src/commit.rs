@@ -5,7 +5,9 @@ use crate::engine::{Inner, Published};
 use crate::format::{Changes, MAX_EDITS};
 use crate::lease::{Gate, Registry};
 use crate::pending::Pending;
-use crate::storage::{COPY_BODY, Storage};
+#[cfg(test)]
+use crate::storage::COPY_BODY;
+use crate::storage::Storage;
 use crate::store::{Catalog, join};
 use crate::tree::Tree;
 use crate::{Durability, Error, Pressure, ReadTransaction, Receipt, Result, Stamp};
@@ -100,23 +102,32 @@ impl Line {
         let candidates = self.ready.iter().take(max - 1).map(|(r, _)| {
             (!r.spend && r.level == Durability::Durable).then(|| r.pending().log_body())
         });
-        one_barrier_prefix(first.pending().log_body(), candidates).unwrap_or(max)
+        let budget = first
+            .tx
+            .lease
+            .db
+            .options
+            .log_layout
+            .unwrap_or_default()
+            .copy_body();
+        one_barrier_prefix(budget, first.pending().log_body(), candidates).unwrap_or(max)
     }
 }
 
 fn one_barrier_prefix(
+    budget: usize,
     mut bytes: usize,
     rest: impl Iterator<Item = Option<usize>>,
 ) -> Option<usize> {
-    if bytes > COPY_BODY {
+    if bytes > budget {
         return None;
     }
     let mut fits = 1;
     for (i, next) in rest.enumerate() {
         bytes = bytes.saturating_add(next?);
-        if bytes <= COPY_BODY {
+        if bytes <= budget {
             fits += 1;
-        } else if i + 2 >= 2 * fits || bytes >= 2 * COPY_BODY {
+        } else if i + 2 >= 2 * fits || bytes >= 2 * budget {
             return None;
         }
     }
@@ -720,7 +731,9 @@ mod tests {
 
     #[test]
     fn prefer_a_large_enough_durable_prefix_without_reordering() {
-        let fit = |first, rest: &[Option<usize>]| one_barrier_prefix(first, rest.iter().copied());
+        let fit = |first, rest: &[Option<usize>]| {
+            one_barrier_prefix(COPY_BODY, first, rest.iter().copied())
+        };
         assert_eq!(fit(COPY_BODY + 1, &[]), None);
         assert_eq!(fit(COPY_BODY, &[Some(0)]), Some(2));
         assert_eq!(fit(COPY_BODY, &[Some(1)]), None);

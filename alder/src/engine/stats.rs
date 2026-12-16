@@ -62,6 +62,7 @@ impl Database {
             sequence: view.seq,
             durable_sequence: db.persistent.then_some(view.durable),
             checkpoint_sequence: disk.checkpoint,
+            log_layout: db.options.log_layout,
             active_views: reg.len(),
             oldest_view: oldest_lease.map(|l| l.sequence),
             oldest_lease,
@@ -127,6 +128,8 @@ pub struct Stats {
     pub durable_sequence: Option<u64>,
     /// End of the latest complete checkpoint, if persistent.
     pub checkpoint_sequence: Option<u64>,
+    /// Actual log layout, or None for a memory-only database.
+    pub log_layout: Option<crate::LogLayout>,
     /// Registered ordinary snapshots and proposals, excluding expired leases.
     pub active_views: usize,
     /// Earliest live transaction position.
