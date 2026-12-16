@@ -1,0 +1,75 @@
+# Alder endurance checks
+
+Use a disposable, writable directory on a local Linux file system. The package
+contains static x86-64 executables. Run them as an ordinary user. They need
+a shell, `nice`, `sha256sum`, `dirname`, and a mounted `/proc`. They work offline.
+Use one vCPU, 1 GiB of memory and at least 512 MiB of free space. A little
+more disk leaves room to keep failures.
+
+## Start a run
+
+Verify the archive against the supplied SHA-256 digest before unpacking. From
+the extracted directory, run the short check first.
+
+```sh
+./run smoke
+./run start 24 4161216
+```
+
+The second command runs in the foreground for 24 hours, stopping at a test
+boundary. It accepts 1 to 8,784 hours and a decimal 64-bit seed. Use a terminal
+that can stay open. Press Ctrl+C to stop early. To continue from the last
+completed cycle for an additional 24 hours, run the following command.
+
+```sh
+./run resume 24
+```
+
+The runner checks the binaries and locks its directory. Keep this directory
+and its revision together. Each copy holds one run. Start a fresh copy to
+change revisions or seeds. The file `work/next` records the next model seed,
+completed cycles and next disk seed, in that order. A sudden shutdown can
+repeat a cycle. An incomplete cycle does not count. Smoke checks and individual
+replays use `trial` instead.
+
+## Load on the host
+
+The timed modes leave nine parts of idle time for every part spent running
+a check, including I/O waits. CPU can reach a full core briefly. Use a guest
+CPU quota if a hard limit is necessary. Smoke and replay run immediately.
+Each process has a 512 MiB address space limit and core dumps are disabled.
+
+The page, log, storage-recovery, transaction, record and simulated fault
+checks run once per model seed. The two file-backed checks run at the start
+of a timed session and at least ten minutes apart. The ledger uses two
+writers paced at 100 ms per operation, with 24 operations each in three
+rounds. The process test kills only its own helper processes. Success removes
+the temporary databases. A stopped or failed test can leave a small scratch
+directory. No case opens a database supplied by the host.
+
+## Investigate a failure
+
+The first failing case stops the run. Preserve the directory, especially
+`work/FAILED` or `trial/FAILED`, the revision and any scratch database.
+The report contains the last 128 KiB of test output and the replay command.
+On a fresh copy of the same kit, use that command, for example
+
+```sh
+./run replay restarts 4161216
+```
+
+Valid checks are `pages`, `redo`, `restarts`, `transactions`, `records`,
+`faults`, `kills` and `ledger`. A seed repeats the generated workload.
+Thread scheduling, clock readings, random file identities, and log nonces
+can vary. Each check has a five-minute timeout. Check host contention if it
+expires. This is randomized correctness testing with explicit oracles.
+It does not measure performance, guarantee exhaustive coverage, or certify
+hardware power-loss behavior.
+
+## Rebuild from source
+
+On the build machine, use the toolchain named in `toolchain`, the Rust
+`x86_64-unknown-linux-musl` target, binutils, Python 3.12 or later, Git and
+the dependencies cached for the workspace lockfile. Run
+`python3 tools/endurance/pack.py` in the source repository. It packages
+the local HEAD commit and writes the archive and checksum under `target/`.

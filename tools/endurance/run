@@ -1,0 +1,10 @@
+#!/bin/sh
+# Run unprivileged, from an extracted copy of the kit.
+set -eu
+umask 077
+cd "$(dirname "$0")"
+sha256sum -c SHA256SUMS >/dev/null
+ulimit -c 0
+ulimit -v 524288
+ulimit -f 131072
+exec nice -n 15 ./bin/endurance "$@"
