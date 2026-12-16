@@ -32,7 +32,7 @@ fn find_exact_plan_budget(tree: &Tree, src: &Pager, edits: &Changes) -> usize {
     let mut hi = 64usize;
     while matches!(
         tree.edit_bounded(src, edits, hi),
-        Err(Error::Pressure("tree planning memory"))
+        Err(Error::Pressure(crate::Pressure::Planning { .. }))
     ) {
         lo = hi;
         hi = hi.saturating_mul(2);
@@ -41,7 +41,7 @@ fn find_exact_plan_budget(tree: &Tree, src: &Pager, edits: &Changes) -> usize {
         let mid = lo + (hi - lo) / 2;
         match tree.edit_bounded(src, edits, mid) {
             Ok(_) => hi = mid,
-            Err(Error::Pressure("tree planning memory")) => lo = mid + 1,
+            Err(Error::Pressure(crate::Pressure::Planning { .. })) => lo = mid + 1,
             Err(e) => panic!("unexpected error probing budget: {e:?}"),
         }
     }
@@ -657,7 +657,7 @@ fn planning_memory_budget_matches_edit_bounded_exactly() {
             for before_cap in [0, exact_before - 1, exact_before, usize::MAX] {
                 assert!(matches!(
                     tree.edit_recording(&disk.pager, batch, exact_plan - 1, before_cap),
-                    Err(Error::Pressure("tree planning memory"))
+                    Err(Error::Pressure(crate::Pressure::Planning { .. }))
                 ));
             }
 

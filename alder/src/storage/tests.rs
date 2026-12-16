@@ -447,7 +447,7 @@ fn failed_internal_split_preserves_the_previous_private_tree() {
         .collect();
     assert!(matches!(
         t.disk.stage(&mut work, &t.pager, &edits),
-        Err(Error::Pressure("maintenance scratch space"))
+        Err(Error::Pressure(crate::Pressure::Scratch { .. }))
     ));
     assert!(t.dev.position() > start);
     assert_eq!(

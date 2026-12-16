@@ -2,7 +2,7 @@
 //! the publication guard and calls from Registry. OnceLock initialization
 //! and the thread-local probe hint are outside the model. Initialize the
 //! slots up front so only the actual admission protocol can affect results.
-use alder::{Error, Result};
+use alder::{Error, Pressure, Result};
 use loom::sync::{Arc, RwLock, atomic};
 use loom::thread;
 

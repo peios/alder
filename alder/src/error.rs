@@ -3,6 +3,103 @@ use std::io;
 /// The result of an Alder operation.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The resource that prevented an operation. Match variants when deciding
+/// how to relieve pressure. Amounts refer to the failed reservation. Other
+/// transactions can claim or return resources before the caller retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Pressure {
+    /// Too many live transactions.
+    #[error("too many live transactions (limit {limit})")]
+    Views {
+        /// Maximum simultaneous views.
+        limit: usize,
+    },
+    /// A transaction or budget change could not reserve more staging space.
+    #[error("total staging budget (requested {requested} bytes, {available} available)")]
+    Staging {
+        /// Additional bytes requested by this step.
+        requested: usize,
+        /// Unclaimed bytes at the failed reservation.
+        available: usize,
+    },
+    /// Retaining the required older versions would exceed the history budget.
+    #[error("snapshot history (requires at least {required} bytes, limit {limit})")]
+    History {
+        /// Lower bound in bytes, including existing charges.
+        required: usize,
+        /// Effective limit in bytes.
+        limit: usize,
+    },
+    /// The in-memory database would exceed its tree budget.
+    #[error("memory database size (requires at least {required} bytes, limit {limit})")]
+    Memory {
+        /// Lower bound in bytes, including existing charges.
+        required: usize,
+        /// Effective limit in bytes.
+        limit: usize,
+    },
+    /// The next allocation would exceed the tree construction allowance.
+    #[error("tree planning memory (requested {requested} bytes, {available} available)")]
+    Planning {
+        /// Additional bytes requested by this step.
+        requested: usize,
+        /// Unclaimed bytes at the failed reservation.
+        available: usize,
+    },
+    /// The new tree and retirement list would exceed the dirty budget.
+    #[error("dirty memory budget (requires at least {required} bytes, limit {limit})")]
+    Dirty {
+        /// Lower bound in bytes, including existing charges.
+        required: usize,
+        /// Effective limit in bytes.
+        limit: usize,
+    },
+    /// The private tree would exceed its maintenance allowance.
+    #[error("maintenance scratch space (requires at least {required} bytes, limit {limit})")]
+    Scratch {
+        /// Lower bound in bytes, including existing charges.
+        required: u64,
+        /// Effective limit in bytes.
+        limit: u64,
+    },
+    /// Required data pages would exceed the effective file size limit.
+    #[error("checkpoint space (requires at least {required} bytes, limit {limit})")]
+    DataFile {
+        /// Lower bound in bytes, including existing charges.
+        required: u64,
+        /// Effective limit in bytes.
+        limit: u64,
+    },
+    /// The next frame would exceed the log size limit.
+    #[error("log space (requires at least {required} bytes, limit {limit})")]
+    LogFile {
+        /// Lower bound in bytes, including existing charges.
+        required: u64,
+        /// Effective limit in bytes.
+        limit: u64,
+    },
+    /// The filesystem or quota refused an allocation.
+    #[error("storage is full")]
+    StorageFull,
+    /// The allocator could not extend the retired page list.
+    #[error("retired slots (requested {additional} more slots)")]
+    Retirements {
+        /// Number of new page identifiers to record.
+        additional: usize,
+    },
+}
+
+impl Pressure {
+    /// Retry once after a checkpoint, only if there is data to fold.
+    pub(crate) fn checkpoint_can_help(self) -> bool {
+        matches!(
+            self,
+            Self::Dirty { .. } | Self::DataFile { .. } | Self::LogFile { .. } | Self::StorageFull
+        )
+    }
+}
+
 /// An operation failed. Check [`Error::Indeterminate`] before retrying a write.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -43,7 +140,7 @@ pub enum Error {
     },
     /// A smaller transaction, releasing an old snapshot, or increasing a budget may help.
     #[error("resource pressure: {0}")]
-    Pressure(&'static str),
+    Pressure(Pressure),
     /// The host's snapshot lifetime was exceeded.
     #[error("transaction snapshot expired")]
     Expired,

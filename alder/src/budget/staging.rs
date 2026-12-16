@@ -24,7 +24,12 @@ impl Staging {
             let delta = new - old;
             self.0
                 .fetch_update(Relaxed, Relaxed, |free| free.checked_sub(delta))
-                .map_err(|_| Error::Pressure("total staging budget"))?;
+                .map_err(|available| {
+                    Error::Pressure(crate::Pressure::Staging {
+                        requested: delta,
+                        available,
+                    })
+                })?;
         } else {
             self.refund(old - new);
         }

@@ -45,7 +45,9 @@ impl Readers {
                 if v & CLOSED != 0 {
                     Error::Busy
                 } else {
-                    Error::Pressure("too many live transactions")
+                    Error::Pressure(crate::Pressure::Views {
+                        limit: max.min(CLOSED - 1),
+                    })
                 }
             })
     }

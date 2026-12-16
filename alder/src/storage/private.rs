@@ -83,7 +83,7 @@ impl Storage {
             return Ok(());
         }
         match self.part(work, pager, changes, None) {
-            Err(Error::Pressure("tree planning memory")) if changes.len() > 1 => (),
+            Err(Error::Pressure(crate::Pressure::Planning { .. })) if changes.len() > 1 => (),
             other => return other,
         }
         // Protect both the committed base and the private root at entry.
@@ -116,7 +116,7 @@ impl Storage {
         let right = changes.split_off(&mid);
         for half in [changes, right] {
             match self.part(work, pager, &half, Some(frozen)) {
-                Err(Error::Pressure("tree planning memory")) if half.len() > 1 => {
+                Err(Error::Pressure(crate::Pressure::Planning { .. })) if half.len() > 1 => {
                     self.parts(work, pager, half, frozen)?
                 }
                 other => other?,
@@ -137,7 +137,10 @@ impl Storage {
             .edit_bounded(pager, changes, self.limits.dirty)?;
         let additional = work.extra_pages() + plan.tree.dirty_count();
         if additional > work.extra_slots {
-            return Err(Error::Pressure("maintenance scratch space"));
+            return Err(Error::Pressure(crate::Pressure::Scratch {
+                required: additional.saturating_mul(super::BLOCK),
+                limit: work.extra_slots * super::BLOCK,
+            }));
         }
         let needed = work.origin.live + additional;
         let d = self.device.as_ref();

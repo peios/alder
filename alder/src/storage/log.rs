@@ -91,9 +91,15 @@ impl Log {
             .ok_or(Error::Limit("log file size"))?;
         if data > limits.data || log > limits.log {
             return Err(Error::Pressure(if data > limits.data {
-                "checkpoint space"
+                crate::Pressure::DataFile {
+                    required: data,
+                    limit: limits.data,
+                }
             } else {
-                "log space"
+                crate::Pressure::LogFile {
+                    required: log,
+                    limit: limits.log,
+                }
             }));
         }
         let mut next = self.proof;
@@ -106,7 +112,7 @@ impl Log {
             if minimum > old {
                 d.grow(file, minimum).map_err(|e| match e.kind() {
                     io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
-                        Error::Pressure("storage is full")
+                        Error::Pressure(crate::Pressure::StorageFull)
                     }
                     _ => Error::Io(e),
                 })?;
@@ -256,7 +262,7 @@ fn grow(d: &dyn Device, file: FileId, old: u64, need: u64, limit: u64) -> Result
                 if n != need {
                     n = need;
                 } else {
-                    return Err(Error::Pressure("storage is full"));
+                    return Err(Error::Pressure(crate::Pressure::StorageFull));
                 }
             }
             Err(e) => return Err(e.into()),

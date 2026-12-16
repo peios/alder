@@ -8,7 +8,7 @@ use crate::pending::Pending;
 use crate::storage::{COPY_BODY, Storage};
 use crate::store::{Catalog, join};
 use crate::tree::Tree;
-use crate::{Durability, Error, ReadTransaction, Receipt, Result, Stamp};
+use crate::{Durability, Error, Pressure, ReadTransaction, Receipt, Result, Stamp};
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{
@@ -189,6 +189,7 @@ struct HistoryRequest {
     // None when all values were already captured. Otherwise the budget
     // left for values after charging keys and version metadata.
     load_bytes: Option<usize>,
+    limit: usize,
 }
 
 impl HistoryRequest {
@@ -196,9 +197,13 @@ impl HistoryRequest {
         if let Some(mut left) = self.load_bytes {
             for (k, value) in &mut self.rows {
                 let old = tree.get(pager, k)?;
-                left = left
-                    .checked_sub(old.as_ref().map_or(0, Vec::len))
-                    .ok_or(Error::Pressure("snapshot history"))?;
+                let bytes = old.as_ref().map_or(0, Vec::len);
+                left = left.checked_sub(bytes).ok_or_else(|| {
+                    Error::Pressure(Pressure::History {
+                        required: (self.limit - left).saturating_add(bytes),
+                        limit: self.limit,
+                    })
+                })?;
                 *value = old.map(Into::into);
             }
         }
@@ -229,9 +234,16 @@ impl Published {
             return Ok(HistoryRequest {
                 rows: Changes::new(),
                 load_bytes: None,
+                limit: self.budget.history_bytes,
             });
         };
         let room = self.history_room();
+        let history_pressure = |extra| {
+            Error::Pressure(Pressure::History {
+                required: self.history.bytes().saturating_add(extra),
+                limit: self.budget.history_bytes,
+            })
+        };
         let missing = captured.is_none();
         let rows = if let Some(rows) = captured {
             rows
@@ -242,18 +254,22 @@ impl Published {
                     continue;
                 }
                 if rows.len() >= room / crate::history::VERSION_COST {
-                    return Err(Error::Pressure("snapshot history"));
+                    return Err(history_pressure(
+                        (rows.len() + 1) * crate::history::VERSION_COST,
+                    ));
                 }
                 rows.insert(k.clone(), None);
             }
             rows
         };
+        let extra = self.history.additional(newest, &rows);
         let left = room
-            .checked_sub(self.history.additional(newest, &rows))
-            .ok_or(Error::Pressure("snapshot history"))?;
+            .checked_sub(extra)
+            .ok_or_else(|| history_pressure(extra))?;
         Ok(HistoryRequest {
             rows,
             load_bytes: missing.then_some(left),
+            limit: self.budget.history_bytes,
         })
     }
 }
@@ -337,12 +353,8 @@ impl Inner {
 
     fn process(&self, jobs: &mut [Request], disk: &mut Option<Storage>) {
         let mut result = self.publish(jobs, disk);
-        if matches!(
-            result,
-            Err(Error::Pressure(
-                "dirty memory budget" | "log space" | "checkpoint space" | "storage is full"
-            ))
-        ) && let Some(storage) = disk.as_mut().filter(|d| d.pending() && !d.stopped())
+        if matches!(result, Err(Error::Pressure(reason)) if reason.checkpoint_can_help())
+            && let Some(storage) = disk.as_mut().filter(|d| d.pending() && !d.stopped())
         {
             // An unsuccessful admission has installed nothing. A checkpoint
             // can free capacity. Rebuild the entire decision on its new root.
@@ -437,7 +449,10 @@ impl Inner {
         } else {
             let plan = tree.edit_bounded(&self.pager, &group.changes, dirty_budget)?;
             if plan.tree.memory() > dirty_budget {
-                return Err(Error::Pressure("memory database size"));
+                return Err(Error::Pressure(Pressure::Memory {
+                    required: plan.tree.memory(),
+                    limit: dirty_budget,
+                }));
             }
             let mut view = self.visible.write().unwrap();
             let newest = self.newest_other(jobs);

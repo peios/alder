@@ -1,4 +1,4 @@
-use alder::{Database, Durability, Error, MemoryBudget, Options, Scan};
+use alder::{Database, Durability, Error, MemoryBudget, Options, Pressure, Scan};
 use std::sync::Barrier;
 
 #[test]
@@ -17,7 +17,7 @@ fn adjusting_staging_uses_the_current_charge_and_refunds_exactly() -> alder::Res
     limits.staging_bytes = held - 1;
     assert!(matches!(
         db.set_memory_budget(limits),
-        Err(Error::Pressure(_))
+        Err(Error::Pressure(Pressure::Staging { requested, available })) if requested == available + 1
     ));
     assert_eq!(db.memory_budget(), MemoryBudget::default());
     limits.staging_bytes = held;
@@ -27,7 +27,10 @@ fn adjusting_staging_uses_the_current_charge_and_refunds_exactly() -> alder::Res
     assert!(matches!(second.put(&s, "b", [1]), Err(Error::Pressure(_))));
     assert!(matches!(
         tx.put(&s, "a", [2; 2049]),
-        Err(Error::Pressure(_))
+        Err(Error::Pressure(Pressure::Staging {
+            requested: 1,
+            available: 0
+        }))
     ));
     assert_eq!(tx.get(&s, "a")?, Some(vec![0; 2048]));
     tx.put(&s, "a", [3])?;
@@ -55,7 +58,7 @@ fn adjusting_staging_uses_the_current_charge_and_refunds_exactly() -> alder::Res
     limits.dirty_bytes = 1;
     assert!(matches!(
         db.set_memory_budget(limits),
-        Err(Error::Pressure(_))
+        Err(Error::Pressure(Pressure::Memory { required,limit:1 })) if required > 1
     ));
     limits.staging_bytes = 0;
     assert!(matches!(
@@ -82,7 +85,7 @@ fn shrinking_history_preserves_snapshot_and_evidence() -> alder::Result<()> {
     next.cache_bytes = 0;
     assert!(matches!(
         db.set_memory_budget(next),
-        Err(Error::Pressure(_))
+        Err(Error::Pressure(Pressure::History { required,limit:0 })) if required == db.stats().history_bytes && required > 0
     ));
     assert_eq!(db.memory_budget(), old);
     assert!(reader.get(&s, "key")?.is_none());
@@ -93,7 +96,9 @@ fn shrinking_history_preserves_snapshot_and_evidence() -> alder::Result<()> {
     let held = db.read()?;
     let mut blocked = db.write()?;
     blocked.put(&s, "key", "y")?;
-    assert!(matches!(blocked.commit(), Err(Error::Pressure(_))));
+    assert!(
+        matches!(blocked.commit(), Err(Error::Pressure(Pressure::History {required,limit:0})) if required > 0)
+    );
     db.set_memory_budget(old)?;
     let mut allowed = db.write()?;
     allowed.put(&s, "key", "z")?;
@@ -195,4 +200,31 @@ fn growing_while_concurrent_writers_reserve_and_refund_never_overspends() {
     });
     assert_eq!(db.stats().staging_bytes, 0);
     db.set_memory_budget(MemoryBudget::default()).unwrap();
+}
+
+#[test]
+fn limits_report_the_resource_and_unit_without_parsing_text() -> alder::Result<()> {
+    let mut opts = Options::default();
+    opts.max_views = 1;
+    let db = opts.memory()?;
+    let held = db.read()?;
+    assert!(matches!(
+        db.write(),
+        Err(Error::Pressure(Pressure::Views { limit: 1 }))
+    ));
+    drop(held);
+    let dir = tempfile::tempdir()?;
+    let db = Database::create(dir.path().join("pressure"))?;
+    let store = db.create_store("data")?;
+    let mut limits = alder::MaintenanceOptions::default();
+    limits.scratch_bytes = 0;
+    let mut bulk = db.maintenance(limits)?;
+    bulk.put(&store, "z", "z")?;
+    assert!(
+        matches!(bulk.stage(), Err(Error::Pressure(Pressure::Scratch{required,limit:0})) if required>=4096)
+    );
+    drop(bulk);
+    let snapshot = db.read()?;
+    assert!(snapshot.get(&store, "z")?.is_none());
+    Ok(())
 }

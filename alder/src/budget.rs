@@ -98,14 +98,20 @@ impl Database {
 
         let mut view = db.visible.write().unwrap();
         if view.tree.memory() > target.dirty_bytes {
-            return Err(Error::Pressure("memory database size"));
+            return Err(Error::Pressure(crate::Pressure::Memory {
+                required: view.tree.memory(),
+                limit: target.dirty_bytes,
+            }));
         }
         if view.history.bytes() > target.history_bytes {
             let mut registry = db.registry.lock().unwrap();
             registry.expire();
             view.prune(&registry, db.persistent);
             if view.history.bytes() > target.history_bytes {
-                return Err(Error::Pressure("snapshot history"));
+                return Err(Error::Pressure(crate::Pressure::History {
+                    required: view.history.bytes(),
+                    limit: target.history_bytes,
+                }));
             }
         }
 

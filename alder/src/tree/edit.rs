@@ -111,7 +111,7 @@ impl Tree {
                 required: plan.tree.memory(),
             }),
             // Do not finish an oversized plan just to measure it.
-            Err(Error::Pressure("tree planning memory")) => Err(Error::RecoveryBudget {
+            Err(Error::Pressure(crate::Pressure::Planning { .. })) => Err(Error::RecoveryBudget {
                 required: budget.saturating_add(1),
             }),
             other => other,
@@ -753,7 +753,10 @@ fn group_len(entries: &[SplitEntry<'_>]) -> usize {
 fn charge(remaining: &mut usize, n: usize) -> Result<()> {
     *remaining = remaining
         .checked_sub(n)
-        .ok_or(Error::Pressure("tree planning memory"))?;
+        .ok_or(Error::Pressure(crate::Pressure::Planning {
+            requested: n,
+            available: *remaining,
+        }))?;
     Ok(())
 }
 

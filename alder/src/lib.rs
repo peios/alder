@@ -38,7 +38,7 @@ mod write;
 
 pub use budget::MemoryBudget;
 pub use engine::{Database, Stats};
-pub use error::{Error, Result};
+pub use error::{Error, Pressure, Result};
 pub use maintenance::{Maintenance, MaintenanceOptions};
 pub use options::{Durability, Isolation, Options, PageChecks, SpaceReserve};
 pub use position::{DatabaseId, Position, Receipt, Stamp};

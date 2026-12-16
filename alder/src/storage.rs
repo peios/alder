@@ -185,7 +185,7 @@ impl Storage {
                 }
                 match tree.edit_bounded(pager, &changes, limits.dirty) {
                     Ok(plan) if storage.dirty_cost(&plan) <= limits.dirty => break plan,
-                    Ok(_) | Err(Error::Pressure("tree planning memory")) => (),
+                    Ok(_) | Err(Error::Pressure(crate::Pressure::Planning { .. })) => (),
                     Err(e) => return Err(e),
                 }
                 // Keep the exact continuation of the old chain in both
@@ -398,15 +398,28 @@ impl Storage {
             .current
             .edit_recording(pager, changes, self.limits.dirty, before_bytes)
             .map_err(|e| match e {
-                Error::Pressure("tree planning memory") if !self.pending() => {
+                Error::Pressure(crate::Pressure::Planning { .. }) if !self.pending() => {
                     Error::Limit("dirty memory budget")
                 }
-                Error::Pressure("tree planning memory") => Error::Pressure("dirty memory budget"),
+                Error::Pressure(crate::Pressure::Planning {
+                    requested,
+                    available,
+                }) => Error::Pressure(crate::Pressure::Dirty {
+                    required: self
+                        .limits
+                        .dirty
+                        .saturating_sub(available)
+                        .saturating_add(requested),
+                    limit: self.limits.dirty,
+                }),
                 other => other,
             })?;
         if self.dirty_cost(&plan) > self.limits.dirty {
             return Err(if self.pending() {
-                Error::Pressure("dirty memory budget")
+                Error::Pressure(crate::Pressure::Dirty {
+                    required: self.dirty_cost(&plan),
+                    limit: self.limits.dirty,
+                })
             } else {
                 Error::Limit("dirty memory budget")
             });
@@ -537,7 +550,11 @@ impl Prepared<'_> {
         storage
             .retired
             .try_reserve(plan.retired.len())
-            .map_err(|_| Error::Pressure("retired slots"))?;
+            .map_err(|_| {
+                Error::Pressure(crate::Pressure::Retirements {
+                    additional: plan.retired.len(),
+                })
+            })?;
         match storage
             .log
             .ensure(storage.device.as_ref(), storage.limits, slots, bytes)
