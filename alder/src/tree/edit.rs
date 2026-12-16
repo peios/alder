@@ -324,6 +324,9 @@ impl Patch<'_> {
         self.merge(Some(src.view()), edits, depth)
     }
 
+    // Keep 4 KiB page temporaries out of the recursive traversal. Long
+    // keys may recurse through more than twenty suffix trees.
+    #[inline(never)]
     fn try_fast_inline(
         &mut self,
         src: SourceLeaf<'_>,
@@ -464,6 +467,20 @@ impl Patch<'_> {
             }
             return leaves(out, &mut self.remaining).map(Some);
         };
+        self.replace_suffix(old_node, old_leaf, known_min, s_idx, child)
+            .map(Some)
+    }
+
+    #[inline(never)]
+    fn replace_suffix(
+        &mut self,
+        old_node: &Node,
+        old_leaf: &Leaf,
+        known_min: Option<&Bytes>,
+        s_idx: usize,
+        child: Link,
+    ) -> Result<Rewritten> {
+        let old_target = &old_leaf.suffixes[s_idx];
         let (old_dirty, old_heap) = old_target.cost();
         let (new_dirty, new_heap) = child.cost();
         let memory = old_node.memory - old_heap + new_heap;
@@ -497,10 +514,10 @@ impl Patch<'_> {
             memory,
             dirty,
         };
-        Ok(Some(Rewritten::One(Child {
+        Ok(Rewritten::One(Child {
             minimum,
             target: Link::Dirty(Arc::new(node)),
-        })))
+        }))
     }
 
     fn merge<'a>(
@@ -748,6 +765,7 @@ fn parents(edges: Vec<Child>, remaining: &mut usize) -> Result<Rewritten> {
     Ok(Rewritten::Many(result))
 }
 
+#[inline(never)]
 fn leaves(items: Vec<Item<'_>>, remaining: &mut usize) -> Result<Rewritten> {
     if items.is_empty() {
         return Ok(Rewritten::Empty);
