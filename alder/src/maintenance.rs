@@ -118,6 +118,37 @@ impl Database {
         };
         Ok(Transaction { read, mode })
     }
+
+    /// Begin [Self::maintenance] with a compact, sorted copy of the entire
+    /// committed contents in place of the base, so pages left sparse by
+    /// deletions become free for reuse after publication. The data file
+    /// does not shrink. Store handles, the database identity, the catalog
+    /// and journal keys are preserved. No journal record is added.
+    ///
+    /// The copy is staged in bounded batches before this returns and counts
+    /// toward every limit. Allow enough `scratch_bytes` for the compacted
+    /// tree and working pages. Each copied row counts as one edit, including
+    /// catalog rows. A temporary reader occupies one view slot during the
+    /// copy and can expire under [crate::Options::view_lifetime].
+    /// Add further changes if needed,
+    /// then [Maintenance::try_publish] at the next sequence, or drop to keep
+    /// the original. Readers continue on the original until publication.
+    pub fn repack(&self, limits: MaintenanceOptions) -> Result<Maintenance> {
+        let mut m = self.maintenance(limits)?;
+        let source = self.read()?;
+        // Maintenance excluded ordinary writes before the read began.
+        debug_assert_eq!(source.seq, m.read.seq);
+        {
+            let mut writer = self.inner.writer.lock().unwrap();
+            let storage = writer.as_mut().ok_or(Error::MemoryOnly)?;
+            let work = m.mode.work.as_mut().unwrap();
+            storage.reset_private(work)?;
+            m.read.private = Some(work.tree());
+        }
+        source.copy_into(&mut m, &self.inner.options)?;
+        drop(source);
+        Ok(m)
+    }
 }
 
 fn busy<T>(error: TryLockError<T>) -> Error {

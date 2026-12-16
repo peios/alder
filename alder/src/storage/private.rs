@@ -59,6 +59,22 @@ impl Storage {
         })
     }
 
+    /// Replace a fresh private copy of the base with an empty tree, so the
+    /// following stages build a compact replacement. Every original page
+    /// counts as removed. Storage::arena alone keeps them all unavailable
+    /// for allocation, including inside the split path of stage, until the
+    /// switch. Finishing then frees every original slot for reuse.
+    pub(crate) fn reset_private(&self, work: &mut Private) -> Result<()> {
+        self.check_origin(work)?;
+        if work.root != work.origin.root || work.removed != 0 {
+            return Err(Error::Invalid("maintenance already staged changes"));
+        }
+        work.root = None;
+        work.arena = Arena::default();
+        work.removed = work.origin.live;
+        Ok(())
+    }
+
     fn check_origin(&self, work: &Private) -> Result<()> {
         if self.stopped {
             return Err(Error::Stopped);

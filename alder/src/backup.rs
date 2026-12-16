@@ -61,31 +61,38 @@ impl ReadTransaction {
                 max_bytes: u64::MAX,
                 expected: None,
             })?;
-            let mut range = Interval::default();
-            let chunk = Chunk {
-                reverse: false,
-                keys_only: false,
-                rows: 2048.min(options.max_edits),
-                bytes: (options.dirty_bytes / 4).clamp(1, 2 << 20),
-            };
-            loop {
-                let batch = self.chunk(&range, chunk)?;
-                let edits = batch
-                    .rows
-                    .into_iter()
-                    .map(|(k, v)| (k.into(), Some(v.into())))
-                    .collect();
-                stage(&mut dest, edits)?;
-                match batch.resume {
-                    Some(last) => range.advance(last, false),
-                    None => break,
-                }
-            }
+            self.copy_into(&mut dest, options)?;
             dest.read.catalog =
                 Catalog::load(dest.read.private.as_ref().unwrap(), &db.inner.pager)?;
             dest.publish_at(self.seq)?;
             Ok(db)
         })
+    }
+
+    /// Stage every row of this view, catalog included, into an empty
+    /// private tree in bounded batches sized from the given options. The
+    /// destination's catalog and publication remain the caller's choice.
+    pub(crate) fn copy_into(&self, dest: &mut Maintenance, options: &Options) -> Result<()> {
+        let mut range = Interval::default();
+        let chunk = Chunk {
+            reverse: false,
+            keys_only: false,
+            rows: 2048.min(options.max_edits),
+            bytes: (options.dirty_bytes / 4).clamp(1, 2 << 20),
+        };
+        loop {
+            let batch = self.chunk(&range, chunk)?;
+            let edits = batch
+                .rows
+                .into_iter()
+                .map(|(k, v)| (k.into(), Some(v.into())))
+                .collect();
+            stage(dest, edits)?;
+            match batch.resume {
+                Some(last) => range.advance(last, false),
+                None => return Ok(()),
+            }
+        }
     }
 }
 

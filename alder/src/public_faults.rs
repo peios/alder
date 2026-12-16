@@ -166,6 +166,8 @@ enum Op<'a> {
     Checkpoint,
     /// Publish these requests together, staging after each.
     Maintain(&'a [u8]),
+    /// Copy every live row into new pages and publish one additional request.
+    Repack(u8),
     /// Stage these requests, then drop the transaction.
     Abandon(&'a [u8]),
 }
@@ -293,6 +295,13 @@ impl Run {
                 tx.commit().map(Some)
             }),
             Op::Maintain(requests) => self.maintain(&mut state, requests, true),
+            Op::Repack(n) => self
+                .db
+                .repack(MaintenanceOptions::default())
+                .and_then(|mut tx| {
+                    step(&mut tx, &mut state, n, next)?;
+                    tx.try_publish().map(Some)
+                }),
             Op::Abandon(requests) => self.maintain(&mut state, requests, false),
         };
         let published = match &result {
@@ -487,6 +496,7 @@ fn interruptions_keep_every_store_and_exported_position_together() {
         Op::Abandon(&[9, 12]),
         Op::Commit(7, Process),
         Op::Maintain(&[10, 12, 15]),
+        Op::Repack(18),
         Op::Commit(13, Process),
         Op::Commit(16, Durable),
     ] {
@@ -766,6 +776,21 @@ fn maintenance_failures_tell_the_truth_about_the_whole_change() {
         ],
     );
     assert!(seen.retried > 0 && seen.refused > 0 && seen.failed > 0);
+    assert!(seen.kept > 0 && seen.lost > 0);
+}
+
+#[test]
+fn repack_interruption_preserves_the_old_or_new_catalog_pages_and_journal() {
+    let seen = fail_each_call(
+        &small(),
+        &[
+            Op::Commit(3, Durable),
+            Op::Commit(6, Process),
+            Op::Repack(12),
+            Op::Commit(18, Durable),
+        ],
+    );
+    assert!(seen.failed > 0 && seen.refused > 0 && seen.unknown > 0);
     assert!(seen.kept > 0 && seen.lost > 0);
 }
 
