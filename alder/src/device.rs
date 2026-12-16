@@ -53,6 +53,9 @@ use std::path::{Component, Path};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod allocation;
+
 /// Name of the data file inside a database directory.
 pub(crate) const DATA_FILE_NAME: &str = "data.alder";
 
@@ -314,19 +317,7 @@ impl Device for Files {
         // On supported Linux filesystems reserve them without changing
         // contents. The zero-fill fallback must NEVER run over existing data.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        loop {
-            match rustix::fs::fallocate(
-                &handle.file,
-                rustix::fs::FallocateFlags::empty(),
-                0,
-                through,
-            ) {
-                Ok(()) => break,
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => break,
-                Err(error) => return Err(error.into()),
-            }
-        }
+        allocation::restore(&handle.file, through)?;
         Ok(())
     }
 
@@ -801,7 +792,7 @@ mod tests {
         }
     }
 
-    fn temp_dir() -> tempfile::TempDir {
+    pub(super) fn temp_dir() -> tempfile::TempDir {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/device-tests");
         std::fs::create_dir_all(&base).unwrap();
         tempfile::Builder::new()
