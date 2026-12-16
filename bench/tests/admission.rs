@@ -154,6 +154,25 @@ fn shrink_and_private_edit_cannot_both_claim_the_same_credits() {
 }
 
 #[test]
+fn partial_shrink_spends_only_free_credits_at_its_linearization_point() {
+    loom::model(|| {
+        let staging = Arc::new(Staging::new(100));
+        staging.replace(0, 40).unwrap();
+        let writer = {
+            let staging = staging.clone();
+            thread::spawn(move || staging.replace(0, 50).is_ok())
+        };
+        let limit = staging.shrink_to(100, 30);
+        let charged = if writer.join().unwrap() { 90 } else { 40 };
+        assert_eq!(limit, charged);
+        assert_eq!(staging.used(limit), charged);
+        staging.refund(charged);
+        assert_eq!(staging.shrink_to(limit, 30), 30);
+        assert_eq!(staging.used(30), 0);
+    });
+}
+
+#[test]
 fn concurrent_refund_replace_and_resize_conserve_the_budget() {
     loom::model(|| {
         let staging = Arc::new(Staging::new(100));

@@ -69,6 +69,31 @@ fn adjusting_staging_uses_the_current_charge_and_refunds_exactly() -> alder::Res
 }
 
 #[test]
+fn gradual_staging_shrink_preserves_each_outstanding_charge() -> alder::Result<()> {
+    let db = Database::memory()?;
+    let store = db.create_store("s")?;
+    let mut a = db.write()?;
+    let mut b = db.write()?;
+    a.put(&store, "a", [1; 800])?;
+    b.put(&store, "b", [2; 900])?;
+    let used = a.staged_bytes() + b.staged_bytes();
+    assert!(matches!(db.shrink_staging_to(0), Err(Error::Invalid(_))));
+    assert_eq!(db.shrink_staging_to(512)?, used);
+    assert_eq!(db.shrink_staging_to(usize::MAX)?, used);
+    assert_eq!(db.memory_budget().staging_bytes, used);
+    assert!(matches!(b.put(&store, "c", []), Err(Error::Pressure(_))));
+    a.commit()?;
+    assert_eq!(db.memory_budget().staging_bytes, used);
+    assert_eq!(db.shrink_staging_to(512)?, b.staged_bytes());
+    b.commit()?;
+    assert_eq!(db.shrink_staging_to(512)?, 512);
+    assert_eq!(db.stats().staging_bytes, 0);
+    assert_eq!(db.read()?.get(&store, "a")?.unwrap(), [1; 800]);
+    assert_eq!(db.read()?.get(&store, "b")?.unwrap(), [2; 900]);
+    Ok(())
+}
+
+#[test]
 fn shrinking_history_preserves_snapshot_and_evidence() -> alder::Result<()> {
     let db = Database::memory()?;
     let s = db.create_store("s")?;

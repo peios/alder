@@ -47,4 +47,15 @@ impl Staging {
     pub(crate) fn resize(&self, old: usize, new: usize) -> Result<()> {
         self.replace(new, old)
     }
+
+    /// Take whatever part of the requested reduction is free right now.
+    /// As with resize, the caller serializes changes to the total limit.
+    pub(crate) fn shrink_to(&self, old: usize, target: usize) -> usize {
+        let wanted = old.saturating_sub(target);
+        let free = self
+            .0
+            .try_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(wanted)))
+            .expect("partial shrink always has a result");
+        old - wanted.min(free)
+    }
 }

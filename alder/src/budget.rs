@@ -59,6 +59,30 @@ impl Database {
         view.budget.cache_bytes = bytes;
     }
 
+    /// Reduce the shared staging limit toward `target` and return the new
+    /// limit in bytes. A larger target leaves the current limit unchanged.
+    /// A zero target is invalid. During maintenance this returns [Error::Busy].
+    ///
+    /// Unlike [Self::set_memory_budget], this can make partial progress.
+    /// It takes available space out of circulation without cancelling any
+    /// pending edits. If the returned limit exceeds the target, call again
+    /// after writers finish. No further reduction happens automatically.
+    pub fn shrink_staging_to(&self, target: usize) -> Result<usize> {
+        if target == 0 {
+            return Err(Error::Invalid("zero staging budget"));
+        }
+        let db = &self.inner;
+        let mut view = db.visible.write().map_err(|_| Error::Stopped)?;
+        db.check()?;
+        let reg = db.registry.lock().map_err(|_| Error::Stopped)?;
+        if reg.gate() != Gate::Open {
+            return Err(Error::Busy);
+        }
+        let limit = &mut view.budget.staging_bytes;
+        *limit = db.staging.shrink_to(*limit, target);
+        Ok(*limit)
+    }
+
     /// Apply new targets to this opening. Per-transaction limits, view
     /// lifetimes and file sizes are unchanged. Changing the full budget
     /// during maintenance returns [Error::Busy].
