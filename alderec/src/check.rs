@@ -103,7 +103,7 @@ impl<R: Record> Collection<R> {
         }
         let mut next = Included(vec![0, 0]);
         loop {
-            let scan = Scan::range((next, Excluded(vec![0, 1]))).limit(rows);
+            let scan = Scan::from_bounds(next, Excluded(vec![0, 1])).limit(rows);
             let mut keys = work.keys(&self.store, scan)?;
             if keys.is_empty() {
                 break;

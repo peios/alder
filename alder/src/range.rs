@@ -52,11 +52,25 @@ impl Scan {
 
     /// Any bounded or half-bounded range. For example, `Scan::range("b".."d")`.
     pub fn range<K: AsRef<[u8]>, R: RangeBounds<K>>(range: R) -> Self {
-        let copy = |bound: Bound<&K>| bound.map(|k| Bytes::from(k.as_ref()));
+        Self::from_bounds(range.start_bound(), range.end_bound())
+    }
+
+    /// Choose inclusive or exclusive endpoints explicitly. Useful for
+    /// continuing after the last key returned by a previous scan.
+    ///
+    /// ```
+    /// use alder::Scan;
+    /// use std::ops::Bound::{Excluded, Unbounded};
+    /// let last: &[u8] = b"london";
+    /// let rest = Scan::from_bounds(Excluded(last), Unbounded);
+    /// assert_eq!(rest.bounds(), (Excluded(last), Unbounded));
+    /// ```
+    pub fn from_bounds<K: AsRef<[u8]>>(low: Bound<K>, high: Bound<K>) -> Self {
+        let copy = |bound: Bound<K>| bound.map(|k| Bytes::from(k.as_ref()));
         Self {
             interval: Interval {
-                low: copy(range.start_bound()),
-                high: copy(range.end_bound()),
+                low: copy(low),
+                high: copy(high),
             },
             ..Self::default()
         }

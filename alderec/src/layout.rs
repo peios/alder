@@ -213,7 +213,7 @@ impl Path {
 
     pub(crate) fn scan(self, requested: &Scan) -> Scan {
         let (start, end) = requested.bounds();
-        let mut scan = Scan::range((self.bound(start, true), self.bound(end, false)));
+        let mut scan = Scan::from_bounds(self.bound(start, true), self.bound(end, false));
         if requested.is_reversed() {
             scan = scan.reverse()
         }

@@ -663,9 +663,8 @@ fn bounds_on_raw_keys_with_zero_and_ff_bytes() {
         ids(&[b"a\0", b"\xff"]),
         "an excluded lower bound skips the whole equal group"
     );
-    // Borrowed slice bounds need the key type named: `(Bound<&[u8]>, Bound<&[u8]>)`
-    // is a `RangeBounds` of both `&[u8]` and `[u8]`.
-    let borrowed = Scan::range::<&[u8], _>((Excluded(&b"a"[..]), Unbounded));
+    // Explicit endpoints disambiguate borrowed slice keys.
+    let borrowed = Scan::from_bounds(Excluded(&b"a"[..]), Unbounded);
     assert_eq!(
         item_scan(&tx, &coll, "word", borrowed),
         ids(&[b"a\0", b"\xff"])

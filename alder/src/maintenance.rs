@@ -67,6 +67,8 @@ impl Drop for Bulk {
 
 /// An explicitly selected, persistent, exclusive writer. Readers can still
 /// use the committed tree during staging. Drop to abort before publication.
+/// Publishing ends exclusivity. As with an ordinary handle, the transaction
+/// keeps the database files open until the handle itself is dropped.
 pub type Maintenance = Transaction<Bulk>;
 
 impl Database {

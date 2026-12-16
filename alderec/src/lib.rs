@@ -33,6 +33,9 @@ use std::marker::PhantomData;
 /// Keep the key, codec and index extraction deterministic. The stored key is
 /// passed separately to the decoder so it need not be repeated in the value.
 /// The result of decoding must produce the same key and index entries.
+/// Test the round trip before storing real records. Writes do not decode
+/// their own output. An unreadable record with indexes also prevents a
+/// normal update or removal, since both depend on the old index entries.
 pub trait Record: Sized + 'static {
     /// Stable, versioned identifier of the application format, such as
     /// `example.contacts/1`. Change it if an encoding or extractor changes.

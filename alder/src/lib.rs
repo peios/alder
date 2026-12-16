@@ -23,11 +23,11 @@ mod pending;
 mod position;
 #[cfg(test)]
 mod public_faults;
-#[cfg(test)]
-mod reserve_tests;
 mod range;
 mod read;
 mod redo;
+#[cfg(test)]
+mod reserve_tests;
 mod storage;
 mod store;
 mod tree;
