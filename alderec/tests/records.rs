@@ -825,7 +825,11 @@ fn bounds_on_raw_keys_with_zero_and_ff_bytes() {
 
 #[test]
 fn random_selections_match_the_model() {
-    for seed in 0..12u64 {
+    selections(0..12);
+}
+
+fn selections(seeds: impl IntoIterator<Item = u64>) {
+    for seed in seeds {
         let db = memory(Isolation::Serializable);
         let coll = contacts(&db);
         let mut rng = Rng(seed);
@@ -938,7 +942,11 @@ fn queries_accept_varied_byte_containers() {
 
 #[test]
 fn random_transactions_match_the_model() {
-    for seed in 100..110u64 {
+    transactions(100..110);
+}
+
+fn transactions(seeds: impl IntoIterator<Item = u64>) {
+    for seed in seeds {
         let db = memory(Isolation::Serializable);
         let coll = contacts(&db);
         let mut rng = Rng(seed);
@@ -996,8 +1004,25 @@ fn random_transactions_match_the_model() {
 /// committed writers applied in order, and unique claims never duplicate.
 #[test]
 fn concurrent_writers_never_break_unique_claims() {
+    concurrent(200..206, true);
+}
+
+#[test]
+#[ignore = "vary ALDER_SEED to check typed records against the consumer model"]
+fn seeded_records() {
+    let seed = std::env::var("ALDER_SEED")
+        .map(|raw| raw.parse::<u64>().expect("numeric ALDER_SEED"))
+        .unwrap_or(1);
+    selections([seed]);
+    transactions([seed]);
+    // Require actual conflicts in the fixed coverage traces only. A
+    // randomly generated sequence of non-overlapping edits is legal.
+    concurrent([seed], false);
+}
+
+fn concurrent(seeds: impl IntoIterator<Item = u64> + Clone, require_conflict: bool) {
     for isolation in [Isolation::Snapshot, Isolation::Serializable] {
-        for seed in 200..206u64 {
+        for seed in seeds.clone() {
             let db = memory(isolation);
             let coll = contacts(&db);
             let mut rng = Rng(seed);
@@ -1052,7 +1077,7 @@ fn concurrent_writers_never_break_unique_claims() {
                 check(&view, &coll, &committed, &mut rng, &ctx);
             }
             assert!(
-                conflicts > 0,
+                !require_conflict || conflicts > 0,
                 "{isolation:?} seed {seed}: workload produced no conflicts"
             );
         }
