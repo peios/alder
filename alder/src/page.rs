@@ -80,6 +80,24 @@ pub(crate) struct Entry<'a> {
     pub(crate) overflow: bool,
 }
 
+/// One entry whose key is split across two borrowed slices (`key_head` then
+/// `key_tail`), allowing repacking directly from an existing page without
+/// materialising full keys.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SplitEntry<'a> {
+    pub(crate) key_head: &'a [u8],
+    pub(crate) key_tail: &'a [u8],
+    pub(crate) value: &'a [u8],
+    /// In a leaf, the value is an overflow descriptor. Always clear in a branch.
+    pub(crate) overflow: bool,
+}
+
+impl SplitEntry<'_> {
+    fn key_len(&self) -> Option<usize> {
+        self.key_head.len().checked_add(self.key_tail.len())
+    }
+}
+
 /// A validated, canonical, immutable page image.
 #[derive(Clone)]
 pub(crate) struct Page {
@@ -100,6 +118,106 @@ impl fmt::Debug for Page {
 /// Length of the longest common prefix of `a` and `b`.
 fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+fn cmp_parts<'a, 'b>(
+    mut a1: &'a [u8],
+    mut a2: &'a [u8],
+    mut b1: &'b [u8],
+    mut b2: &'b [u8],
+) -> Ordering {
+    if a2.is_empty() && b2.is_empty() {
+        return a1.cmp(b1);
+    }
+    if a1.len() == b1.len() && std::ptr::eq(a1.as_ptr(), b1.as_ptr()) {
+        return a2.cmp(b2);
+    }
+    loop {
+        if a1.is_empty() {
+            if a2.is_empty() {
+                return if b1.is_empty() && b2.is_empty() {
+                    Ordering::Equal
+                } else {
+                    Ordering::Less
+                };
+            }
+            a1 = a2;
+            a2 = &[];
+        }
+        if b1.is_empty() {
+            if b2.is_empty() {
+                return Ordering::Greater;
+            }
+            b1 = b2;
+            b2 = &[];
+        }
+        let n = a1.len().min(b1.len());
+        match a1[..n].cmp(&b1[..n]) {
+            Ordering::Equal => {
+                a1 = &a1[n..];
+                b1 = &b1[n..];
+            }
+            ord => return ord,
+        }
+    }
+}
+
+fn common_prefix_parts<'a, 'b>(
+    mut a1: &'a [u8],
+    mut a2: &'a [u8],
+    mut b1: &'b [u8],
+    mut b2: &'b [u8],
+) -> usize {
+    if a2.is_empty() && b2.is_empty() {
+        return common_prefix(a1, b1);
+    }
+    if a1.len() == b1.len() && std::ptr::eq(a1.as_ptr(), b1.as_ptr()) {
+        return a1.len() + common_prefix(a2, b2);
+    }
+    let mut matched = 0;
+    loop {
+        if a1.is_empty() {
+            if a2.is_empty() {
+                return matched;
+            }
+            a1 = a2;
+            a2 = &[];
+        }
+        if b1.is_empty() {
+            if b2.is_empty() {
+                return matched;
+            }
+            b1 = b2;
+            b2 = &[];
+        }
+        let n = a1.len().min(b1.len());
+        let eq = common_prefix(&a1[..n], &b1[..n]);
+        matched += eq;
+        if eq < n {
+            return matched;
+        }
+        a1 = &a1[n..];
+        b1 = &b1[n..];
+    }
+}
+
+fn copy_parts_prefix(head: &[u8], tail: &[u8], len: usize, dst: &mut [u8]) {
+    let from_head = len.min(head.len());
+    dst[..from_head].copy_from_slice(&head[..from_head]);
+    let from_tail = len - from_head;
+    if from_tail > 0 {
+        dst[from_head..].copy_from_slice(&tail[..from_tail]);
+    }
+}
+
+fn copy_parts_from(head: &[u8], tail: &[u8], start: usize, dst: &mut [u8]) {
+    if start < head.len() {
+        let head_rest = &head[start..];
+        dst[..head_rest.len()].copy_from_slice(head_rest);
+        dst[head_rest.len()..].copy_from_slice(tail);
+    } else {
+        dst.copy_from_slice(&tail[start - head.len()..]);
+    }
 }
 
 /// Number of bytes a page holding `entries` would use, or `None` if they do
@@ -128,6 +246,31 @@ fn encoded_len(entries: &[Entry<'_>]) -> Option<usize> {
     Some(total)
 }
 
+fn encoded_len_split(entries: &[SplitEntry<'_>]) -> Option<usize> {
+    let prefix = match entries {
+        [] => 0,
+        [only] => only.key_len()?,
+        [first, .., last] => {
+            common_prefix_parts(first.key_head, first.key_tail, last.key_head, last.key_tail)
+        }
+    };
+    let mut total = HEADER.checked_add(prefix)?;
+    if total > SIZE {
+        return None;
+    }
+    for entry in entries {
+        let suffix = entry.key_len()?.saturating_sub(prefix);
+        total = total
+            .checked_add(SLOT)?
+            .checked_add(suffix)?
+            .checked_add(entry.value.len())?;
+        if total > SIZE {
+            return None;
+        }
+    }
+    Some(total)
+}
+
 fn read_u16(bytes: &[u8; SIZE], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
@@ -136,11 +279,97 @@ fn write_u16(bytes: &mut [u8; SIZE], at: usize, value: u16) {
     bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
 }
 
+fn shift_slot(
+    dst: &mut [u8; SIZE],
+    src: &[u8; SIZE],
+    dst_index: usize,
+    src_index: usize,
+    delta: isize,
+) {
+    let src_slot = HEADER + SLOT * src_index;
+    let dst_slot = HEADER + SLOT * dst_index;
+    let key_end = read_u16(src, src_slot);
+    let raw_val = read_u16(src, src_slot + 2);
+    let flag = raw_val & OVERFLOW;
+    let val_end = raw_val & OFFSET_MASK;
+    write_u16(dst, dst_slot, key_end.wrapping_add_signed(delta as i16));
+    write_u16(
+        dst,
+        dst_slot + 2,
+        val_end.wrapping_add_signed(delta as i16) | flag,
+    );
+}
+
 impl Page {
     /// Whether `entries` fit in one page. Agrees with [`Page::pack`] for every
     /// valid (strictly ascending, correctly flagged) input.
     pub(crate) fn fits(entries: &[Entry<'_>]) -> bool {
         encoded_len(entries).is_some()
+    }
+
+    /// Whether `entries` with split keys fit in one page. Agrees with
+    /// [`Page::fits`] and [`Page::pack_split`] for every valid input.
+    pub(crate) fn fits_split(entries: &[SplitEntry<'_>]) -> bool {
+        encoded_len_split(entries).is_some()
+    }
+
+    /// Encodes `entries` with split keys as a canonical page. Produces the
+    /// exact same bytes as [`Page::pack`] on concatenated keys.
+    pub(crate) fn pack_split(kind: Kind, entries: &[SplitEntry<'_>]) -> Option<Page> {
+        encoded_len_split(entries)?;
+        if entries.windows(2).any(|w| {
+            cmp_parts(w[0].key_head, w[0].key_tail, w[1].key_head, w[1].key_tail) != Ordering::Less
+        }) {
+            return None;
+        }
+        if kind == Kind::Branch && entries.iter().any(|e| e.overflow) {
+            return None;
+        }
+        let prefix_len = match entries {
+            [] => 0,
+            [only] => only.key_len()?,
+            [first, .., last] => {
+                common_prefix_parts(first.key_head, first.key_tail, last.key_head, last.key_tail)
+            }
+        };
+
+        let mut bytes = [0u8; SIZE];
+        bytes[..4].copy_from_slice(&MAGIC);
+        bytes[4] = VERSION;
+        bytes[5] = match kind {
+            Kind::Leaf => KIND_LEAF,
+            Kind::Branch => KIND_BRANCH,
+        };
+        write_u16(&mut bytes, 6, entries.len() as u16);
+        write_u16(&mut bytes, 8, prefix_len as u16);
+        let mut at = HEADER + SLOT * entries.len();
+        if let Some(first) = entries.first() {
+            copy_parts_prefix(
+                first.key_head,
+                first.key_tail,
+                prefix_len,
+                &mut bytes[at..at + prefix_len],
+            );
+            at += prefix_len;
+        }
+        for (i, entry) in entries.iter().enumerate() {
+            let suffix_len = entry.key_len()? - prefix_len;
+            copy_parts_from(
+                entry.key_head,
+                entry.key_tail,
+                prefix_len,
+                &mut bytes[at..at + suffix_len],
+            );
+            at += suffix_len;
+            let key_end = at as u16;
+            bytes[at..at + entry.value.len()].copy_from_slice(entry.value);
+            at += entry.value.len();
+            let flag = if entry.overflow { OVERFLOW } else { 0 };
+            let slot = HEADER + SLOT * i;
+            write_u16(&mut bytes, slot, key_end);
+            write_u16(&mut bytes, slot + 2, at as u16 | flag);
+        }
+        Some(Page { bytes })
     }
 
     /// Encodes `entries` as a page. Returns `None` if they do not fit, are not
@@ -373,6 +602,176 @@ impl Page {
         }
     }
 
+    /// The key of entry `index` as its shared prefix and per-entry suffix.
+    /// Panics if `index` is out of range.
+    pub(crate) fn key_parts(&self, index: usize) -> (&[u8], &[u8]) {
+        self.check(index);
+        (self.prefix(), self.suffix(index))
+    }
+
+    /// Whether every entry has a non-overflow value and a key strictly shorter
+    /// than `key_limit`.
+    pub(crate) fn all_short_inline(&self, key_limit: usize) -> bool {
+        let len = self.len();
+        let prefix_len = self.prefix_len();
+        if prefix_len >= key_limit {
+            return len == 0;
+        }
+        let max_suffix = key_limit - prefix_len;
+        let mut start = HEADER + SLOT * len + prefix_len;
+        for i in 0..len {
+            let slot = HEADER + SLOT * i;
+            let key_end = usize::from(read_u16(&self.bytes, slot));
+            let raw_val = read_u16(&self.bytes, slot + 2);
+            if raw_val & OVERFLOW != 0 || key_end - start >= max_suffix {
+                return false;
+            }
+            start = usize::from(raw_val & OFFSET_MASK);
+        }
+        true
+    }
+
+    /// Returns a canonical copy of this page with entry `index`'s value and
+    /// overflow flag replaced, or `None` if it does not fit or is invalid.
+    pub(crate) fn replace_value(&self, index: usize, value: &[u8], overflow: bool) -> Option<Page> {
+        let len = self.len();
+        if index >= len || (self.kind() == Kind::Branch && overflow) {
+            return None;
+        }
+        let val_start = self.key_end(index);
+        let val_end = self.val_end(index);
+        let old_len = val_end - val_start;
+        let used = self.used();
+        let new_used = (used - old_len).checked_add(value.len())?;
+        if new_used > SIZE {
+            return None;
+        }
+        let flag = if overflow { OVERFLOW } else { 0 };
+        let mut bytes = self.bytes;
+        let new_val_end = val_start + value.len();
+        if value.len() != old_len {
+            bytes.copy_within(val_end..used, new_val_end);
+            if new_used < used {
+                bytes[new_used..used].fill(0);
+            }
+            let delta = value.len() as isize - old_len as isize;
+            for j in (index + 1)..len {
+                shift_slot(&mut bytes, &self.bytes, j, j, delta);
+            }
+        }
+        bytes[val_start..new_val_end].copy_from_slice(value);
+        write_u16(
+            &mut bytes,
+            HEADER + SLOT * index + 2,
+            new_val_end as u16 | flag,
+        );
+        Some(Page { bytes })
+    }
+
+    /// Returns a canonical copy of this page with `(key, value, overflow)`
+    /// inserted at `index` when the shared prefix stays unchanged and the new
+    /// page fits. Returns `None` whenever a full repack or split is required.
+    pub(crate) fn insert_with_same_prefix(
+        &self,
+        index: usize,
+        key: &[u8],
+        value: &[u8],
+        overflow: bool,
+    ) -> Option<Page> {
+        let len = self.len();
+        if len == 0 || index > len || (self.kind() == Kind::Branch && overflow) {
+            return None;
+        }
+        let prefix = self.prefix();
+        if !key.starts_with(prefix) {
+            return None;
+        }
+        let suffix = &key[prefix.len()..];
+        if index > 0 && self.suffix(index - 1) >= suffix {
+            return None;
+        }
+        if index < len && suffix >= self.suffix(index) {
+            return None;
+        }
+        let entry_bytes = suffix.len().checked_add(value.len())?;
+        let used = self.used();
+        let new_used = used.checked_add(SLOT)?.checked_add(entry_bytes)?;
+        if new_used > SIZE {
+            return None;
+        }
+        let old_prefix_start = HEADER + SLOT * len;
+        let old_insert_at = if index == len {
+            used
+        } else {
+            self.entry_start(index)
+        };
+        let new_prefix_start = old_prefix_start + SLOT;
+        let new_insert_at = old_insert_at + SLOT;
+        let new_key_end = new_insert_at + suffix.len();
+        let new_val_end = new_key_end + value.len();
+
+        let mut bytes = [0u8; SIZE];
+        bytes[..6].copy_from_slice(&self.bytes[..6]);
+        write_u16(&mut bytes, 6, (len + 1) as u16);
+        write_u16(&mut bytes, 8, prefix.len() as u16);
+        for j in 0..index {
+            shift_slot(&mut bytes, &self.bytes, j, j, SLOT as isize);
+        }
+        let flag = if overflow { OVERFLOW } else { 0 };
+        let slot = HEADER + SLOT * index;
+        write_u16(&mut bytes, slot, new_key_end as u16);
+        write_u16(&mut bytes, slot + 2, new_val_end as u16 | flag);
+        let tail_delta = (SLOT + entry_bytes) as isize;
+        for j in index..len {
+            shift_slot(&mut bytes, &self.bytes, j + 1, j, tail_delta);
+        }
+        bytes[new_prefix_start..new_insert_at]
+            .copy_from_slice(&self.bytes[old_prefix_start..old_insert_at]);
+        bytes[new_insert_at..new_key_end].copy_from_slice(suffix);
+        bytes[new_key_end..new_val_end].copy_from_slice(value);
+        bytes[new_val_end..new_used].copy_from_slice(&self.bytes[old_insert_at..used]);
+        Some(Page { bytes })
+    }
+
+    /// Returns a canonical copy of this page with entry `index` removed when
+    /// the shared prefix stays unchanged (requires at least 3 entries).
+    /// Returns `None` whenever a full repack is required.
+    pub(crate) fn delete_with_same_prefix(&self, index: usize) -> Option<Page> {
+        let len = self.len();
+        if len < 3 || index >= len {
+            return None;
+        }
+        let first = usize::from(index == 0);
+        let last = if index == len - 1 { len - 2 } else { len - 1 };
+        if self.suffix(first).first() == self.suffix(last).first() {
+            return None;
+        }
+        let old_prefix_start = HEADER + SLOT * len;
+        let new_prefix_start = old_prefix_start - SLOT;
+        let del_start = self.entry_start(index);
+        let del_end = self.val_end(index);
+        let del_bytes = del_end - del_start;
+        let used = self.used();
+        let new_del_start = del_start - SLOT;
+        let new_used = used - SLOT - del_bytes;
+
+        let mut bytes = [0u8; SIZE];
+        bytes[..6].copy_from_slice(&self.bytes[..6]);
+        write_u16(&mut bytes, 6, (len - 1) as u16);
+        write_u16(&mut bytes, 8, self.prefix_len() as u16);
+        for j in 0..index {
+            shift_slot(&mut bytes, &self.bytes, j, j, -(SLOT as isize));
+        }
+        let tail_delta = -((SLOT + del_bytes) as isize);
+        for j in (index + 1)..len {
+            shift_slot(&mut bytes, &self.bytes, j - 1, j, tail_delta);
+        }
+        bytes[new_prefix_start..new_del_start]
+            .copy_from_slice(&self.bytes[old_prefix_start..del_start]);
+        bytes[new_del_start..new_used].copy_from_slice(&self.bytes[del_end..used]);
+        Some(Page { bytes })
+    }
+
     /// Binary searches for `key`, like [`slice::binary_search`]: `Ok` with the
     /// index of an equal key, or `Err` with the index at which `key` would be
     /// inserted to keep the page sorted.
@@ -402,6 +801,9 @@ impl Page {
         Err(low)
     }
 }
+
+#[cfg(test)]
+mod edit_tests;
 
 #[cfg(test)]
 mod tests {

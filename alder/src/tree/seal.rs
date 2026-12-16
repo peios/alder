@@ -3,7 +3,7 @@
 use super::blob::{self, Blob, DESCRIPTOR};
 use super::{Child, INLINE_LIMIT, Leaf, Link, MAX_DEPTH, NodeKind, SEGMENT, Tree};
 use crate::format::{Block, INTERNAL_KEY};
-use crate::page::{Entry, Kind, Page};
+use crate::page::{Entry, Kind, Page, SplitEntry};
 use crate::pager::{Pager, Sink};
 use crate::{Error, Result};
 
@@ -109,12 +109,13 @@ impl Leaf {
     ) -> Result<Block> {
         let mut children = children.iter();
         let mut values = values.iter();
-        let keys: Vec<_> = (0..self.page.len()).map(|i| self.page.key(i)).collect();
-        let mut entries = Vec::with_capacity(keys.len());
-        for (i, key) in keys.iter().enumerate() {
+        let len = self.page.len();
+        let mut entries = Vec::with_capacity(len);
+        for i in 0..len {
+            let (key_head, key_tail) = self.page.key_parts(i);
             let raw = self.page.value(i);
             let overflow = self.page.overflow(i);
-            let value = if key.len() == SEGMENT {
+            let value = if key_head.len() + key_tail.len() == SEGMENT {
                 children
                     .next()
                     .ok_or(Error::Corrupt("missing suffix"))?
@@ -127,8 +128,9 @@ impl Leaf {
             } else {
                 raw
             };
-            entries.push(Entry {
-                key,
+            entries.push(SplitEntry {
+                key_head,
+                key_tail,
                 value,
                 overflow,
             });
@@ -136,7 +138,9 @@ impl Leaf {
         if children.next().is_some() || values.next().is_some() {
             return Err(Error::Corrupt("unreferenced pending payload"));
         }
-        put_page(sink, Kind::Leaf, &entries)
+        let page = Page::pack_split(Kind::Leaf, &entries)
+            .ok_or(Error::Corrupt("checkpoint page layout changed"))?;
+        sink.put(page.bytes())
     }
 }
 
