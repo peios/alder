@@ -177,6 +177,87 @@ impl Group {
     }
 }
 
+struct Publication<'a> {
+    view: std::sync::RwLockWriteGuard<'a, Published>,
+    tree: Tree,
+    built: usize,
+    before: Changes,
+}
+
+struct HistoryRequest {
+    rows: Changes,
+    // None when all values were already captured. Otherwise the budget
+    // left for values after charging keys and version metadata.
+    load_bytes: Option<usize>,
+}
+
+impl HistoryRequest {
+    fn load(mut self, tree: &Tree, pager: &crate::pager::Pager) -> Result<Changes> {
+        if let Some(mut left) = self.load_bytes {
+            for (k, value) in &mut self.rows {
+                let old = tree.get(pager, k)?;
+                left = left
+                    .checked_sub(old.as_ref().map_or(0, Vec::len))
+                    .ok_or(Error::Pressure("snapshot history"))?;
+                *value = old.map(Into::into);
+            }
+        }
+        Ok(self.rows)
+    }
+}
+
+impl Published {
+    fn history_room(&self) -> usize {
+        self.budget
+            .history_bytes
+            .saturating_sub(self.history.bytes())
+    }
+
+    fn fits_latest(&self, old: &Changes) -> bool {
+        self.history.additional(Some(self.seq), old) <= self.history_room()
+    }
+
+    /// Resolve which keys require history under the publication lock.
+    /// Loading their values can then run without that lock.
+    fn required(
+        &self,
+        newest: Option<u64>,
+        edits: &Changes,
+        captured: Option<Changes>,
+    ) -> Result<HistoryRequest> {
+        let Some(seq) = newest else {
+            return Ok(HistoryRequest {
+                rows: Changes::new(),
+                load_bytes: None,
+            });
+        };
+        let room = self.history_room();
+        let missing = captured.is_none();
+        let rows = if let Some(rows) = captured {
+            rows
+        } else {
+            let mut rows = Changes::new();
+            for k in edits.keys() {
+                if seq != self.seq && self.history.before(seq, k).is_some() {
+                    continue;
+                }
+                if rows.len() >= room / crate::history::VERSION_COST {
+                    return Err(Error::Pressure("snapshot history"));
+                }
+                rows.insert(k.clone(), None);
+            }
+            rows
+        };
+        let left = room
+            .checked_sub(self.history.additional(newest, &rows))
+            .ok_or(Error::Pressure("snapshot history"))?;
+        Ok(HistoryRequest {
+            rows,
+            load_bytes: missing.then_some(left),
+        })
+    }
+}
+
 impl Inner {
     pub(crate) fn submit(
         self: &Arc<Self>,
@@ -319,20 +400,15 @@ impl Inner {
         if self.registry.lock().unwrap().gate() != Gate::Open {
             return Err(Error::Busy);
         }
-        let needs_sync = self.persistent && view.durable < view.seq;
-        let dirty_budget = view.budget.dirty_bytes;
-        let remaining = view
-            .budget
-            .history_bytes
-            .saturating_sub(view.history.bytes());
         let tree = view.tree.clone();
+        let dirty_budget = view.budget.dirty_bytes;
+        let remaining = view.history_room();
+        let needs_sync = view.durable < view.seq;
         drop(view);
 
-        // A reader can still register at the current release point during
-        // I/O. Reserve its history while we visit the pages we are changing.
-        let mut prepared = None;
-        let mut memory = None;
-        let before = if let Some(storage) = disk {
+        let publication = if let Some(storage) = disk {
+            // A reader can register at the current release point during
+            // I/O. Allow for that reader in the same pass as the edits.
             let (plan, captured) = storage.prepare(
                 &self.pager,
                 &group.changes,
@@ -340,65 +416,55 @@ impl Inner {
                 jobs[0].spend,
                 remaining,
             )?;
-            prepared = Some(plan);
-            captured.filter(|old| {
-                let view = self.visible.read().unwrap();
-                view.history.additional(Some(view.seq), old) <= remaining
-            })
+            match captured {
+                Some(before) if self.visible.read().unwrap().fits_latest(&before) => {
+                    let (tree, built) = plan.commit(group.level == Durability::Durable)?;
+                    Publication {
+                        view: self.visible.write().unwrap(),
+                        tree,
+                        built,
+                        before,
+                    }
+                }
+                captured => {
+                    // Without space for a late registration, admit this group
+                    // only if the currently open views fit. A durable commit
+                    // also releases history held solely for weak durability.
+                    group.level = Durability::Durable;
+                    self.publish_tight(plan, needs_sync, captured, &group.changes, jobs)?
+                }
+            }
         } else {
             let plan = tree.edit_bounded(&self.pager, &group.changes, dirty_budget)?;
             if plan.tree.memory() > dirty_budget {
                 return Err(Error::Pressure("memory database size"));
             }
-            memory = Some(plan.tree);
-            None
-        };
-        let mut guard = None;
-        let ready = if let Some(before) = before {
-            before
-        } else {
-            // On memory databases and when a full late-reader reservation
-            // does not fit, briefly close admission and charge exact views.
-            // An older durable boundary can itself be the only reason
-            // history is full. Retire that obligation before pruning.
-            // Hold the writer position across the flush, but let readers
-            // register at either old boundary until admission closes.
-            if needs_sync {
-                prepared.as_mut().unwrap().sync()?;
-            }
             let mut view = self.visible.write().unwrap();
-            if needs_sync {
-                view.advance();
-            }
-            let mut registry = self.registry.lock().unwrap();
-            registry.expire();
-            let newest = registry.newest_excluding(jobs.iter().map(|j| &j.tx.lease));
-            drop(registry);
-            if self.persistent {
-                // Under pressure upgrade a weak group rather than retaining
-                // an older durable stop solely for potential future readers.
-                group.level = Durability::Durable;
-            }
-            let before = if let Some(before) = self.before(&view, &group.changes, newest)? {
-                before
-            } else {
-                // Keep every still-active view while admission is fallible.
-                // A split, pressure rejection or retry still needs its evidence.
-                let reg = self.registry.lock().unwrap();
-                view.prune(&reg, self.persistent);
-                drop(reg);
-                self.before(&view, &group.changes, newest)?
-                    .ok_or(Error::Pressure("snapshot history"))?
+            let newest = self.newest_other(jobs);
+            let load = |v: &Published| {
+                v.required(newest, &group.changes, None)?
+                    .load(&tree, &self.pager)
             };
-            guard = Some(view);
-            before
+            let before = match load(&view) {
+                Err(Error::Pressure(_)) => {
+                    view.prune(&self.registry.lock().unwrap(), false);
+                    load(&view)?
+                }
+                result => result?,
+            };
+            Publication {
+                view,
+                tree: plan.tree,
+                built: 0,
+                before,
+            }
         };
-        let (next, built) = if let Some(plan) = prepared {
-            plan.commit(group.level == Durability::Durable)?
-        } else {
-            (memory.expect("memory publication has a prepared tree"), 0)
-        };
-        let mut view = guard.unwrap_or_else(|| self.visible.write().unwrap());
+        let Publication {
+            mut view,
+            tree: next,
+            built,
+            before: ready,
+        } = publication;
         for job in jobs {
             job.tx.lease.release();
             if let Some(Ok(receipt)) = &mut job.result {
@@ -418,36 +484,53 @@ impl Inner {
         Ok(())
     }
 
-    fn before(
+    fn newest_other(&self, jobs: &[Request]) -> Option<u64> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.expire();
+        registry.newest_excluding(jobs.iter().map(|j| &j.tx.lease))
+    }
+
+    fn publish_tight(
         &self,
-        view: &Published,
-        changes: &Changes,
-        newest: Option<u64>,
-    ) -> Result<Option<Changes>> {
-        let mut before = Changes::new();
-        let Some(s) = newest else {
-            return Ok(Some(before));
-        };
-        let remaining = view
-            .budget
-            .history_bytes
-            .saturating_sub(view.history.bytes());
-        let mut n = 0usize;
-        for key in changes.keys() {
-            if s != view.seq && view.history.before(s, key).is_some() {
-                continue;
-            }
-            let row = view.tree.get(&self.pager, key)?;
-            n = n.saturating_add(64 + row.as_ref().map_or(0, Vec::len));
-            if n > remaining {
-                return Ok(None);
-            }
-            before.insert(key.clone(), row.map(Into::into));
+        mut plan: crate::storage::Prepared<'_>,
+        needs_sync: bool,
+        captured: Option<Changes>,
+        edits: &Changes,
+        jobs: &[Request],
+    ) -> Result<Publication<'_>> {
+        // Release any history held only for the previous durable boundary.
+        if needs_sync {
+            plan.sync()?;
         }
-        if view.history.additional(newest, &before) > remaining {
-            return Ok(None);
+        let mut view = self.visible.write().unwrap();
+        if needs_sync {
+            view.advance();
         }
-        Ok(Some(before))
+        let newest = self.newest_other(jobs);
+        if newest.is_some() {
+            // A rejection or group split still needs conflict evidence
+            // for every active transaction, including this group.
+            view.prune(&self.registry.lock().unwrap(), true);
+        }
+        let request = view.required(newest, edits, captured)?;
+        let tree = view.tree.clone();
+        // Only new registrations have to wait. Existing snapshots keep
+        // reading through both the old-value fetches and the log flush.
+        view.admission_paused = true;
+        drop(view);
+        let result = request.load(&tree, &self.pager).and_then(|before| {
+            let (next, built) = plan.commit(true)?;
+            Ok((next, built, before))
+        });
+        let mut view = self.visible.write().unwrap();
+        view.admission_paused = false;
+        let (tree, built, before) = result?;
+        Ok(Publication {
+            view,
+            tree,
+            built,
+            before,
+        })
     }
 
     fn install(

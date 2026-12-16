@@ -55,6 +55,7 @@ pub(crate) struct Inner {
 /// across user code. The queue lock is only for electing and handing off.
 pub(crate) struct Published {
     pub(crate) bank: usize,
+    pub(crate) admission_paused: bool,
     built: usize,
     pub(crate) budget: crate::MemoryBudget,
     pub(crate) tree: Tree,
@@ -142,8 +143,17 @@ impl Inner {
         if durable && !self.persistent {
             return Err(Error::MemoryOnly);
         }
-        let view = self.visible.read().unwrap();
-        self.check()?;
+        let view = loop {
+            let view = self.visible.read().unwrap();
+            self.check()?;
+            if !view.admission_paused {
+                break view;
+            }
+            // A tight history reservation covers only pre-existing views.
+            // Wait for its owning publisher without holding any other lock.
+            drop(view);
+            drop(self.writer.lock().map_err(|_| Error::Stopped)?);
+        };
         let (seq, catalog) = if durable {
             (view.durable, view.stable_catalog.clone())
         } else {
@@ -219,6 +229,7 @@ impl Database {
         let catalog = Catalog::load(&tree, &pager)?;
         let state = Published {
             bank: 0,
+            admission_paused: false,
             built: 0,
             budget: options.memory_budget(),
             tree,

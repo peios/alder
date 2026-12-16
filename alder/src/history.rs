@@ -8,7 +8,7 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 const KEY_COST: usize = 96;
 /// Billed overhead of one retained version: its record, the value allocation
 /// header and its key reference in the group index.
-const VERSION_COST: usize = 64;
+pub(crate) const VERSION_COST: usize = 64;
 /// Billed overhead of one group index entry.
 const GROUP_COST: usize = 64;
 

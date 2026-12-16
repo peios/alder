@@ -16,7 +16,8 @@ impl<'a> Capture<'a> {
         // The final charge, including keys, is checked against History
         // before appending any redo. Do not allocate an oversized value
         // just to discover that the reservation cannot fit.
-        let available = budget.checked_sub(edits.len().saturating_mul(64));
+        let available =
+            budget.checked_sub(edits.len().saturating_mul(crate::history::VERSION_COST));
         Self {
             keys: edits.keys(),
             values: available.map(|_| Changes::new()),

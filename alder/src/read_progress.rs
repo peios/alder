@@ -39,6 +39,7 @@ type Edits = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 thread_local! {
     /// Number of further data reads this thread may make before it is held.
     static ARM: Cell<Option<usize>> = const { Cell::new(None) };
+    static HOLD_SYNC: Cell<bool> = const { Cell::new(false) };
     /// Data reads made by this thread.
     static SEEN: Cell<usize> = const { Cell::new(0) };
 }
@@ -106,6 +107,9 @@ impl Device for Trap {
         self.inner.recover_length(f, t)
     }
     fn sync(&self, f: FileId) -> io::Result<()> {
+        if f == FileId::Log && HOLD_SYNC.replace(false) {
+            self.hold(0);
+        }
         self.inner.sync(f)
     }
 }
@@ -195,6 +199,53 @@ fn bg<'s, T: Send + 's>(sc: &'s Scope<'s, '_>, f: impl FnOnce() -> T + Send + 's
 fn within<T>(rx: &Receiver<T>, wait: Duration, what: &str) -> std::result::Result<T, String> {
     rx.recv_timeout(wait)
         .map_err(|_| format!("{what} did not finish within {wait:?}"))
+}
+
+#[test]
+fn a_tight_history_reservation_only_pauses_new_views() {
+    let (db, dev, s, _) = fixture(Options {
+        history_bytes: 512,
+        ..cached()
+    });
+    let held = db.read().unwrap();
+    let mut tx = db.write().unwrap();
+    tx.put(&s, key(1200), big(1)).unwrap();
+    tx.commit().unwrap();
+    // A late registration would need the large value. The existing
+    // reader only needs the small original, already held in history.
+    let (db, s) = (&db, &s);
+    scope(|sc| {
+        let (entered, release) = dev.episode();
+        let writer = bg(sc, move || {
+            HOLD_SYNC.set(true);
+            commit(db, s, &vec![put(key(1200), val(1200, 2))])
+        });
+        within(&entered, SAFETY, "commit flush").unwrap();
+        let reader = bg(sc, move || held.get(s, key(1200)));
+        let (start, started) = channel();
+        let late = bg(sc, move || {
+            start.send(()).unwrap();
+            db.read().and_then(|v| v.get(s, key(1200)))
+        });
+        within(&started, SAFETY, "reader startup").unwrap();
+        let old = within(&reader, SAFETY, "existing reader during flush");
+        let paused = db
+            .inner
+            .visible
+            .try_read()
+            .is_ok_and(|v| v.admission_paused);
+        drop(release);
+        let receipt = within(&writer, SAFETY, "tight publication")
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.durability(), crate::Durability::Durable);
+        assert_eq!(old.unwrap().unwrap(), Some(val(1200, 0)));
+        assert_eq!(
+            within(&late, SAFETY, "late reader").unwrap().unwrap(),
+            Some(val(1200, 2))
+        );
+        assert!(paused);
+    });
 }
 
 #[test]
