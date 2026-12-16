@@ -169,6 +169,187 @@ fn unsynced_growth_can_vanish_or_survive_in_part() {
 }
 
 #[test]
+fn matches_flat_files_across_truncation_and_regrowth() {
+    const MAX: u64 = 40 * SECTOR as u64;
+    for seed in 0..20 {
+        let device = FaultDevice::new(Image::empty());
+        let mut flat: Vec<u8> = Vec::new();
+        let mut durable = flat.clone();
+        for step in 0..300_u64 {
+            let random = |unit: u64| super::mix(seed, &[step, unit]);
+            let len = flat.len() as u64;
+            match random(0) % 8 {
+                0 => {
+                    let through = random(1) % (len / SECTOR as u64 + 1) * SECTOR as u64;
+                    device.recover_length(Data, through).unwrap();
+                    flat.truncate(through as usize);
+                }
+                1 | 2 => {
+                    let grown = len + random(1) % (MAX - len + 1);
+                    device.grow(Data, grown).unwrap();
+                    flat.resize(grown as usize, 0);
+                }
+                3 => {
+                    device.sync(Data).unwrap();
+                    durable = flat.clone();
+                }
+                _ if len > 0 => {
+                    let offset = random(1) % len;
+                    let count = random(2) % (len - offset).min(3000) + 1;
+                    let bytes = vec![step as u8; count as usize];
+                    device.write(Data, offset, &bytes).unwrap();
+                    flat[offset as usize..(offset + count) as usize].fill(step as u8);
+                }
+                _ => {}
+            }
+            let image = device.image();
+            let place = format!("seed {seed}, step {step}");
+            assert!(contents(&image)[0] == flat, "cache, {place}");
+            let kept = image.after_power_loss(Survivors::Everything);
+            assert!(contents(&kept)[0] == flat, "everything kept, {place}");
+            let lost = image.after_power_loss(Survivors::Nothing);
+            assert!(contents(&lost)[0] == durable, "everything lost, {place}");
+        }
+    }
+}
+
+/// Holds one durable sector of each number from one to eight, truncated to two and regrown to
+/// six. The third sector was then written again.
+fn regrown() -> FaultDevice {
+    let device = provisioned(4096);
+    for sector in 0..8 {
+        let bytes = [sector as u8 + 1; SECTOR];
+        device.write(Data, sector * SECTOR as u64, &bytes).unwrap();
+    }
+    device.sync(Data).unwrap();
+    device.recover_length(Data, 1024).unwrap();
+    let error = device.read(Data, 1024, &mut [0]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+    device.grow(Data, 3072).unwrap();
+    assert_eq!(device.image().read(Data, 1024, 2048), [0; 2048]);
+    device.write(Data, 1024, &[9; SECTOR]).unwrap();
+    device
+}
+
+fn sectors(image: &Image) -> Vec<u8> {
+    let bytes = image.read(Data, 0, image.len(Data) as usize);
+    let whole = |sector: &[u8]| sector.iter().all(|byte| *byte == sector[0]);
+    assert!(bytes.chunks(SECTOR).all(whole));
+    bytes.chunks(SECTOR).map(|sector| sector[0]).collect()
+}
+
+#[test]
+fn unsynced_truncation_is_kept_whole_or_undone_whole() {
+    const OLD: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    let device = regrown();
+    let image = device.image();
+    let survivors = (0..8)
+        .map(Survivors::Subset)
+        .chain((0..500).map(Survivors::Sectors));
+    let seen: BTreeSet<Vec<u8>> = survivors
+        .map(|survivors| sectors(&image.after_power_loss(survivors)))
+        .collect();
+    // Either every old sector returns or none does, whatever happened to the growth and write.
+    let mut possible = BTreeSet::from([OLD.to_vec(), vec![1, 2]]);
+    for len in 3..=6 {
+        for third in [0, 9] {
+            let mut contents = vec![0; len];
+            contents[..3].copy_from_slice(&[1, 2, third]);
+            possible.insert(contents);
+        }
+    }
+    assert_eq!(seen, possible);
+
+    for seed in 0..500 {
+        let torn = image.after_power_loss(Survivors::Torn(seed));
+        assert_eq!(torn.read(Data, 0, 1024), image.read(Data, 0, 1024));
+        if torn.len(Data) == 4096 {
+            assert_eq!(sectors(&torn), OLD);
+        } else {
+            let regrown = torn.read(Data, 1024, torn.len(Data) as usize - 1024);
+            let (third, rest) = regrown.split_at(regrown.len().min(SECTOR));
+            assert!(third.iter().all(|byte| [0, 9].contains(byte)));
+            assert!(rest.iter().all(|byte| *byte == 0));
+        }
+    }
+
+    // The choice stays open across a process crash until this file is synced.
+    let restarted = FaultDevice::new(image);
+    restarted.sync(Log).unwrap();
+    assert_eq!(sectors(&restarted.image()), [1, 2, 9, 0, 0, 0]);
+    assert_eq!(sectors(&lost(&restarted)), OLD);
+    restarted.sync(Data).unwrap();
+    assert!(!restarted.image().has_unsynced(Data));
+    assert_eq!(sectors(&lost(&restarted)), [1, 2, 9, 0, 0, 0]);
+}
+
+#[test]
+fn failed_sync_leaves_a_truncation_uncertain() {
+    let device = regrown();
+    device.inject(Fault::on(Call::Sync));
+    device.sync(Data).unwrap_err();
+    device.sync(Data).unwrap();
+    let results: BTreeSet<_> = [Survivors::Nothing, Survivors::Everything]
+        .map(|survivors| sectors(&device.image().after_power_loss(survivors)))
+        .into();
+    assert_eq!(
+        results,
+        BTreeSet::from([vec![1, 2, 3, 4, 5, 6, 7, 8], vec![1, 2, 9, 0, 0, 0]])
+    );
+
+    // A running system never shows what it has hidden, even once its cache is dropped.
+    for seed in 0..20 {
+        let evicted = device.trace().replay(CrashPoint {
+            cut: device.position(),
+            interruption: Interruption::ProcessEvicted { seed },
+        });
+        assert_eq!(sectors(&evicted), [1, 2, 9, 0, 0, 0]);
+    }
+
+    // Later growth which becomes durable settles the truncation before it, but not the write.
+    device.grow(Data, 3584).unwrap();
+    device.sync(Data).unwrap();
+    let results: BTreeSet<_> = (0..20)
+        .map(|seed| {
+            let survivors = Survivors::Sectors(seed);
+            sectors(&device.image().after_power_loss(survivors))
+        })
+        .collect();
+    assert_eq!(
+        results,
+        BTreeSet::from([vec![1, 2, 0, 0, 0, 0, 0], vec![1, 2, 9, 0, 0, 0, 0]])
+    );
+}
+
+#[test]
+fn recover_length_checks_the_reservation_and_can_fail() {
+    let device = provisioned(4096);
+    let before = device.position();
+    let error = device.recover_length(Data, 4608).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+    device.recover_length(Data, 4096).unwrap();
+    device.fail_recover_length(Data, false);
+    device.recover_length(Log, 4096).unwrap();
+    device.recover_length(Data, 1024).unwrap_err();
+    assert_eq!(device.position(), before);
+    device.fail_recover_length(Data, true);
+    device.recover_length(Data, 1024).unwrap_err();
+    assert_eq!(device.len(Data).unwrap(), 1024);
+    assert_eq!(lost(&device).len(Data), 4096);
+    device.recover_length(Data, 512).unwrap();
+
+    // A truncation has no partial process effect, and every crash of it replays exactly.
+    let trace = device.trace();
+    let mut lengths = BTreeSet::new();
+    for crash in trace.crashes(plan(8)) {
+        let replayed = trace.replay(crash.point);
+        assert!(contents(&replayed) == contents(&crash.image));
+        lengths.insert(crash.image.len(Data));
+    }
+    assert_eq!(lengths, BTreeSet::from([512, 1024, 4096]));
+}
+
+#[test]
 fn process_crash_keeps_unsynced_changes_at_risk() {
     let device = provisioned(4096);
     device.write(Log, 0, b"cached").unwrap();
@@ -639,4 +820,221 @@ fn sparse_large_devices_stay_cheap() {
     }
     let count = device.trace().crashes(plan(8)).count();
     assert!(count > 4_000, "only {count} cases");
+}
+
+/// Interruptions of a storage recovery which returns space reserved by an interrupted growth.
+mod recovered_growth {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::format::Changes;
+    use crate::pager::Pager;
+    use crate::storage::{BLOCK, Limits, Storage};
+    use crate::tree::Tree;
+    use crate::{Error, Options, SpaceReserve};
+
+    const PAGE: usize = BLOCK as usize;
+    /// The only sector of a page whose loss leaves the growth witness incomplete. It holds the end
+    /// of the first commit's embedded frame, where every later witness has zeros.
+    const STALE: usize = 1;
+    /// A store identity, with nothing after it.
+    const KEY: [u8; 16] = [7; 16];
+
+    struct Opened {
+        device: FaultDevice,
+        storage: Storage,
+        pager: Pager,
+        tree: Tree,
+    }
+
+    fn limits() -> Limits {
+        Options::default().limits().unwrap()
+    }
+
+    fn open(image: Image) -> crate::Result<Opened> {
+        open_device(FaultDevice::new(image))
+    }
+
+    fn open_device(device: FaultDevice) -> crate::Result<Opened> {
+        let shared: Arc<dyn Device> = Arc::new(device.clone());
+        let pager = Pager::new(Some(shared.clone()), 64 << 10);
+        let (storage, tree) = Storage::open(shared, &pager, limits())?;
+        Ok(Opened {
+            device,
+            storage,
+            pager,
+            tree,
+        })
+    }
+
+    /// Embedded in a witness, the first value reaches sector `STALE` and the others do not.
+    fn row(sequence: u64) -> Vec<u8> {
+        vec![sequence as u8; if sequence == 1 { 700 } else { 8 }]
+    }
+
+    impl Opened {
+        fn commit(&mut self, sequence: u64) {
+            let changes = Changes::from([(KEY[..].into(), Some(row(sequence).into()))]);
+            self.tree = self
+                .storage
+                .commit(&self.pager, &changes, sequence, true, false)
+                .unwrap();
+        }
+
+        fn reserve(&mut self, blocks: (u64, u64)) {
+            let reserve = SpaceReserve {
+                data_bytes: blocks.0 * BLOCK,
+                log_bytes: blocks.1 * BLOCK,
+            };
+            self.storage.set_reserve(reserve).unwrap();
+        }
+
+        /// Recovery must return the row of its sequence and keep exactly the proven space.
+        fn check(&self, place: &str) -> u64 {
+            let sequence = self.storage.seq();
+            let found = self.tree.get(&self.pager, &KEY).unwrap();
+            assert_eq!(found, Some(row(sequence)), "{place}");
+            let lengths = [Data, Log].map(|file| self.device.image().len(file));
+            assert_eq!(self.storage.file_sizes(), lengths.into(), "{place}");
+            sequence
+        }
+    }
+
+    /// Storage after a power loss during a growth, whose space is durable and whose witness lacks
+    /// only sector `STALE`.
+    struct Torn {
+        image: Image,
+        /// Offset and intended contents of the growth witness.
+        witness: (u64, Vec<u8>),
+        /// Proven file lengths before and after the growth.
+        before: [u64; 2],
+        after: [u64; 2],
+    }
+
+    fn torn_growth(blocks: (u64, u64)) -> Torn {
+        let device = FaultDevice::new(Image::empty());
+        Storage::create(Arc::new(device.clone()), limits()).unwrap();
+        let mut database = open_device(device.clone()).unwrap();
+        database.commit(1);
+        database.commit(2);
+        let old = device.image();
+        database.reserve(blocks);
+        let new = device.image();
+
+        let page = |image: &Image, offset| image.read(Log, offset, PAGE);
+        let changed: Vec<u64> = [0, BLOCK]
+            .into_iter()
+            .filter(|offset| page(&old, *offset) != page(&new, *offset))
+            .collect();
+        let [offset] = changed[..] else {
+            panic!("growth replaced {changed:?}")
+        };
+        let stale = page(&old, offset)[STALE * SECTOR..][..SECTOR].to_vec();
+        let witness = page(&new, offset);
+        assert!(stale.iter().any(|byte| *byte != 0));
+        assert!(witness[STALE * SECTOR..][..SECTOR].iter().all(|b| *b == 0));
+
+        let mut image = new.after_power_loss(Survivors::Nothing);
+        image.overwrite(Log, offset + (STALE * SECTOR) as u64, &stale);
+        Torn {
+            image,
+            witness: (offset, witness),
+            before: [Data, Log].map(|file| old.len(file)),
+            after: [Data, Log].map(|file| new.len(file)),
+        }
+    }
+
+    /// Every combination of old and new sectors in the page being replaced at this cut, with the
+    /// rest of the unsynced changes both lost and kept.
+    fn mixtures(trace: &Trace, cut: usize, offset: u64) -> Vec<(String, Image)> {
+        let power = |survivors| {
+            trace.replay(CrashPoint {
+                cut,
+                interruption: Interruption::Power(survivors),
+            })
+        };
+        let bases = [Survivors::Nothing, Survivors::Everything].map(|kept| (kept, power(kept)));
+        let [old, new] = [&bases[0].1, &bases[1].1].map(|image| image.read(Log, offset, PAGE));
+        if old == new {
+            return Vec::new();
+        }
+        let mut images = Vec::new();
+        for (kept, base) in &bases {
+            for mask in 0..256_u32 {
+                let mut image = base.clone();
+                for sector in 0..PAGE / SECTOR {
+                    let from = if mask >> sector & 1 == 1 { &new } else { &old };
+                    let at = sector * SECTOR;
+                    image.overwrite(Log, offset + at as u64, &from[at..at + SECTOR]);
+                }
+                let place = format!("cut {cut}, {kept:?}, witness sectors {mask:#04x}");
+                images.push((place, image));
+            }
+        }
+        images
+    }
+
+    /// Replacing the torn witness can complete it instead, if only the missing sector lands. It
+    /// then proves the longer files, so they must still have that space. Returning the space first
+    /// makes the database impossible to open.
+    #[test]
+    fn interrupted_witness_repair_never_proves_returned_space() {
+        for blocks in [(60, 0), (0, 60), (60, 60)] {
+            let torn = torn_growth(blocks);
+            assert_ne!(torn.before, torn.after);
+            let mut recovered = open(torn.image).unwrap();
+            assert_eq!(recovered.check("torn growth"), 2);
+            let lengths = [Data, Log].map(|file| recovered.device.image().len(file));
+            assert_eq!(lengths, torn.before, "recovery returns the unproven space");
+
+            // Grow into the returned space again, then use it.
+            let opened = recovered.device.position();
+            recovered.reserve((90, 90));
+            let begun = recovered.device.position();
+            recovered.commit(3);
+            let acknowledged = recovered.device.position();
+
+            let trace = recovered.device.trace();
+            let (offset, witness) = &torn.witness;
+            let mut completed = 0;
+            let mut check = |cut: usize, place: String, image: Image| {
+                let complete = image.read(Log, *offset, PAGE) == *witness;
+                let opened = open(image).unwrap_or_else(|e| panic!("{blocks:?}, {place}: {e}"));
+                let sequence = opened.check(&place);
+                assert!(sequence == 3 || cut < acknowledged, "{place}");
+                assert!(sequence == 2 || cut > begun, "{place}");
+                if complete {
+                    let lengths = opened.storage.file_sizes();
+                    assert_eq!(lengths, torn.after.into(), "{place}");
+                    completed += 1;
+                }
+            };
+            for cut in 0..=opened {
+                for (place, image) in mixtures(&trace, cut, *offset) {
+                    check(cut, place, image);
+                }
+            }
+            for crash in trace.crashes(plan(8)) {
+                check(crash.point.cut, format!("{:?}", crash.point), crash.image);
+            }
+            assert!(completed > 0, "{blocks:?} never completed the torn witness");
+        }
+    }
+
+    #[test]
+    fn failure_to_return_space_is_reported_and_recoverable() {
+        for file in [Data, Log] {
+            for truncated in [false, true] {
+                let device = FaultDevice::new(torn_growth((60, 60)).image);
+                device.fail_recover_length(file, truncated);
+                let result = open_device(device.clone());
+                assert!(matches!(result, Err(Error::Io(_))), "{file:?} {truncated}");
+                for crash in device.trace().crashes(plan(4)) {
+                    let place = format!("{file:?} {truncated}, {:?}", crash.point);
+                    let opened = open(crash.image).unwrap_or_else(|e| panic!("{place}: {e}"));
+                    assert_eq!(opened.check(&place), 2);
+                }
+            }
+        }
+    }
 }

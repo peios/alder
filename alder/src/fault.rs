@@ -33,6 +33,12 @@
 //!   cases also splice two of those contents at an arbitrary byte.
 //! * Unsynced growth may survive, vanish or survive in part. Anything past the surviving length is
 //!   lost, and grown space which was never written reads as zeros.
+//! * [`Device::recover_length`] hides everything past the new length at once, and space regrown
+//!   there reads as zeros. Until a successful `sync` the truncation can be lost, which brings back
+//!   the old length together with the old contents. It is never partial. Changes to one file's
+//!   length survive in order, so later growth keeps the truncation before it. A regrown sector
+//!   therefore holds only what was written since the truncation if that survived, and only what it
+//!   held before otherwise.
 //! * A process crash keeps the operating system cache, including the prefix of an interrupted
 //!   write. **Cached changes stay unsynced in the new image**, so a later power loss can still
 //!   remove something that recovery has already read.
@@ -49,6 +55,9 @@
 //! device keeps accepting calls after a fault, unlike the real file layer, so that it exposes an
 //! engine which carries on. Use [`Fault::sticky`] to simulate a device that stays unavailable.
 //!
+//! [`Device::recover_length`] is not a [`Call`], so neither of these reaches it. Use
+//! [`FaultDevice::fail_recover_length`] instead.
+//!
 //! # Limits
 //!
 //! Calls are serialised. The simulator cannot reveal code that wrongly relies on a `sync` covering
@@ -57,6 +66,10 @@
 //! that were not written, or returns stale bytes from newly grown space. Use [`Image::overwrite`]
 //! to damage an image deliberately. Crash cases are samples, except where [`Plan::samples`] allows
 //! every subset of whole unsynced operations.
+//!
+//! Files may only be truncated to a whole sector. Evicting the cache after a failed `sync` leaves
+//! sectors past an unsynced truncation alone. Restoring the reservation of a sparse file, which the
+//! real `recover_length` also does, changes no contents and is not modelled.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -130,6 +143,15 @@ impl Pages {
         }
     }
 
+    fn is_zero(&self, sector: u64) -> bool {
+        let offset = sector * SECTOR as u64;
+        let start = (offset % PAGE as u64) as usize;
+        match self.0.get((offset / PAGE as u64) as usize) {
+            Some(Some(page)) => page[start..start + SECTOR].iter().all(|byte| *byte == 0),
+            _ => true,
+        }
+    }
+
     fn truncate(&mut self, len: u64) {
         self.0.truncate(len.div_ceil(PAGE as u64) as usize);
         let used = (len % PAGE as u64) as usize;
@@ -156,9 +178,34 @@ struct FileState {
     durable_len: u64,
     /// Shared with crash images, which often never change it.
     sectors: Arc<BTreeMap<u64, Unsynced>>,
-    /// Operation and resulting length for growth which may not be durable, oldest first.
+    /// Operation and resulting length for each growth or truncation which may not be durable,
+    /// oldest first.
     lengths: Vec<(u64, u64)>,
     len_dirty: bool,
+}
+
+/// Truncations which may not be durable, as their operations and lengths, oldest first. They are
+/// split by whether they took effect in one storage outcome.
+#[derive(Default)]
+struct Truncations {
+    kept: Vec<(u64, u64)>,
+    lost: Vec<(u64, u64)>,
+}
+
+impl Truncations {
+    /// Returns the oldest and newest age that a sector can have. The truncation itself is the
+    /// oldest where it survived, and nothing after it is possible where it did not.
+    fn ages(&self, sector: u64, versions: &[(u64, Arc<Sector>)]) -> (usize, usize) {
+        let covers = |&&(_, len): &&(u64, u64)| sector * SECTOR as u64 >= len;
+        let oldest = self.kept.iter().rfind(covers).map_or(0, |(cut, _)| {
+            // Without a version for the truncation there is none before it either.
+            versions.partition_point(|(op, _)| op <= cut)
+        });
+        let newest = self.lost.iter().find(covers).map_or(versions.len(), |cut| {
+            versions.partition_point(|(op, _)| *op < cut.0)
+        });
+        (oldest, newest)
+    }
 }
 
 impl FileState {
@@ -215,7 +262,57 @@ impl FileState {
         }
     }
 
+    /// Hides everything from `len` on. Sectors which may not be zero gain a zero version, while the
+    /// contents before it stay available to a power loss which undoes the truncation.
+    fn shorten(&mut self, op: u64, len: u64) {
+        let covered = len / SECTOR as u64..self.len().div_ceil(SECTOR as u64);
+        let sectors = Arc::make_mut(&mut self.sectors);
+        for sector in covered {
+            if self.durable.is_zero(sector) && !sectors.contains_key(&sector) {
+                continue;
+            }
+            let unsynced = sectors.entry(sector).or_insert_with(|| Unsynced {
+                versions: Vec::new(),
+                dirty: true,
+            });
+            unsynced.versions.push((op, Arc::new([0; SECTOR])));
+            unsynced.dirty = true;
+        }
+        self.lengths.push((op, len));
+        self.len_dirty = true;
+    }
+
+    /// Splits the unsynced truncations, given how many length changes survive.
+    fn truncations(&self, surviving: usize) -> Truncations {
+        let mut found = Truncations::default();
+        let mut before = self.durable_len;
+        for (index, &(op, len)) in self.lengths.iter().enumerate() {
+            if len < before {
+                let side = if index < surviving {
+                    &mut found.kept
+                } else {
+                    &mut found.lost
+                };
+                side.push((op, len));
+            }
+            before = len;
+        }
+        found
+    }
+
+    /// Sectors which may be read again from storage after a failed sync. A running system never
+    /// returns what an unsynced truncation has hidden, so the sectors it covers stay cached.
+    fn evictable(&self) -> impl Iterator<Item = u64> {
+        let cut = self.truncations(self.lengths.len()).kept;
+        let cut = cut.iter().map(|(_, len)| *len).min().unwrap_or(u64::MAX);
+        self.sectors
+            .iter()
+            .filter(move |(sector, unsynced)| !unsynced.dirty && *sector * (SECTOR as u64) < cut)
+            .map(|(sector, _)| *sector)
+    }
+
     fn sync(&mut self, succeeded: bool) {
+        let truncations = self.truncations(self.lengths.len());
         let sectors = Arc::make_mut(&mut self.sectors);
         if !succeeded {
             sectors.values_mut().for_each(|sector| sector.dirty = false);
@@ -223,6 +320,17 @@ impl FileState {
             return;
         }
         let durable = &mut self.durable;
+        if self.len_dirty && !truncations.kept.is_empty() {
+            // Durable truncations discard what came before them, even in a sector whose later
+            // contents are still at risk from a failed sync.
+            sectors.retain(|sector, unsynced| {
+                let (oldest, _) = truncations.ages(*sector, &unsynced.versions);
+                if let Some((_, bytes)) = unsynced.versions.drain(..oldest).next_back() {
+                    durable.write(sector * SECTOR as u64, &bytes[..]);
+                }
+                !unsynced.versions.is_empty()
+            });
+        }
         sectors.retain(|sector, unsynced| {
             if unsynced.dirty {
                 let (_, bytes) = unsynced
@@ -403,6 +511,7 @@ impl Image {
                 state.lengths.push((op, *len));
                 state.len_dirty = true;
             }
+            Change::Truncate { file, len } => self.files[file_index(*file)].shorten(op, *len),
             Change::Sync { file, succeeded } => self.files[file_index(*file)].sync(*succeeded),
         }
     }
@@ -426,7 +535,9 @@ impl Image {
                 let len = self.len(*file) + applied;
                 self.apply(&Change::Grow { file: *file, len });
             }
-            Change::Sync { .. } => panic!("a sync has no partial process effect"),
+            Change::Truncate { .. } | Change::Sync { .. } => {
+                panic!("a truncation or sync has no partial process effect")
+            }
         }
     }
 
@@ -443,6 +554,8 @@ impl Image {
 
     /// Resolves the survivors to contents, given the result of `unsynced_ops`.
     fn outcomes(&self, survivors: Survivors, ops: &[u64]) -> [Outcome; 2] {
+        // Distinguishes the length from every sector number in the seeded choices.
+        const LENGTH_UNIT: u64 = u64::MAX;
         let chosen = |seed: u64| ops.get((mix(seed, &[]) % ops.len().max(1) as u64) as usize);
         // Varying the odds between seeds reaches both nearly complete and nearly empty outcomes.
         let likely = |seed: u64, context: &[u64]| mix(seed, context) % 8 <= mix(seed, &[]) % 7;
@@ -467,23 +580,33 @@ impl Image {
         let mut position = 0;
         FILES.map(|file| {
             let state = &self.files[file_index(file)];
+            // A surviving length implies every change of length before it.
+            let lengths = state
+                .lengths
+                .iter()
+                .rposition(|(op, _)| survives(file, LENGTH_UNIT, *op))
+                .map_or(0, |index| index + 1);
+            let truncations = state.truncations(lengths);
             let sectors = state
                 .sectors
                 .iter()
                 .map(|(&sector, unsynced)| {
                     let versions = &unsynced.versions;
-                    let age = versions
+                    let (oldest, newest) = truncations.ages(sector, versions);
+                    let age = versions[oldest..newest]
                         .iter()
                         .rposition(|(op, _)| survives(file, sector, *op))
-                        .map_or(0, |index| index + 1);
+                        .map_or(oldest, |index| oldest + index + 1);
                     let splice = match survivors {
                         Survivors::Torn(seed) => {
                             let random = mix(seed, &[file_index(file) as u64, sector]);
-                            // At least one sector is torn, however few there are.
+                            // At least one sector is torn, however few there are, unless a
+                            // truncation left the chosen one with a single possible content.
                             let forced = mix(seed, &[]) % sector_count as u64 == position;
-                            (forced || random.is_multiple_of(8)).then(|| {
-                                let distance = 1 + (random >> 8) as usize % versions.len();
-                                let other = (age + distance) % (versions.len() + 1);
+                            let others = newest - oldest;
+                            (others > 0 && (forced || random.is_multiple_of(8))).then(|| {
+                                let distance = 1 + (random >> 8) as usize % others;
+                                let other = oldest + (age - oldest + distance) % (others + 1);
                                 (other, 1 + (random >> 32) as usize % (SECTOR - 1))
                             })
                         }
@@ -497,35 +620,22 @@ impl Image {
                     }
                 })
                 .collect();
-            Outcome {
-                len: self.surviving_len(file, survivors, survives),
-                sectors,
-            }
+            let len = match lengths.checked_sub(1) {
+                Some(index) => state.lengths[index].1,
+                None => state.durable_len,
+            };
+            let len = match (survivors, state.lengths.get(lengths)) {
+                // Only growth can survive in part.
+                (Survivors::Sectors(seed) | Survivors::Torn(seed), Some((op, next)))
+                    if *next > len =>
+                {
+                    let partial = mix(seed, &[LENGTH_UNIT, *op]) % (next - len + 1);
+                    len.max((len + partial) / SECTOR as u64 * SECTOR as u64)
+                }
+                _ => len,
+            };
+            Outcome { len, sectors }
         })
-    }
-
-    fn surviving_len(
-        &self,
-        file: FileId,
-        survivors: Survivors,
-        survives: impl Fn(FileId, u64, u64) -> bool,
-    ) -> u64 {
-        // Distinguishes the length from every sector number in the seeded choices.
-        const LENGTH_UNIT: u64 = u64::MAX;
-        let state = &self.files[file_index(file)];
-        let kept = state
-            .lengths
-            .iter()
-            .rposition(|(op, _)| survives(file, LENGTH_UNIT, *op));
-        let len = kept.map_or(state.durable_len, |index| state.lengths[index].1);
-        let next = state.lengths.get(kept.map_or(0, |index| index + 1));
-        match (survivors, next) {
-            (Survivors::Sectors(seed) | Survivors::Torn(seed), Some((op, next))) => {
-                let partial = mix(seed, &[LENGTH_UNIT, *op]) % (next - len + 1);
-                len.max((len + partial) / SECTOR as u64 * SECTOR as u64)
-            }
-            _ => len,
-        }
     }
 
     fn settle(&self, outcomes: &[Outcome; 2]) -> Self {
@@ -554,14 +664,15 @@ impl Image {
     fn can_evict(&self) -> bool {
         self.files
             .iter()
-            .any(|state| state.sectors.values().any(|sector| !sector.dirty))
+            .any(|state| state.evictable().next().is_some())
     }
 
     fn evict(&mut self, seed: u64) {
         let outcomes = self.outcomes(Survivors::Sectors(seed), &self.unsynced_ops());
         for (state, outcome) in self.files.iter_mut().zip(outcomes) {
+            let evictable: BTreeSet<u64> = state.evictable().collect();
             for choice in outcome.sectors {
-                if !state.sectors[&choice.sector].dirty {
+                if evictable.contains(&choice.sector) {
                     let contents = chosen_bytes(state, &choice);
                     state
                         .durable
@@ -593,6 +704,10 @@ enum Change {
         file: FileId,
         len: u64,
     },
+    Truncate {
+        file: FileId,
+        len: u64,
+    },
     Sync {
         file: FileId,
         succeeded: bool,
@@ -606,9 +721,9 @@ pub(crate) struct Plan {
     /// Seeded power losses per cut, in addition to the fixed ones. Every subset of the unsynced
     /// operations is also produced when there are no more than this many subsets.
     pub(crate) samples: usize,
-    /// Visit one in this many cuts. Cuts beside growth or a sync, and both ends, always remain.
-    /// A case costs time in proportion to the unsynced bytes, so raise this for long runs of
-    /// writes between syncs, such as checkpoints.
+    /// Visit one in this many cuts. Cuts beside growth, a truncation or a sync, and both ends,
+    /// always remain. A case costs time in proportion to the unsynced bytes, so raise this for
+    /// long runs of writes between syncs, such as checkpoints.
     pub(crate) stride: usize,
     pub(crate) process: bool,
     pub(crate) torn: bool,
@@ -715,7 +830,7 @@ impl Crashes<'_> {
             let size = match self.trace.changes.get(self.cut) {
                 Some(Change::Write { bytes, .. }) => bytes.len() as u64,
                 Some(Change::Grow { file, len }) => len - self.state.len(*file),
-                Some(Change::Sync { .. }) | None => 0,
+                Some(Change::Truncate { .. } | Change::Sync { .. }) | None => 0,
             };
             if size > 1 {
                 queue.push(Interruption::Process {
@@ -877,6 +992,8 @@ struct State {
     calls: Vec<(Call, FileId)>,
     /// Each fault with the number of matching calls seen since it was injected.
     faults: Vec<(Fault, usize)>,
+    /// Files whose next `recover_length` fails, and whether it truncates first.
+    recovery_faults: Vec<(FileId, bool)>,
     capacity: u64,
 }
 
@@ -937,6 +1054,7 @@ impl FaultDevice {
             changes: Vec::new(),
             calls: Vec::new(),
             faults: Vec::new(),
+            recovery_faults: Vec::new(),
             capacity: u64::MAX,
         })))
     }
@@ -964,7 +1082,7 @@ impl FaultDevice {
         self.state().current.clone()
     }
 
-    /// Every call so far, including reads and failed calls.
+    /// Every call so far, including reads and failed calls but not `recover_length`.
     pub(crate) fn calls(&self) -> Vec<(Call, FileId)> {
         self.state().calls.clone()
     }
@@ -973,8 +1091,16 @@ impl FaultDevice {
         self.state().faults.push((fault, 0));
     }
 
+    /// Fails the next `recover_length` of this file. The real one can fail before it truncates, or
+    /// afterwards while it restores the reservation.
+    pub(crate) fn fail_recover_length(&self, file: FileId, truncated: bool) {
+        self.state().recovery_faults.push((file, truncated));
+    }
+
     pub(crate) fn clear_faults(&self) {
-        self.state().faults.clear();
+        let mut state = self.state();
+        state.faults.clear();
+        state.recovery_faults.clear();
     }
 
     /// Refuses growth that takes the combined file lengths past this many bytes.
@@ -1042,6 +1168,33 @@ impl Device for FaultDevice {
             });
         }
         fault.map_or(Ok(()), |(error, _)| Err(error))
+    }
+
+    fn recover_length(&self, file: FileId, through: u64) -> Result<()> {
+        let mut state = self.state();
+        let len = state.current.len(file);
+        if len < through {
+            let message = format!("{file:?} holds {len} of {through} reserved bytes");
+            return Err(Error::new(ErrorKind::UnexpectedEof, message));
+        }
+        let fault = state
+            .recovery_faults
+            .iter()
+            .position(|(failing, _)| *failing == file)
+            .map(|index| state.recovery_faults.remove(index).1);
+        if len > through && fault != Some(false) {
+            assert!(
+                through.is_multiple_of(SECTOR as u64),
+                "truncation inside a sector is not modelled"
+            );
+            state.record(Change::Truncate { file, len: through });
+        }
+        match fault {
+            Some(_) => Err(Error::other(format!(
+                "injected recover_length failure on {file:?}"
+            ))),
+            None => Ok(()),
+        }
     }
 
     fn sync(&self, file: FileId) -> Result<()> {

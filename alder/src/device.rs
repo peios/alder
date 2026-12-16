@@ -93,7 +93,8 @@ pub(crate) trait Device: Send + Sync {
 
     /// Discard any extra bytes left by interrupted provisioning. Only during
     /// open, after validation of both the committed lengths and the log.
-    /// The simulator always reserves every surviving byte, even on a torn grow.
+    /// A crash before the next sync may still leave the old length intact.
+    /// The simulator models interrupted trims but assumes no sparse holes.
     fn recover_length(&self, _file: FileId, _through: u64) -> io::Result<()> {
         Ok(())
     }
