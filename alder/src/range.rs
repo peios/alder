@@ -1,0 +1,181 @@
+use crate::format::Bytes;
+use crate::{Error, MAX_KEY_SIZE, Result};
+use std::ops::{Bound, RangeBounds};
+use std::sync::Arc;
+
+/// An ordered range of keys, optionally reversed or limited.
+///
+/// A prefix contains the prefix itself. A limit of zero reads no keys.
+#[derive(Clone, Debug, Default)]
+pub struct Scan {
+    pub(crate) interval: Interval,
+    pub(crate) reversed: bool,
+    pub(crate) limit: Option<usize>,
+}
+
+impl Scan {
+    /// All the keys in the store, in increasing byte order.
+    pub fn all() -> Self {
+        Self::default()
+    }
+
+    /// Any bounded or half-bounded range. For example, `Scan::range("b".."d")`.
+    pub fn range<K: AsRef<[u8]>, R: RangeBounds<K>>(range: R) -> Self {
+        let copy = |bound: Bound<&K>| bound.map(|k| Bytes::from(k.as_ref()));
+        Self {
+            interval: Interval {
+                low: copy(range.start_bound()),
+                high: copy(range.end_bound()),
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Select all keys beginning with the supplied bytes.
+    pub fn prefix(prefix: impl AsRef<[u8]>) -> Self {
+        Self {
+            interval: Interval::prefix(prefix.as_ref()),
+            ..Self::default()
+        }
+    }
+
+    /// Toggle iteration direction. Range endpoints keep their meaning.
+    #[must_use]
+    pub fn reverse(mut self) -> Self {
+        self.reversed = !self.reversed;
+        self
+    }
+
+    /// Stop after returning `limit` rows.
+    #[must_use]
+    pub fn limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    pub(crate) fn internal(&self, store: &[u8]) -> Result<Interval> {
+        for b in [&self.interval.low, &self.interval.high] {
+            if let Bound::Included(k) | Bound::Excluded(k) = b
+                && k.len() > MAX_KEY_SIZE
+            {
+                return Err(Error::Limit("key size"));
+            }
+        }
+        let add = |s: Bytes| Arc::from([store, &s].concat());
+        let outer = Interval::prefix(store);
+        Ok(Interval {
+            low: match &self.interval.low {
+                Bound::Unbounded => outer.low,
+                b => b.clone().map(add),
+            },
+            high: match &self.interval.high {
+                Bound::Unbounded => outer.high,
+                b => b.clone().map(add),
+            },
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Interval {
+    pub(crate) low: Bound<Bytes>,
+    pub(crate) high: Bound<Bytes>,
+}
+
+impl Default for Interval {
+    fn default() -> Self {
+        Self {
+            low: Bound::Unbounded,
+            high: Bound::Unbounded,
+        }
+    }
+}
+
+impl Interval {
+    pub(crate) fn prefix(prefix: &[u8]) -> Self {
+        let mut high = Bound::Unbounded;
+        if let Some(i) = prefix.iter().rposition(|&c| c != 255) {
+            let mut end = prefix[..=i].to_vec();
+            end[i] += 1;
+            high = Bound::Excluded(end.into());
+        }
+        Self {
+            low: Bound::Included(Arc::from(prefix)),
+            high,
+        }
+    }
+
+    pub(crate) fn bounds(&self) -> (Bound<&[u8]>, Bound<&[u8]>) {
+        (
+            self.low.as_ref().map(AsRef::as_ref),
+            self.high.as_ref().map(AsRef::as_ref),
+        )
+    }
+
+    pub(crate) fn empty(&self) -> bool {
+        use Bound::*;
+        match self.bounds() {
+            (Unbounded, _) | (_, Unbounded) => false,
+            (Included(a), Included(b)) => a > b,
+            (Included(a) | Excluded(a), Included(b) | Excluded(b)) => a >= b,
+        }
+    }
+
+    pub(crate) fn before(&self, key: &[u8]) -> bool {
+        match self.bounds().0 {
+            Bound::Unbounded => false,
+            Bound::Included(x) => key < x,
+            Bound::Excluded(x) => key <= x,
+        }
+    }
+
+    pub(crate) fn after(&self, key: &[u8]) -> bool {
+        match self.bounds().1 {
+            Bound::Unbounded => false,
+            Bound::Included(x) => key > x,
+            Bound::Excluded(x) => key >= x,
+        }
+    }
+
+    pub(crate) fn advance(&mut self, last: Bytes, reverse: bool) {
+        if reverse {
+            self.high = Bound::Excluded(last)
+        } else {
+            self.low = Bound::Excluded(last)
+        }
+    }
+
+    pub(crate) fn through(&self, last: Bytes, reverse: bool) -> Self {
+        let mut clipped = self.clone();
+        if reverse {
+            clipped.low = Bound::Included(last)
+        } else {
+            clipped.high = Bound::Included(last)
+        }
+        clipped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prefix_matches_bytes() {
+        for p in [&[][..], b"a", b"a\xff", b"\xff\xff", b"\0"] {
+            let view = Scan::prefix(p).internal(b"db").unwrap();
+            for s in [
+                &[][..],
+                b"a",
+                b"a\xff",
+                b"a\xff\xff",
+                b"b",
+                b"\0",
+                b"\xff\xff\xff",
+            ] {
+                let key = [b"db".as_slice(), s].concat();
+                assert_eq!(!view.before(&key) && !view.after(&key), s.starts_with(p));
+            }
+            assert!(view.before(b"da\xff") && view.after(b"dc"));
+        }
+    }
+}

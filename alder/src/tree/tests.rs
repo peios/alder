@@ -1,0 +1,307 @@
+use super::*;
+use crate::device::{Device, FileId, Files};
+use crate::format::{Changes, INTERNAL_KEY, hash};
+use crate::page::SIZE;
+use crate::pager::Sink;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Excluded, Included, Unbounded};
+
+struct Trial {
+    device: Arc<Files>,
+    pager: Pager,
+    tree: Tree,
+    at: u64,
+    live: BTreeSet<u64>,
+    oracle: BTreeMap<Vec<u8>, Vec<u8>>,
+    _tmp: tempfile::TempDir,
+}
+
+struct Writer<'a>(&'a mut u64, &'a Files);
+impl Sink for Writer<'_> {
+    fn put(&mut self, bytes: &[u8; SIZE]) -> Result<Block> {
+        let slot = *self.0;
+        self.1.grow(FileId::Data, (slot + 1) * SIZE as u64)?;
+        self.1.write(FileId::Data, slot * SIZE as u64, bytes)?;
+        *self.0 += 1;
+        Ok(Block {
+            slot,
+            height: 0,
+            digest: hash(bytes),
+        })
+    }
+}
+
+impl Trial {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let device = Arc::new(Files::create(&dir.path().join("db")).unwrap());
+        Self {
+            pager: Pager::new(Some(device.clone()), 96 * 1024),
+            device,
+            tree: Tree::default(),
+            at: 2,
+            live: BTreeSet::new(),
+            oracle: BTreeMap::new(),
+            _tmp: dir,
+        }
+    }
+
+    fn change(&mut self, batch: Changes) {
+        let plan = self.tree.edit(&self.pager, &batch).unwrap();
+        for slot in plan.retired {
+            assert!(self.live.remove(&slot), "unknown or retired block {slot}");
+        }
+        self.tree = plan.tree;
+        for (k, v) in batch {
+            if let Some(bytes) = v {
+                self.oracle.insert(k.to_vec(), bytes.to_vec());
+            } else {
+                self.oracle.remove(k.as_ref());
+            }
+        }
+    }
+
+    fn seal(&mut self) {
+        let before = self.at;
+        let root = self
+            .tree
+            .seal(&mut Writer(&mut self.at, &self.device))
+            .unwrap();
+        assert_eq!(self.tree.dirty_count(), self.at - before);
+        self.live.extend(before..self.at);
+        self.tree = Tree::from_disk(root);
+        self.pager.resize(0);
+        self.pager.resize(96 * 1024);
+        let mut all = BTreeSet::new();
+        self.tree
+            .inventory(&self.pager, |b| {
+                assert!(all.insert(b.slot), "overlapping slot {}", b.slot);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(all, self.live);
+        assert_eq!(self.tree.memory(), 0);
+    }
+
+    fn compare(&self, r: &Interval) {
+        for reverse in [false, true] {
+            let mut wanted: Vec<_> = self
+                .oracle
+                .range::<[u8], _>(r.bounds())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if reverse {
+                wanted.reverse()
+            }
+            let mut rows = Vec::new();
+            let mut rest = r.clone();
+            loop {
+                let chunk = self
+                    .tree
+                    .scan(
+                        &self.pager,
+                        &rest,
+                        Chunk {
+                            reverse,
+                            rows: 27,
+                            bytes: 4096,
+                            keys_only: false,
+                        },
+                    )
+                    .unwrap();
+                let Some((last, _)) = chunk.last() else { break };
+                assert!(chunk.len() <= 27);
+                rest.advance(last.clone().into(), reverse);
+                rows.extend(chunk);
+                assert!(rows.len() <= wanted.len());
+            }
+            assert_eq!(rows.len(), wanted.len());
+            for (n, (got, want)) in rows.iter().zip(&wanted).enumerate() {
+                assert!(got == want, "row {n} differs, reverse={reverse}");
+            }
+            let keys = self
+                .tree
+                .scan(
+                    &self.pager,
+                    r,
+                    Chunk {
+                        reverse,
+                        rows: usize::MAX,
+                        bytes: usize::MAX,
+                        keys_only: true,
+                    },
+                )
+                .unwrap();
+            assert!(
+                keys.into_iter()
+                    .eq(wanted.into_iter().map(|(k, _)| (k, Vec::new())))
+            );
+        }
+    }
+}
+
+#[test]
+fn keys_spanning_multiple_pages() {
+    let mut db = Trial::new();
+    let mut changes = Changes::new();
+    let mut keys = Vec::new();
+    for size in [
+        16,
+        767,
+        768,
+        769,
+        1052,
+        1536,
+        2837,
+        4095,
+        4096,
+        4112,
+        INTERNAL_KEY,
+    ] {
+        for tail in [0u8, 1, 255] {
+            let mut raw = vec![1; size];
+            raw[size - 1] = tail;
+            keys.push(Bytes::from(raw));
+        }
+    }
+    keys.sort();
+    for (i, k) in keys.iter().enumerate() {
+        changes.insert(
+            k.clone(),
+            Some(vec![i as u8; [0, 11, 128, 8193][i % 4]].into()),
+        );
+    }
+    db.change(changes);
+    db.compare(&Interval::default());
+    db.seal();
+    for key in &keys {
+        assert_eq!(
+            db.tree.get(&db.pager, key).unwrap().as_ref(),
+            db.oracle.get(&**key)
+        );
+        for range in [
+            Interval {
+                low: Excluded(key.clone()),
+                high: Unbounded,
+            },
+            Interval {
+                low: Unbounded,
+                high: Excluded(key.clone()),
+            },
+            Interval {
+                low: Included(key.clone()),
+                high: Included(key.clone()),
+            },
+            Interval::prefix(key),
+        ] {
+            db.compare(&range);
+        }
+    }
+    db.change(
+        keys.iter()
+            .step_by(2)
+            .map(|k| (k.clone(), Some(Bytes::from(b"hello".as_slice()))))
+            .collect(),
+    );
+    db.compare(&Interval::default());
+    db.seal();
+    db.change(keys.into_iter().map(|k| (k, None)).collect());
+    db.seal();
+    assert!(db.live.is_empty());
+    assert!(db.tree.root.is_none());
+}
+
+fn roll(x: &mut u64) -> u64 {
+    *x = x
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    *x
+}
+
+#[test]
+fn ordered_oracle_across_splits_reloads_and_deletes() {
+    let mut db = Trial::new();
+    let mut seed = 42;
+    let key = |i: u64| -> Bytes {
+        let mut bytes =
+            vec![(i % 5) as u8; [16, 18, 19, 20, 36, 552, 767, 769, 1968][(i % 9) as usize]];
+        bytes.extend_from_slice(&i.to_be_bytes());
+        bytes.into()
+    };
+    let lengths = [0, 1, 63, 127, 192, 256, 557, 984, 1024, 4100, 9500];
+    for group in 0..56 {
+        let mut batch = Changes::new();
+        for _ in 0..(if group == 0 { 2000 } else { 64 }) {
+            let id = roll(&mut seed) >> 8;
+            let len = lengths[(roll(&mut seed) % lengths.len() as u64) as usize];
+            let put = !roll(&mut seed).is_multiple_of(3);
+            batch.insert(key(id % 1500), put.then(|| vec![group as u8; len].into()));
+        }
+        db.change(batch);
+        if group % 3 == 0 {
+            db.seal();
+        }
+        if group % 10 == 0 {
+            db.compare(&Interval::default());
+        }
+        for _ in 0..6 {
+            let k = key(roll(&mut seed) % 1500);
+            assert_eq!(
+                db.tree.get(&db.pager, &k).unwrap().as_ref(),
+                db.oracle.get(&*k)
+            );
+        }
+        let mut lo = key(roll(&mut seed) % 1500);
+        let mut hi = key(roll(&mut seed) % 1500);
+        if lo > hi {
+            std::mem::swap(&mut lo, &mut hi);
+        }
+        db.compare(&Interval {
+            low: Included(lo),
+            high: Excluded(hi),
+        });
+    }
+    db.compare(&Interval::default());
+    db.seal();
+    db.change(
+        db.oracle
+            .keys()
+            .map(|k| (k.as_slice().into(), None))
+            .collect(),
+    );
+    db.seal();
+    assert!(db.live.is_empty());
+}
+
+#[test]
+fn corrupted_payload_is_skipped_by_key_scan_and_detected_by_inventory() {
+    let mut db = Trial::new();
+    let key: Bytes = vec![1; 16].into();
+    db.change([(key.clone(), Some(vec![8; 10000].into()))].into());
+    db.seal();
+    db.device
+        .write(FileId::Data, 2 * SIZE as u64 + 100, &[44])
+        .unwrap();
+    let keys = db
+        .tree
+        .scan(
+            &db.pager,
+            &Interval::default(),
+            Chunk {
+                reverse: false,
+                rows: 2,
+                bytes: 1024,
+                keys_only: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(keys, vec![(key.to_vec(), vec![])]);
+    assert!(matches!(
+        db.tree.get(&db.pager, &key),
+        Err(Error::Corrupt(_))
+    ));
+    assert!(matches!(
+        db.tree.inventory(&db.pager, |_| Ok(())),
+        Err(Error::Corrupt(_))
+    ));
+}

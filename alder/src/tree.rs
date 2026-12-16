@@ -1,0 +1,392 @@
+//! Ordered immutable pages. Current writes share untouched children, including
+//! disk references. A checkpoint only has to write the resident dirty paths.
+//!
+//! Each internal entry stores its child's *minimum* key, even the first entry.
+//! The first child also accepts insertions below the current minimum. Changing
+//! a minimum rebuilds the affected ancestors, so splits and deletes never leave
+//! stale lower bounds behind. Branches use shared keys in memory.
+mod blob;
+mod edit;
+mod seal;
+#[cfg(test)]
+mod tests;
+
+use crate::format::{Block, Bytes};
+use crate::page::{Kind, Page};
+use crate::pager::Pager;
+use crate::range::Interval;
+use crate::{Error, Result};
+use blob::Blob;
+use std::ops::Bound;
+use std::sync::Arc;
+
+const MAX_DEPTH: usize = 64;
+// Exactly SEGMENT bytes in a leaf denotes a suffix subtree. A key ending
+// here is its empty suffix, before all extensions of the same prefix.
+const SEGMENT: usize = 768;
+const INLINE_LIMIT: usize = 984;
+
+#[derive(Clone, Default)]
+pub(crate) struct Tree {
+    root: Option<Link>,
+}
+
+#[derive(Clone)]
+enum Link {
+    Disk(Block),
+    Dirty(Arc<Node>),
+}
+
+struct Node {
+    kind: NodeKind,
+    height: u8,
+    dirty: u64,
+    memory: usize,
+}
+
+enum NodeKind {
+    Leaf(Box<Leaf>),
+    Branch(Box<[Child]>),
+}
+
+struct Leaf {
+    page: Page,
+    pending: Box<[Bytes]>,
+    suffixes: Box<[Link]>,
+}
+
+#[derive(Clone)]
+struct Child {
+    minimum: Bytes,
+    target: Link,
+}
+
+enum Frame<'a> {
+    Resident(&'a Node),
+    Fetched(Arc<Page>),
+}
+
+#[derive(Clone, Copy)]
+struct LeafView<'a> {
+    page: &'a Page,
+    pending: &'a [Bytes],
+    suffixes: &'a [Link],
+}
+
+impl Link {
+    fn height(&self) -> u8 {
+        match self {
+            Self::Disk(b) => b.height,
+            Self::Dirty(n) => n.height,
+        }
+    }
+
+    fn frame(&self, src: &Pager) -> Result<Frame<'_>> {
+        match self {
+            Self::Dirty(n) => Ok(Frame::Resident(n)),
+            Self::Disk(block) => Ok(Frame::Fetched(src.fetch(*block)?)),
+        }
+    }
+
+    fn cost(&self) -> (u64, usize) {
+        match self {
+            Self::Disk(_) => (0, 0),
+            Self::Dirty(n) => (n.dirty, n.memory),
+        }
+    }
+}
+
+impl Frame<'_> {
+    fn leaf(&self) -> Option<LeafView<'_>> {
+        match self {
+            Self::Fetched(p) if p.kind() == Kind::Leaf => Some(LeafView {
+                page: p,
+                pending: &[],
+                suffixes: &[],
+            }),
+            Self::Resident(Node {
+                kind: NodeKind::Leaf(l),
+                ..
+            }) => Some(LeafView {
+                page: &l.page,
+                pending: &l.pending,
+                suffixes: &l.suffixes,
+            }),
+            _ => None,
+        }
+    }
+
+    fn branch(&self) -> &[Child] {
+        match self {
+            Self::Resident(Node {
+                kind: NodeKind::Branch(c),
+                ..
+            }) => c,
+            _ => unreachable!("not a resident branch"),
+        }
+    }
+
+    fn count(&self) -> usize {
+        match self {
+            Self::Fetched(p) => p.len(),
+            _ => self.branch().len(),
+        }
+    }
+
+    fn route(&self, key: &[u8]) -> usize {
+        match self {
+            Self::Fetched(p) => match p.search(key) {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            },
+            _ => self
+                .branch()
+                .partition_point(|edge| edge.minimum.as_ref() <= key)
+                .saturating_sub(1),
+        }
+    }
+
+    fn child(&self, i: usize) -> Result<Link> {
+        match self {
+            Self::Fetched(page) => {
+                if i >= page.len() || page.overflow(i) {
+                    return Err(Error::Corrupt("invalid branch entry"));
+                }
+                Ok(Link::Disk(Block::decode(page.value(i))?))
+            }
+            _ => Ok(self.branch()[i].target.clone()),
+        }
+    }
+
+    fn edges(&self) -> Result<Vec<Child>> {
+        match self {
+            Self::Fetched(p) => (0..p.len())
+                .map(|i| {
+                    Ok(Child {
+                        minimum: p.key(i).into(),
+                        target: self.child(i)?,
+                    })
+                })
+                .collect(),
+            _ => Ok(self.branch().to_vec()),
+        }
+    }
+}
+
+impl LeafView<'_> {
+    fn subtree(&self, i: usize) -> Result<Link> {
+        let bytes = self.page.value(i);
+        if self.page.overflow(i) || bytes.len() != Block::WIDTH {
+            return Err(Error::Corrupt("bad suffix reference"));
+        }
+        if bytes[..8] != [0; 8] {
+            return Ok(Link::Disk(Block::decode(bytes)?));
+        }
+        let n = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        usize::try_from(n)
+            .ok()
+            .and_then(|n| self.suffixes.get(n))
+            .cloned()
+            .ok_or(Error::Corrupt("unresolved suffix reference"))
+    }
+
+    fn load(&self, index: usize, src: &Pager, out: &mut Vec<u8>) -> Result<()> {
+        let val = self.page.value(index);
+        if !self.page.overflow(index) {
+            out.extend_from_slice(val);
+        } else if let Some(data) = blob::resident(val, self.pending)? {
+            out.extend_from_slice(data);
+        } else {
+            Blob::decode(val)?.read(src, out)?;
+        }
+        Ok(())
+    }
+
+    fn span(&self, range: &Interval) -> std::ops::Range<usize> {
+        let (low, high) = range.bounds();
+        let search = |k: &[u8], skip: bool| match self.page.search(k) {
+            Ok(i) => i + usize::from(skip),
+            Err(i) => i,
+        };
+        let start = match low {
+            Bound::Unbounded => 0,
+            Bound::Included(k) => search(k, false),
+            Bound::Excluded(k) => search(k, true),
+        };
+        let end = match high {
+            Bound::Unbounded => self.page.len(),
+            Bound::Included(k) => search(k, true),
+            Bound::Excluded(k) => search(k, false),
+        };
+        start..end
+    }
+}
+
+pub(crate) type Row = (Vec<u8>, Vec<u8>);
+
+/// One bounded, restartable chunk. No borrowed storage survives a call.
+pub(crate) struct Chunk {
+    pub(crate) reverse: bool,
+    pub(crate) keys_only: bool,
+    pub(crate) rows: usize,
+    pub(crate) bytes: usize,
+}
+
+impl Tree {
+    pub(crate) fn from_disk(root: Option<Block>) -> Self {
+        Self {
+            root: root.map(Link::Disk),
+        }
+    }
+
+    pub(crate) fn dirty_count(&self) -> u64 {
+        self.root.as_ref().map_or(0, |x| x.cost().0)
+    }
+
+    pub(crate) fn memory(&self) -> usize {
+        self.root.as_ref().map_or(0, |x| x.cost().1)
+    }
+
+    pub(crate) fn get_into(&self, src: &Pager, mut key: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+        out.clear();
+        let Some(mut link) = self.root.clone() else {
+            return Ok(false);
+        };
+        for _ in 0..MAX_DEPTH {
+            let frame = link.frame(src)?;
+            if let Some(leaf) = frame.leaf() {
+                let Ok(i) = leaf.page.search(&key[..key.len().min(SEGMENT)]) else {
+                    return Ok(false);
+                };
+                if key.len() >= SEGMENT {
+                    let child = leaf.subtree(i)?;
+                    link = child;
+                    key = &key[SEGMENT..];
+                    continue;
+                }
+                leaf.load(i, src, out)?;
+                return Ok(true);
+            }
+            let child = frame.child(frame.route(key))?;
+            link = child;
+        }
+        Err(Error::Corrupt("tree exceeds maximum depth"))
+    }
+
+    pub(crate) fn get(&self, src: &Pager, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut out = Vec::new();
+        Ok(self.get_into(src, key, &mut out)?.then_some(out))
+    }
+
+    pub(crate) fn scan(&self, src: &Pager, range: &Interval, chunk: Chunk) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        if let Some(root) = &self.root
+            && !range.empty()
+            && chunk.rows > 0
+        {
+            let mut scan = Walk {
+                src,
+                chunk,
+                output: &mut rows,
+                prefix: Vec::new(),
+            };
+            scan.visit(root, range, 0)?;
+        }
+        Ok(rows)
+    }
+}
+
+struct Walk<'a> {
+    prefix: Vec<u8>,
+    src: &'a Pager,
+    chunk: Chunk,
+    output: &'a mut Vec<Row>,
+}
+
+impl Walk<'_> {
+    fn visit(&mut self, link: &Link, range: &Interval, depth: usize) -> Result<bool> {
+        if depth >= MAX_DEPTH {
+            return Err(Error::Corrupt("tree exceeds maximum depth"));
+        }
+        let frame = link.frame(self.src)?;
+        if let Some(leaf) = frame.leaf() {
+            let span = leaf.span(&local_range(range));
+            for j in 0..span.len() {
+                let i = if self.chunk.reverse {
+                    span.end - 1 - j
+                } else {
+                    span.start + j
+                };
+                let mut key = leaf.page.key(i);
+                if key.len() == SEGMENT {
+                    let inner = suffix_range(range, &key);
+                    self.prefix.extend_from_slice(&key);
+                    let stop = self.visit(&leaf.subtree(i)?, &inner, depth + 1)?;
+                    self.prefix.truncate(self.prefix.len() - SEGMENT);
+                    if stop {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                if !self.prefix.is_empty() {
+                    key = [self.prefix.as_slice(), key.as_slice()].concat()
+                }
+                let mut value = Vec::new();
+                if !self.chunk.keys_only {
+                    leaf.load(i, self.src, &mut value)?;
+                }
+                self.chunk.bytes = self.chunk.bytes.saturating_sub(key.len() + value.len());
+                self.output.push((key, value));
+                if self.output.len() >= self.chunk.rows || self.chunk.bytes == 0 {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let (low, high) = range.bounds();
+        let start = match low {
+            Bound::Included(k) | Bound::Excluded(k) => frame.route(k),
+            Bound::Unbounded => 0,
+        };
+        let end = match high {
+            Bound::Included(k) | Bound::Excluded(k) => frame.route(k) + 1,
+            Bound::Unbounded => frame.count(),
+        };
+        for j in 0..end.saturating_sub(start) {
+            let i = if self.chunk.reverse {
+                end - 1 - j
+            } else {
+                start + j
+            };
+            if self.visit(&frame.child(i)?, range, depth + 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn local_range(range: &Interval) -> Interval {
+    let clip = |bound: &Bound<Bytes>| match bound {
+        Bound::Included(k) | Bound::Excluded(k) if k.len() >= SEGMENT => {
+            Bound::Included(Bytes::from(&k[..SEGMENT]))
+        }
+        _ => bound.clone(),
+    };
+    Interval {
+        low: clip(&range.low),
+        high: clip(&range.high),
+    }
+}
+
+fn suffix_range(range: &Interval, prefix: &[u8]) -> Interval {
+    let trim = |bound: &Bound<Bytes>| match bound {
+        Bound::Included(k) if k.starts_with(prefix) => Bound::Included(Bytes::from(&k[SEGMENT..])),
+        Bound::Excluded(k) if k.starts_with(prefix) => Bound::Excluded(Bytes::from(&k[SEGMENT..])),
+        _ => Bound::Unbounded,
+    };
+    Interval {
+        low: trim(&range.low),
+        high: trim(&range.high),
+    }
+}

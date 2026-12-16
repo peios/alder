@@ -1,0 +1,1138 @@
+//! File layer: a database directory holding a data file and a log file.
+//!
+//! This module owns only the host file mechanics. It knows nothing about the
+//! byte format, anchors, identity or the log protocol. Its guarantees are:
+//!
+//! - **Names.** A database is a directory containing exactly the files
+//!   [`DATA_FILE_NAME`] and [`LOG_FILE_NAME`]. [`Files::create`] makes a new
+//!   directory under an existing parent and both files, exclusively, and makes
+//!   those names durable before returning (on Unix). [`Files::open`] never
+//!   creates anything.
+//! - **Exclusive ownership.** Each open [`Files`] holds non-blocking exclusive
+//!   locks on its open file descriptions: on Unix the directory and both
+//!   files, on Windows both files. The locks are taken on the objects
+//!   themselves, not on path strings, so a second open through any alias
+//!   (another spelling, a symlink to the directory, a bind mount, a hard link
+//!   to an internal file) conflicts with the first, whether it comes from the
+//!   same thread, another thread, another instance or another process.
+//!   Contention is reported as [`io::ErrorKind::WouldBlock`]. On Unix the
+//!   locks belong to the open file descriptions, so a forked child shares
+//!   them until it execs (descriptors are close-on-exec). A process spawned
+//!   by another thread can therefore delay the release of a dropped
+//!   instance briefly, and a child that forks without exec keeps it.
+//! - **Internal files are never followed.** On Unix both files are opened
+//!   relative to the directory descriptor with `O_NOFOLLOW`, must be regular
+//!   files and must be distinct inodes. The directory path given by the
+//!   caller may itself be a symlink.
+//! - **Checked I/O.** Every read and write must lie entirely inside the
+//!   provisioned length of its file. Reads are exact and writes are complete:
+//!   short transfers and interruptions are retried, and an access outside the
+//!   provisioned range is rejected rather than extending the file sparsely.
+//! - **Provisioning.** [`Device::grow`] reserves space before the range
+//!   becomes usable: `fallocate` on Linux and Android, explicit zero-filling
+//!   where that is unsupported and on other Unix systems. Nothing is usable
+//!   until `grow` returns successfully.
+//! - **Barriers.** [`Device::sync`] is a full `fsync` (`sync_all`), covering
+//!   data and length changes.
+//! - **Fail closed.** After an ambiguous failure (a failed write, a failed
+//!   sync, or a failed grow that could not be rolled back) the instance is
+//!   poisoned: every later read, write, grow and sync fails. A retried sync can
+//!   falsely report success after the kernel has dropped the failed pages, so
+//!   the only safe continuation is to drop this instance and recover by
+//!   reopening.
+//!
+//! Not qualified: network filesystems (lock semantics and `fallocate` vary),
+//! copy-on-write filesystems (a successful reservation does not guarantee a
+//! later overwrite succeeds), and the Windows backend, which is written
+//! against std only and has not been compiled or tested.
+
+use std::fmt;
+use std::fs::File;
+use std::io;
+use std::path::{Component, Path};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Name of the data file inside a database directory.
+pub(crate) const DATA_FILE_NAME: &str = "data.alder";
+
+/// Name of the log file inside a database directory.
+pub(crate) const LOG_FILE_NAME: &str = "wal.alder";
+
+/// Largest length or end offset accepted; host APIs take signed 64-bit offsets.
+const MAX_LEN: u64 = i64::MAX as u64;
+
+/// One of the two files of a database.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FileId {
+    Data,
+    Log,
+}
+
+/// Positional access to the two files of an exclusively owned database.
+///
+/// `read` and `write` may be called concurrently from any thread. `grow` is
+/// called serially, by the sole writer only. Lengths never shrink.
+pub(crate) trait Device: Send + Sync {
+    /// Provisioned length of `file` as known to this instance.
+    fn len(&self, file: FileId) -> io::Result<u64>;
+
+    /// Fills `buf` exactly from `offset`; the whole range must be provisioned.
+    fn read(&self, file: FileId, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+
+    /// Writes all of `buf` at `offset`; the whole range must be provisioned.
+    fn write(&self, file: FileId, offset: u64, buf: &[u8]) -> io::Result<()>;
+
+    /// Ensures `file` is provisioned to at least `minimum` bytes. The new range
+    /// reads as zeros. Its length becomes durable only after [`Device::sync`].
+    fn grow(&self, file: FileId, minimum: u64) -> io::Result<()>;
+
+    /// Durability barrier for the data and length of `file`.
+    fn sync(&self, file: FileId) -> io::Result<()>;
+}
+
+/// The two files of a database directory, exclusively owned while this value
+/// lives. Dropping it releases ownership.
+pub(crate) struct Files {
+    data: Handle,
+    log: Handle,
+    /// Holds the directory lock where the platform supports one.
+    _directory: Option<File>,
+    failed: AtomicBool,
+}
+
+struct Handle {
+    file: File,
+    /// Provisioned length. Only increased after a successful `grow`.
+    len: AtomicU64,
+    /// Serialises `grow` defensively even though callers promise to.
+    grow: Mutex<()>,
+}
+
+impl Handle {
+    fn new(file: File) -> io::Result<Self> {
+        let len = file.metadata()?.len();
+        if len > MAX_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "database file is longer than the supported maximum",
+            ));
+        }
+        Ok(Self {
+            file,
+            len: AtomicU64::new(len),
+            grow: Mutex::new(()),
+        })
+    }
+}
+
+/// Files opened and locked by a platform backend.
+struct Opened {
+    directory: Option<File>,
+    data: File,
+    log: File,
+}
+
+impl Files {
+    /// Creates a new database directory at `path` with empty data and log
+    /// files, exclusively owned by the returned value.
+    ///
+    /// The parent directory must exist and `path` must not. On Unix, the new
+    /// files, the new directory and its entry in the parent are synced before
+    /// this returns. If a later step fails while this call still owns the new
+    /// directory, it makes a best-effort attempt to remove what it created and
+    /// returns the original error.
+    pub(crate) fn create(path: &Path) -> io::Result<Self> {
+        let (parent, name) = split_path(path)?;
+        Self::from_opened(sys::create(parent, name)?)
+    }
+
+    /// Opens an existing database directory at `path`, exclusively.
+    ///
+    /// Never creates, truncates or otherwise modifies anything. Fails with
+    /// [`io::ErrorKind::WouldBlock`] if another instance owns the database.
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        split_path(path)?;
+        Self::from_opened(sys::open(path)?)
+    }
+
+    fn from_opened(opened: Opened) -> io::Result<Self> {
+        Ok(Self {
+            data: Handle::new(opened.data)?,
+            log: Handle::new(opened.log)?,
+            _directory: opened.directory,
+            failed: AtomicBool::new(false),
+        })
+    }
+
+    fn handle(&self, file: FileId) -> &Handle {
+        match file {
+            FileId::Data => &self.data,
+            FileId::Log => &self.log,
+        }
+    }
+
+    fn check_usable(&self) -> io::Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(io::Error::other(
+                "database files are unusable after an earlier I/O failure; reopen to recover",
+            ));
+        }
+        Ok(())
+    }
+
+    fn poison(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+
+    /// Checks that `offset..offset + len` lies inside the provisioned length.
+    fn check_range(
+        &self,
+        handle: &Handle,
+        offset: u64,
+        len: usize,
+        kind: io::ErrorKind,
+    ) -> io::Result<()> {
+        let end = u64::try_from(len)
+            .ok()
+            .and_then(|len| offset.checked_add(len))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file range overflows"))?;
+        if end > handle.len.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                kind,
+                "file range extends beyond the provisioned length",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Device for Files {
+    fn len(&self, file: FileId) -> io::Result<u64> {
+        Ok(self.handle(file).len.load(Ordering::Acquire))
+    }
+
+    fn read(&self, file: FileId, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.check_usable()?;
+        let handle = self.handle(file);
+        self.check_range(handle, offset, buf.len(), io::ErrorKind::UnexpectedEof)?;
+        sys::read_exact_at(&handle.file, buf, offset)
+    }
+
+    fn write(&self, file: FileId, offset: u64, buf: &[u8]) -> io::Result<()> {
+        self.check_usable()?;
+        let handle = self.handle(file);
+        self.check_range(handle, offset, buf.len(), io::ErrorKind::InvalidInput)?;
+        sys::write_all_at(&handle.file, buf, offset).inspect_err(|_| self.poison())
+    }
+
+    fn grow(&self, file: FileId, minimum: u64) -> io::Result<()> {
+        self.check_usable()?;
+        let handle = self.handle(file);
+        let _serial = handle
+            .grow
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = handle.len.load(Ordering::Acquire);
+        if minimum <= current {
+            return Ok(());
+        }
+        if minimum > MAX_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "requested length exceeds the supported maximum",
+            ));
+        }
+        match sys::allocate(&handle.file, current, minimum) {
+            Ok(()) => {
+                handle.len.store(minimum, Ordering::Release);
+                Ok(())
+            }
+            Err(error) => {
+                // A failed allocation may have extended the file partially.
+                // Restore the previous length so the on-disk state stays known;
+                // if even that fails, the state is ambiguous.
+                if handle.file.set_len(current).is_err() {
+                    self.poison();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn sync(&self, file: FileId) -> io::Result<()> {
+        self.check_usable()?;
+        self.handle(file)
+            .file
+            .sync_all()
+            .inspect_err(|_| self.poison())
+    }
+}
+
+impl fmt::Debug for Files {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Files")
+            .field("data_len", &self.data.len.load(Ordering::Relaxed))
+            .field("log_len", &self.log.len.load(Ordering::Relaxed))
+            .field("failed", &self.failed.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Splits a database path into its parent directory and final name.
+///
+/// The final component must be a normal name; `/`, `..` and the empty path
+/// are rejected. An empty parent means the current directory.
+fn split_path(path: &Path) -> io::Result<(&Path, &std::ffi::OsStr)> {
+    let mut components = path.components();
+    let Some(Component::Normal(name)) = components.next_back() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "database path must end in a directory name",
+        ));
+    };
+    let parent = components.as_path();
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    Ok((parent, name))
+}
+
+/// Takes a non-blocking exclusive lock on `file`'s open file description.
+fn lock(file: &File) -> io::Result<()> {
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "database is already open elsewhere",
+        ),
+        std::fs::TryLockError::Error(error) => error,
+    })
+}
+
+#[cfg(unix)]
+mod sys {
+    use super::{DATA_FILE_NAME, LOG_FILE_NAME, Opened, lock};
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::fs::FileExt;
+    use std::path::Path;
+
+    const DIR_FLAGS: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::CLOEXEC);
+    const FILE_FLAGS: OFlags = OFlags::RDWR
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::NOCTTY)
+        .union(OFlags::CLOEXEC);
+
+    fn open_dir(path: &Path) -> io::Result<File> {
+        Ok(File::from(rustix::fs::open(
+            path,
+            DIR_FLAGS,
+            Mode::empty(),
+        )?))
+    }
+
+    pub(super) fn create(parent: &Path, name: &OsStr) -> io::Result<Opened> {
+        let parent = open_dir(parent)?;
+        rustix::fs::mkdirat(&parent, name, Mode::RWXU)?;
+        let directory = File::from(rustix::fs::openat(
+            &parent,
+            name,
+            DIR_FLAGS | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?);
+        // Until this lock is held, a concurrent `open` of the same path may
+        // win it; that `open` then fails because the files are missing, and
+        // this call fails with `WouldBlock` after trying to remove the
+        // directory, which succeeds only while it is still empty.
+        if let Err(error) = lock(&directory) {
+            let _ = rustix::fs::unlinkat(&parent, name, AtFlags::REMOVEDIR);
+            return Err(error);
+        }
+
+        let mut created = Vec::with_capacity(2);
+        let result: io::Result<(File, File)> = (|| {
+            let data = create_file(&directory, DATA_FILE_NAME, &mut created)?;
+            let log = create_file(&directory, LOG_FILE_NAME, &mut created)?;
+            data.sync_all()?;
+            log.sync_all()?;
+            directory.sync_all()?;
+            parent.sync_all()?;
+            Ok((data, log))
+        })();
+        match result {
+            Ok((data, log)) => Ok(Opened {
+                directory: Some(directory),
+                data,
+                log,
+            }),
+            Err(error) => {
+                // Best effort: this call created and still owns the directory.
+                for file in created {
+                    let _ = rustix::fs::unlinkat(&directory, file, AtFlags::empty());
+                }
+                let _ = rustix::fs::unlinkat(&parent, name, AtFlags::REMOVEDIR);
+                Err(error)
+            }
+        }
+    }
+
+    fn create_file(
+        directory: &File,
+        name: &'static str,
+        created: &mut Vec<&'static str>,
+    ) -> io::Result<File> {
+        let file = File::from(rustix::fs::openat(
+            directory,
+            name,
+            FILE_FLAGS | OFlags::CREATE | OFlags::EXCL,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        created.push(name);
+        lock(&file)?;
+        Ok(file)
+    }
+
+    pub(super) fn open(path: &Path) -> io::Result<Opened> {
+        let directory = open_dir(path)?;
+        lock(&directory)?;
+        let data = open_file(&directory, DATA_FILE_NAME)?;
+        let log = open_file(&directory, LOG_FILE_NAME)?;
+        let (data_stat, log_stat) = (rustix::fs::fstat(&data)?, rustix::fs::fstat(&log)?);
+        if (data_stat.st_dev, data_stat.st_ino) == (log_stat.st_dev, log_stat.st_ino) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "data and log names refer to the same file",
+            ));
+        }
+        lock(&data)?;
+        lock(&log)?;
+        Ok(Opened {
+            directory: Some(directory),
+            data,
+            log,
+        })
+    }
+
+    fn open_file(directory: &File, name: &str) -> io::Result<File> {
+        let file = File::from(rustix::fs::openat(
+            directory,
+            name,
+            FILE_FLAGS,
+            Mode::empty(),
+        )?);
+        let stat = rustix::fs::fstat(&file)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "database file is not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+
+    pub(super) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        file.read_exact_at(buf, offset)
+    }
+
+    pub(super) fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+        file.write_all_at(buf, offset)
+    }
+
+    /// Reserves `from..to`, extending the file to `to`.
+    pub(super) fn allocate(file: &File, from: u64, to: u64) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        loop {
+            match rustix::fs::fallocate(file, rustix::fs::FallocateFlags::empty(), from, to - from)
+            {
+                Ok(()) => return Ok(()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        zero_fill(file, from, to)
+    }
+
+    /// Writes zeros over `from..to`; allocates on filesystems that do not
+    /// support `fallocate`, but reserves nothing on copy-on-write filesystems.
+    pub(super) fn zero_fill(file: &File, from: u64, to: u64) -> io::Result<()> {
+        const CHUNK: u64 = 64 * 1024;
+        let zeros = [0u8; CHUNK as usize];
+        let mut offset = from;
+        while offset < to {
+            let n = (to - offset).min(CHUNK);
+            file.write_all_at(&zeros[..n as usize], offset)?;
+            offset += n;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod sys {
+    // Written against std only. Never compiled or tested; not qualified.
+    use super::{DATA_FILE_NAME, LOG_FILE_NAME, Opened, lock};
+    use std::ffi::OsStr;
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::windows::fs::{FileExt, OpenOptionsExt};
+    use std::path::Path;
+
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`: open a symlink itself, not its target.
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    pub(super) fn create(parent: &Path, name: &OsStr) -> io::Result<Opened> {
+        // No directory handle or directory sync with std: the durability of
+        // the new names relies on the filesystem's metadata journal.
+        let path = parent.join(name);
+        std::fs::create_dir(&path)?;
+        let mut created = Vec::with_capacity(2);
+        let result: io::Result<(File, File)> = (|| {
+            let data = create_file(&path, DATA_FILE_NAME, &mut created)?;
+            let log = create_file(&path, LOG_FILE_NAME, &mut created)?;
+            data.sync_all()?;
+            log.sync_all()?;
+            Ok((data, log))
+        })();
+        match result {
+            Ok((data, log)) => Ok(Opened {
+                directory: None,
+                data,
+                log,
+            }),
+            Err(error) => {
+                // Without a directory lock, a `WouldBlock` here means a
+                // concurrent `open` holds a file: leave everything to it.
+                if error.kind() != io::ErrorKind::WouldBlock {
+                    for file in created {
+                        let _ = std::fs::remove_file(path.join(file));
+                    }
+                    let _ = std::fs::remove_dir(&path);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn create_file(
+        directory: &Path,
+        name: &'static str,
+        created: &mut Vec<&'static str>,
+    ) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(directory.join(name))?;
+        created.push(name);
+        lock(&file)?;
+        Ok(file)
+    }
+
+    pub(super) fn open(path: &Path) -> io::Result<Opened> {
+        let data = open_file(path, DATA_FILE_NAME)?;
+        let log = open_file(path, LOG_FILE_NAME)?;
+        lock(&data)?;
+        lock(&log)?;
+        Ok(Opened {
+            directory: None,
+            data,
+            log,
+        })
+    }
+
+    fn open_file(directory: &Path, name: &str) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(directory.join(name))?;
+        let file_type = file.metadata()?.file_type();
+        if !file_type.is_file() || file_type.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "database file is not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+
+    pub(super) fn read_exact_at(
+        file: &File,
+        mut buf: &mut [u8],
+        mut offset: u64,
+    ) -> io::Result<()> {
+        while !buf.is_empty() {
+            match file.seek_read(buf, offset) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+        while !buf.is_empty() {
+            match file.seek_write(buf, offset) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    buf = &buf[n..];
+                    offset += n as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Extends the file to `to`. On NTFS, extending a non-sparse file's end of
+    /// file allocates its clusters; this is unverified here.
+    pub(super) fn allocate(file: &File, _from: u64, to: u64) -> io::Result<()> {
+        file.set_len(to)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod sys {
+    use super::Opened;
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io;
+    use std::path::Path;
+
+    fn unsupported() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "persistent databases are not supported on this platform",
+        )
+    }
+
+    pub(super) fn create(_: &Path, _: &OsStr) -> io::Result<Opened> {
+        Err(unsupported())
+    }
+
+    pub(super) fn open(_: &Path) -> io::Result<Opened> {
+        Err(unsupported())
+    }
+
+    pub(super) fn read_exact_at(_: &File, _: &mut [u8], _: u64) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    pub(super) fn write_all_at(_: &File, _: &[u8], _: u64) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    pub(super) fn allocate(_: &File, _: u64, _: u64) -> io::Result<()> {
+        Err(unsupported())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Barrier, RwLock, RwLockReadGuard};
+    use std::thread;
+
+    const HELPER_ENV: &str = "ALDER_DEVICE_TEST_OPEN_PATH";
+    const HELPER_CONTENDED: i32 = 42;
+
+    /// Spawning a process forks this one; until the child execs, it shares
+    /// every open file description, and so every lock. Tests that expect a
+    /// lock to be released on drop hold this shared; spawning holds it
+    /// exclusively.
+    static SPAWN: RwLock<()> = RwLock::new(());
+
+    struct Scratch {
+        dir: tempfile::TempDir,
+        _spawn: RwLockReadGuard<'static, ()>,
+    }
+
+    impl Scratch {
+        fn path(&self) -> &Path {
+            self.dir.path()
+        }
+    }
+
+    fn temp_dir() -> tempfile::TempDir {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/device-tests");
+        std::fs::create_dir_all(&base).unwrap();
+        tempfile::Builder::new()
+            .prefix("alder-device-")
+            .tempdir_in(base)
+            .unwrap()
+    }
+
+    fn scratch() -> Scratch {
+        Scratch {
+            _spawn: SPAWN
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            dir: temp_dir(),
+        }
+    }
+
+    fn entries(path: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn assert_kind<T: fmt::Debug>(result: io::Result<T>, kind: io::ErrorKind) {
+        assert_eq!(result.unwrap_err().kind(), kind);
+    }
+
+    #[test]
+    fn device_is_send_and_sync() {
+        fn check<T: Device + Send + Sync + 'static>() {}
+        check::<Files>();
+    }
+
+    #[test]
+    fn create_makes_directory_and_empty_files() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        let files = Files::create(&path).unwrap();
+        assert_eq!(entries(&path), [DATA_FILE_NAME, LOG_FILE_NAME]);
+        assert_eq!(files.len(FileId::Data).unwrap(), 0);
+        assert_eq!(files.len(FileId::Log).unwrap(), 0);
+        assert_kind(Files::create(&path), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn create_requires_existing_parent_and_relative_paths_work() {
+        let dir = scratch();
+        assert_kind(
+            Files::create(&dir.path().join("missing/db")),
+            io::ErrorKind::NotFound,
+        );
+        assert!(!dir.path().join("missing").exists());
+        // A trailing separator and `.` components name the same directory.
+        Files::create(&dir.path().join("./db/")).unwrap();
+        assert!(dir.path().join("db").join(DATA_FILE_NAME).is_file());
+    }
+
+    #[test]
+    fn create_refuses_existing_empty_directory() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        std::fs::create_dir(&path).unwrap();
+        assert_kind(Files::create(&path), io::ErrorKind::AlreadyExists);
+        assert!(entries(&path).is_empty());
+    }
+
+    #[test]
+    fn create_through_symlink_name_is_refused() {
+        let dir = scratch();
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("db");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_kind(Files::create(&link), io::ErrorKind::AlreadyExists);
+        assert!(entries(&target).is_empty());
+    }
+
+    #[test]
+    fn invalid_paths_are_rejected() {
+        for path in ["", "/", "..", "a/.."] {
+            assert_kind(Files::create(Path::new(path)), io::ErrorKind::InvalidInput);
+            assert_kind(Files::open(Path::new(path)), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn racing_creates_have_one_winner() {
+        let dir = scratch();
+        let path = Arc::new(dir.path().join("db"));
+        let barrier = Arc::new(Barrier::new(8));
+        let results: Vec<_> = (0..8)
+            .map(|_| {
+                let (path, barrier) = (Arc::clone(&path), Arc::clone(&barrier));
+                thread::spawn(move || {
+                    barrier.wait();
+                    Files::create(&path).map(drop)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        for result in results.into_iter().filter_map(Result::err) {
+            assert_eq!(result.kind(), io::ErrorKind::AlreadyExists);
+        }
+    }
+
+    #[test]
+    fn open_never_creates() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        assert_kind(Files::open(&path), io::ErrorKind::NotFound);
+        assert!(!path.exists());
+
+        std::fs::create_dir(&path).unwrap();
+        assert_kind(Files::open(&path), io::ErrorKind::NotFound);
+        assert!(entries(&path).is_empty());
+
+        std::fs::write(path.join(DATA_FILE_NAME), b"").unwrap();
+        assert_kind(Files::open(&path), io::ErrorKind::NotFound);
+        assert_eq!(entries(&path), [DATA_FILE_NAME]);
+    }
+
+    #[test]
+    fn open_of_a_file_is_refused() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        std::fs::write(&path, b"").unwrap();
+        assert!(Files::open(&path).is_err());
+    }
+
+    #[test]
+    fn second_open_contends_until_drop() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        let first = Files::create(&path).unwrap();
+        assert_kind(Files::open(&path), io::ErrorKind::WouldBlock);
+        drop(first);
+        let second = Files::open(&path).unwrap();
+        assert_kind(Files::open(&path), io::ErrorKind::WouldBlock);
+        drop(second);
+        Files::open(&path).unwrap();
+    }
+
+    #[test]
+    fn contention_across_threads() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        let _owner = Files::create(&path).unwrap();
+        let result = thread::spawn(move || Files::open(&path).map(drop))
+            .join()
+            .unwrap();
+        assert_kind(result, io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn aliases_contend() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        let _owner = Files::create(&path).unwrap();
+
+        let spelled = dir.path().join("db/../db/./");
+        assert_kind(Files::open(&spelled), io::ErrorKind::WouldBlock);
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_kind(Files::open(&link), io::ErrorKind::WouldBlock);
+
+        // A second directory whose internal files are hard links.
+        let twin = dir.path().join("twin");
+        std::fs::create_dir(&twin).unwrap();
+        std::fs::hard_link(path.join(DATA_FILE_NAME), twin.join(DATA_FILE_NAME)).unwrap();
+        std::fs::write(twin.join(LOG_FILE_NAME), b"").unwrap();
+        assert_kind(Files::open(&twin), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn symlinked_internal_file_is_refused() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        drop(Files::create(&path).unwrap());
+        let real = dir.path().join("real-wal");
+        std::fs::rename(path.join(LOG_FILE_NAME), &real).unwrap();
+        std::os::unix::fs::symlink(&real, path.join(LOG_FILE_NAME)).unwrap();
+        let error = Files::open(&path).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_ne!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn zero_fill_fallback_extends_with_zeros() {
+        let dir = scratch();
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"keep").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let to = 4 + 3 * 64 * 1024 + 17;
+        sys::zero_fill(&file, 4, to).unwrap();
+        let contents = std::fs::read(&path).unwrap();
+        assert_eq!(contents.len() as u64, to);
+        assert_eq!(&contents[..4], b"keep");
+        assert!(contents[4..].iter().all(|&byte| byte == 0));
+        sys::zero_fill(&file, to, to).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), to);
+    }
+
+    #[test]
+    fn non_regular_internal_file_is_refused() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        drop(Files::create(&path).unwrap());
+        std::fs::remove_file(path.join(LOG_FILE_NAME)).unwrap();
+        std::fs::create_dir(path.join(LOG_FILE_NAME)).unwrap();
+        assert!(Files::open(&path).is_err());
+    }
+
+    #[test]
+    fn same_inode_for_both_files_is_refused() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        drop(Files::create(&path).unwrap());
+        std::fs::remove_file(path.join(LOG_FILE_NAME)).unwrap();
+        std::fs::hard_link(path.join(DATA_FILE_NAME), path.join(LOG_FILE_NAME)).unwrap();
+        assert_kind(Files::open(&path), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn grow_provisions_zeroed_space_and_never_shrinks() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        let files = Files::create(&path).unwrap();
+        let size = 1 << 20;
+        files.grow(FileId::Data, size).unwrap();
+        files.sync(FileId::Data).unwrap();
+        assert_eq!(files.len(FileId::Data).unwrap(), size);
+        assert_eq!(files.len(FileId::Log).unwrap(), 0);
+
+        let metadata = std::fs::metadata(path.join(DATA_FILE_NAME)).unwrap();
+        assert_eq!(metadata.len(), size);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert!(metadata.blocks() * 512 >= size, "space was not reserved");
+        }
+
+        let mut buf = vec![1u8; size as usize];
+        files.read(FileId::Data, 0, &mut buf).unwrap();
+        assert!(buf.iter().all(|&byte| byte == 0));
+
+        files.grow(FileId::Data, 10).unwrap();
+        files.grow(FileId::Data, size).unwrap();
+        assert_eq!(files.len(FileId::Data).unwrap(), size);
+        assert_eq!(
+            std::fs::metadata(path.join(DATA_FILE_NAME)).unwrap().len(),
+            size
+        );
+
+        files.grow(FileId::Log, 4097).unwrap();
+        assert_eq!(files.len(FileId::Log).unwrap(), 4097);
+        assert_kind(
+            files.grow(FileId::Log, u64::MAX),
+            io::ErrorKind::InvalidInput,
+        );
+        assert_eq!(files.len(FileId::Log).unwrap(), 4097);
+    }
+
+    #[test]
+    fn exact_io_round_trips_and_files_are_distinct() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        let files = Files::create(&path).unwrap();
+        files.grow(FileId::Data, 8192).unwrap();
+        files.grow(FileId::Log, 8192).unwrap();
+
+        files.write(FileId::Data, 4090, b"across-a-page").unwrap();
+        files.write(FileId::Log, 4090, b"log-bytes----").unwrap();
+        files.write(FileId::Data, 8192 - 3, b"end").unwrap();
+        files.write(FileId::Data, 8192, b"").unwrap();
+
+        let mut buf = [0u8; 13];
+        files.read(FileId::Data, 4090, &mut buf).unwrap();
+        assert_eq!(&buf, b"across-a-page");
+        files.read(FileId::Log, 4090, &mut buf).unwrap();
+        assert_eq!(&buf, b"log-bytes----");
+        let mut end = [0u8; 3];
+        files.read(FileId::Data, 8192 - 3, &mut end).unwrap();
+        assert_eq!(&end, b"end");
+        files.read(FileId::Data, 8192, &mut []).unwrap();
+
+        files.sync(FileId::Data).unwrap();
+        files.sync(FileId::Log).unwrap();
+        drop(files);
+
+        let files = Files::open(&path).unwrap();
+        assert_eq!(files.len(FileId::Data).unwrap(), 8192);
+        files.read(FileId::Data, 4090, &mut buf).unwrap();
+        assert_eq!(&buf, b"across-a-page");
+    }
+
+    #[test]
+    fn out_of_range_access_is_rejected_without_extending() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        let files = Files::create(&path).unwrap();
+        files.grow(FileId::Data, 100).unwrap();
+
+        assert_kind(
+            files.write(FileId::Data, 98, b"abc"),
+            io::ErrorKind::InvalidInput,
+        );
+        assert_kind(
+            files.write(FileId::Data, 101, b""),
+            io::ErrorKind::InvalidInput,
+        );
+        assert_kind(
+            files.write(FileId::Log, 0, b"a"),
+            io::ErrorKind::InvalidInput,
+        );
+        assert_kind(
+            files.read(FileId::Data, 98, &mut [0; 3]),
+            io::ErrorKind::UnexpectedEof,
+        );
+        assert_kind(
+            files.write(FileId::Data, u64::MAX, b"a"),
+            io::ErrorKind::InvalidInput,
+        );
+        assert_kind(
+            files.read(FileId::Data, u64::MAX, &mut [0; 1]),
+            io::ErrorKind::InvalidInput,
+        );
+
+        assert_eq!(files.len(FileId::Data).unwrap(), 100);
+        assert_eq!(
+            std::fs::metadata(path.join(DATA_FILE_NAME)).unwrap().len(),
+            100
+        );
+        assert_eq!(
+            std::fs::metadata(path.join(LOG_FILE_NAME)).unwrap().len(),
+            0
+        );
+        // Validation errors do not poison the instance.
+        files.write(FileId::Data, 0, b"ok").unwrap();
+        files.sync(FileId::Data).unwrap();
+    }
+
+    #[test]
+    fn poisoned_instance_refuses_everything() {
+        let dir = scratch();
+        let files = Files::create(&dir.path().join("db")).unwrap();
+        files.grow(FileId::Data, 10).unwrap();
+        files.poison();
+        assert!(files.read(FileId::Data, 0, &mut [0; 1]).is_err());
+        assert!(files.write(FileId::Data, 0, b"a").is_err());
+        assert!(files.grow(FileId::Data, 20).is_err());
+        assert!(files.sync(FileId::Data).is_err());
+        assert_eq!(files.len(FileId::Data).unwrap(), 10);
+    }
+
+    #[test]
+    fn concurrent_disjoint_io() {
+        const THREADS: u64 = 8;
+        const BLOCK: u64 = 4096;
+        const ROUNDS: u64 = 64;
+        let dir = scratch();
+        let files = Arc::new(Files::create(&dir.path().join("db")).unwrap());
+        files.grow(FileId::Data, THREADS * ROUNDS * BLOCK).unwrap();
+        files.grow(FileId::Log, THREADS * ROUNDS * BLOCK).unwrap();
+
+        let workers: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let files = Arc::clone(&files);
+                thread::spawn(move || {
+                    for round in 0..ROUNDS {
+                        let offset = (round * THREADS + thread) * BLOCK;
+                        let fill = (thread * ROUNDS + round) as u8;
+                        let file = if round % 2 == 0 {
+                            FileId::Data
+                        } else {
+                            FileId::Log
+                        };
+                        files.write(file, offset, &[fill; BLOCK as usize]).unwrap();
+                        let mut back = [0u8; BLOCK as usize];
+                        files.read(file, offset, &mut back).unwrap();
+                        assert!(back.iter().all(|&byte| byte == fill));
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        files.sync(FileId::Data).unwrap();
+        files.sync(FileId::Log).unwrap();
+
+        for thread in 0..THREADS {
+            for round in 0..ROUNDS {
+                let offset = (round * THREADS + thread) * BLOCK;
+                let fill = (thread * ROUNDS + round) as u8;
+                let file = if round % 2 == 0 {
+                    FileId::Data
+                } else {
+                    FileId::Log
+                };
+                let mut back = [0u8; BLOCK as usize];
+                files.read(file, offset, &mut back).unwrap();
+                assert!(back.iter().all(|&byte| byte == fill));
+            }
+        }
+    }
+
+    fn helper_test_name() -> String {
+        let module = module_path!();
+        let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+        format!("{module}::cross_process_open_helper")
+    }
+
+    fn open_in_child(path: &Path) -> i32 {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &helper_test_name(),
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env(HELPER_ENV, path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .code()
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore = "helper run in a child process by cross_process_contention"]
+    fn cross_process_open_helper() {
+        let Some(path) = std::env::var_os(HELPER_ENV) else {
+            return;
+        };
+        match Files::open(&PathBuf::from(path)) {
+            Ok(_) => std::process::exit(0),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::process::exit(HELPER_CONTENDED)
+            }
+            Err(_) => std::process::exit(1),
+        }
+    }
+
+    #[test]
+    fn cross_process_contention() {
+        let _spawn = SPAWN
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = temp_dir();
+        let path = dir.path().join("db");
+        let owner = Files::create(&path).unwrap();
+        assert_eq!(open_in_child(&path), HELPER_CONTENDED);
+        drop(owner);
+        assert_eq!(open_in_child(&path), 0);
+    }
+}
