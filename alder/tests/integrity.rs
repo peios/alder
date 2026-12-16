@@ -119,6 +119,32 @@ fn deferred_corruption_stops_the_database_on_first_access() {
 }
 
 #[test]
+fn corruption_shared_with_a_private_tree_stops_both_views() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    for stage in [false, true] {
+        let p = dir.path().join(if stage { "stage" } else { "read" });
+        seeded(&p);
+        damage(&p.join("data.alder"), 32);
+        let db = quick().open(&p).unwrap();
+        assert!(db.stats().used_checkpoint_map);
+        let reader = db.read().unwrap();
+        let store = reader.store("documents").unwrap();
+        let key = 32u32.to_be_bytes();
+        let mut work = db.maintenance(Default::default()).unwrap();
+        if stage {
+            work.remove(&store, key).unwrap();
+            assert!(matches!(work.stage(), Err(Error::Corrupt(_))));
+        } else {
+            assert!(matches!(work.get(&store, key), Err(Error::Corrupt(_))));
+        }
+        assert!(matches!(reader.get(&store, b"other"), Err(Error::Stopped)));
+        assert!(matches!(work.try_publish(), Err(Error::Stopped)));
+        drop(work);
+        assert!(matches!(db.write(), Err(Error::Stopped)));
+    }
+}
+
+#[test]
 fn verification_ignores_page_cache_and_does_not_repair() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let p = dir.path().join("corrupt");

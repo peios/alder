@@ -323,7 +323,8 @@ impl Database {
     /// the database. It returns [Error::Busy] during maintenance and
     /// [Error::MemoryOnly] without files. A failed integrity or I/O check
     /// stops the instance. This check does not repair data, access unused
-    /// file space, force a checkpoint, or establish hardware durability.
+    /// file space, replay the log against the in-memory tree, force a
+    /// checkpoint, or establish hardware durability.
     /// Application-level invariants such as secondary indexes are separate.
     pub fn verify(&self) -> Result<()> {
         let db = &self.inner;

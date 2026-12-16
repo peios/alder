@@ -86,6 +86,79 @@ fn the_log_can_consume_the_entire_map() {
 }
 
 #[test]
+fn map_never_overwrites_required_redo_during_checkpoint() {
+    let limits = Limits {
+        log: LOG_START + 2 * BLOCK,
+        ..QUICK
+    };
+    let mut t = start(FaultDevice::new(empty()), limits).unwrap();
+    t.append(&batch(1), 1, true).unwrap();
+    assert_eq!(t.disk.log.tip.offset, limits.log);
+    let ack = t.dev.position();
+    t.seal().unwrap();
+    // The map actually displaced the end of our acknowledged frame.
+    assert_eq!(t.dev.image().read(Wal, limits.log - BLOCK, 8), b"ALDERMAP");
+    let mut interrupted = 0;
+    for cut in t.dev.trace().crashes(cuts()).filter(|c| c.point.cut >= ack) {
+        let db = start(FaultDevice::new(cut.image), limits)
+            .unwrap_or_else(|e| panic!("{:?}: {e}", cut.point));
+        db.check(1);
+        db.disk.verify().unwrap();
+        interrupted += 1;
+    }
+    assert!(interrupted > 10);
+}
+
+#[test]
+fn verification_checks_both_headers_and_the_complete_active_log() {
+    for (file, offset) in [
+        (Data, 0),
+        (Data, BLOCK),
+        (Wal, 0),
+        (Wal, BLOCK),
+        (Wal, LOG_START),
+        (Wal, LOG_START + BLOCK),
+    ] {
+        let mut t = database();
+        let edits = Changes::from([(key(1), Some(key(2)))]);
+        t.append(&edits, 2, true).unwrap();
+        t.disk.verify().unwrap();
+        if offset == LOG_START + BLOCK {
+            // A torn weak successor is ignorable on reopen. Here the
+            // verifier knows the live end and must report the damage.
+            t.append(&edits, 3, false).unwrap();
+        }
+        t.dev.write(file, offset, b"XXXX").unwrap();
+        if offset == LOG_START {
+            // Recovery can restore this frame from a witness. An online
+            // check must still report its absence and leave it untouched.
+            let log = t.disk.log.verify(&t.dev, t.disk.anchor.tip).unwrap();
+            assert!(log.repair.is_some());
+            assert_eq!(log.end, t.disk.log.tip);
+        }
+        assert!(
+            matches!(t.disk.verify(), Err(Error::Corrupt(_))),
+            "{file:?} {offset}"
+        );
+        assert_eq!(t.dev.image().read(file, offset, 4), b"XXXX");
+    }
+}
+
+#[test]
+fn verification_compares_the_actual_allocations_even_when_counts_match() {
+    let mut t = database();
+    t.disk
+        .arena
+        .release(&[t.disk.anchor.root.unwrap().slot])
+        .unwrap();
+    t.disk.arena.live += 1;
+    assert!(matches!(
+        t.disk.verify(),
+        Err(Error::Corrupt("incorrect allocation map"))
+    ));
+}
+
+#[test]
 fn partial_log_and_private_publication_can_both_restart() {
     let mut t = database();
     t.append(&batch(2), 2, false).unwrap();

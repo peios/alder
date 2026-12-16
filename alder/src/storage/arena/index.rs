@@ -5,8 +5,9 @@
 //! identical contents. Older readers already treat the seed as opaque.
 //!
 //! Place a copy at the end of the provisioned log only AFTER both anchors
-//! are durable. The log can overwrite it immediately. No allocation,
-//! reservation, sync or recovery decision depends on the copy surviving.
+//! are durable. The log can overwrite it immediately. An absent or torn
+//! copy costs a full walk. An actual I/O failure on either shared file
+//! still fails the operation, including a write after both anchors stick.
 //! An interrupted recovery which still needs later frames never resets the
 //! chain and must never write a map. Verify the log first on every open.
 
