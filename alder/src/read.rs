@@ -136,18 +136,25 @@ impl ReadTransaction {
         if let Some(buf) = &mut out {
             buf.clear()
         }
-        let key = self.checked_key(store, key)?;
+        self.check()?;
+        self.catalog.check(store)?;
         if let Some(p) = &self.pending {
+            let key = store.key(key)?;
             if let Some(value) = p.changes.get(&key) {
                 return Ok(copy(value.as_deref(), out));
             }
             p.observe(&key)?;
+            return self.lookup_internal(&key, out);
         }
+        store.with_key(key, |k| self.lookup_internal(k, out))
+    }
+
+    fn lookup_internal(&self, key: &[u8], out: Option<&mut Vec<u8>>) -> Result<bool> {
         self.with_tree(|tree, pager, history| {
-            if let Some(old) = history.and_then(|h| h.before(self.seq, &key)) {
+            if let Some(old) = history.and_then(|h| h.before(self.seq, key)) {
                 return Ok(copy(old, out));
             }
-            tree.lookup(pager, &key, out)
+            tree.lookup(pager, key, out)
         })
     }
 

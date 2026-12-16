@@ -1,12 +1,16 @@
 //! Cache only immutable blocks identified by the complete on-disk reference.
 //! A stale reader cannot put the former contents of a reused slot into a new view.
+#[cfg(test)]
+mod tests;
 use crate::device::{Device, FileId};
 use crate::format::{Block, hash};
 use crate::page::{Page, SIZE};
 use crate::{Error, Result};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Covers a frame, its Arc, clock entry and hash table allocation estimate.
 const FRAME_COST: usize = SIZE + 256;
@@ -16,49 +20,86 @@ pub(crate) trait Sink {
     fn put(&mut self, bytes: &[u8; SIZE]) -> Result<Block>;
 }
 
-struct Cached {
-    page: Arc<Page>,
-    recent: bool,
+/// Separate the allocation containing the bytes from its weak control
+/// block. Hints on parked threads cannot keep a page or a file alive.
+pub(crate) struct Cached {
+    page: Box<Page>,
+    owner: Arc<()>,
+    recent: AtomicBool,
+    resident: AtomicBool,
+}
+
+impl Deref for Cached {
+    type Target = Page;
+
+    fn deref(&self) -> &Page {
+        &self.page
+    }
+}
+
+impl Cached {
+    fn touch(&self) {
+        if !self.recent.load(Relaxed) {
+            self.recent.store(true, Relaxed);
+        }
+    }
+}
+
+// Repeatedly taking the same lock to find the root serializes otherwise
+// independent readers. Try the last four upper levels first. Hints may
+// miss, be evicted, collide, or refer to another open database.
+struct Hint(Block, Weak<Cached>);
+const LEVELS: usize = 4;
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static HINTS: RefCell<[Option<Hint>; LEVELS]> = const { RefCell::new([const {None}; LEVELS]) };
+    static STRIPE: usize = NEXT.fetch_add(1, Relaxed) % SHARDS;
+}
+
+#[repr(align(64))]
+#[derive(Default)]
+struct Shard {
+    clock: Mutex<Clock>,
+    hits: AtomicU64,
 }
 
 #[derive(Default)]
 struct Clock {
-    pages: HashMap<Block, Cached>,
+    pages: HashMap<Block, Arc<Cached>>,
     queue: VecDeque<Block>,
     capacity: usize,
 }
 
 impl Clock {
-    fn get(&mut self, at: Block) -> Option<Arc<Page>> {
-        self.pages.get_mut(&at).map(|entry| {
-            entry.recent = true;
-            entry.page.clone()
+    fn get(&self, at: Block) -> Option<Arc<Cached>> {
+        self.pages.get(&at).map(|entry| {
+            entry.touch();
+            entry.clone()
         })
     }
 
-    fn install(&mut self, at: Block, page: Arc<Page>) {
+    fn install(&mut self, at: Block, page: Arc<Cached>) {
         if self.capacity == 0 || self.pages.contains_key(&at) {
             return;
         }
         self.trim(self.capacity - 1);
         self.queue.push_back(at);
-        self.pages.insert(
-            at,
-            Cached {
-                page,
-                recent: false,
-            },
-        );
+        page.resident.store(true, Relaxed);
+        self.pages.insert(at, page);
     }
 
     fn trim(&mut self, to: usize) {
+        // Concurrent hint hits can set recent without the shard lock.
+        // Give each entry at most one second chance per trim.
+        let mut chances = self.queue.len();
         while self.queue.len() > to {
             let at = self.queue.pop_front().unwrap();
-            let entry = self.pages.get_mut(&at).unwrap();
-            if entry.recent && to != 0 {
-                entry.recent = false;
+            let entry = self.pages.get(&at).unwrap();
+            if to != 0 && chances != 0 && entry.recent.swap(false, Relaxed) {
+                chances -= 1;
                 self.queue.push_back(at);
             } else {
+                entry.resident.store(false, Relaxed);
                 self.pages.remove(&at);
             }
         }
@@ -76,9 +117,9 @@ impl Clock {
 
 pub(crate) struct Pager {
     file: Option<Arc<dyn Device>>,
-    shards: Box<[Mutex<Clock>]>,
+    shards: Box<[Shard]>,
+    owner: Arc<()>,
     reads: AtomicU64,
-    hits: AtomicU64,
 }
 
 impl Pager {
@@ -86,9 +127,9 @@ impl Pager {
         let n = if file.is_some() { SHARDS } else { 0 };
         let pager = Self {
             file,
-            shards: (0..n).map(|_| Mutex::new(Clock::default())).collect(),
+            shards: (0..n).map(|_| Shard::default()).collect(),
+            owner: Arc::new(()),
             reads: AtomicU64::new(0),
-            hits: AtomicU64::new(0),
         };
         pager.resize(capacity);
         pager
@@ -96,8 +137,9 @@ impl Pager {
 
     pub(crate) fn resize(&self, bytes: usize) {
         let n = bytes / FRAME_COST;
-        for (i, clock) in self.shards.iter().enumerate() {
-            clock
+        for (i, shard) in self.shards.iter().enumerate() {
+            shard
+                .clock
                 .lock()
                 .unwrap()
                 .resize(n / SHARDS + usize::from(i < n % SHARDS));
@@ -108,28 +150,57 @@ impl Pager {
         let frames: usize = self
             .shards
             .iter()
-            .map(|s| s.lock().unwrap().pages.len())
+            .map(|s| s.clock.lock().unwrap().pages.len())
             .sum();
         (
             frames * FRAME_COST,
             self.reads.load(Relaxed),
-            self.hits.load(Relaxed),
+            self.shards
+                .iter()
+                .fold(0u64, |sum, s| sum.wrapping_add(s.hits.load(Relaxed))),
         )
     }
 
-    pub(crate) fn fetch(&self, at: Block) -> Result<Arc<Page>> {
+    pub(crate) fn fetch(&self, at: Block) -> Result<Arc<Cached>> {
         let Some(shard) = self.shards.get(at.slot as usize % SHARDS) else {
             return Err(Error::Corrupt("persistent reference in a memory database"));
         };
-        if let Some(cached) = shard.lock().unwrap().get(at) {
-            self.hits.fetch_add(1, Relaxed);
+        let level = at.height as usize % LEVELS;
+        let hint = at.height > 1;
+        if hint
+            && let Ok(Some(hit)) = HINTS.try_with(|hints| {
+                let hints = hints.borrow();
+                let Hint(block, weak) = hints[level].as_ref()?;
+                if *block != at {
+                    return None;
+                }
+                let hit = weak.upgrade()?;
+                (Arc::ptr_eq(&self.owner, &hit.owner) && hit.resident.load(Relaxed)).then_some(hit)
+            })
+        {
+            hit.touch();
+            STRIPE.with(|i| self.shards[*i].hits.fetch_add(1, Relaxed));
+            return Ok(hit);
+        }
+        if let Some(cached) = shard.clock.lock().unwrap().get(at) {
+            if hint {
+                let _ = HINTS.try_with(|hints| {
+                    hints.borrow_mut()[level] = Some(Hint(at, Arc::downgrade(&cached)));
+                });
+            }
+            shard.hits.fetch_add(1, Relaxed);
             return Ok(cached);
         }
         // Never hold a shard lock while reading. Simultaneous misses for the
         // same block may make redundant reads, but can never publish a stale fill.
         let bytes = self.load(at)?;
-        let page = Arc::new(Page::parse(bytes).ok_or(Error::Corrupt("invalid tree page"))?);
-        shard.lock().unwrap().install(at, page.clone());
+        let page = Arc::new(Cached {
+            page: Box::new(Page::parse(bytes).ok_or(Error::Corrupt("invalid tree page"))?),
+            owner: self.owner.clone(),
+            recent: AtomicBool::new(false),
+            resident: AtomicBool::new(false),
+        });
+        shard.clock.lock().unwrap().install(at, page.clone());
         Ok(page)
     }
 

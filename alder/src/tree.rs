@@ -17,7 +17,7 @@ pub(crate) use edit::Plan;
 
 use crate::format::{Block, Bytes};
 use crate::page::{Kind, Page};
-use crate::pager::Pager;
+use crate::pager::{Cached, Pager};
 use crate::range::Interval;
 use crate::{Error, Result};
 use blob::Blob;
@@ -67,7 +67,7 @@ struct Child {
 
 enum Frame<'a> {
     Resident(&'a Node),
-    Fetched(Arc<Page>),
+    Fetched(Arc<Cached>),
 }
 
 #[derive(Clone, Copy)]

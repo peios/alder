@@ -50,10 +50,26 @@ impl Store {
     }
 
     pub(crate) fn key(&self, k: &[u8]) -> Result<Bytes> {
+        self.with_key(k, |k| Ok(Arc::from(k)))
+    }
+
+    /// Point reads borrow a complete internal key on the stack. For
+    /// writes, convert that same slice directly to an owned key once.
+    pub(crate) fn with_key<T>(&self, k: &[u8], f: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
         if k.len() > crate::MAX_KEY_SIZE {
             return Err(Error::Limit("key size"));
         }
-        Ok(join(self.id(), k))
+        let len = 16 + k.len();
+        let mut space = [0; 128];
+        let Some(key) = space.get_mut(..len) else {
+            let mut large = Vec::with_capacity(len);
+            large.extend_from_slice(&self.id());
+            large.extend_from_slice(k);
+            return f(&large);
+        };
+        key[..16].copy_from_slice(&self.id());
+        key[16..].copy_from_slice(k);
+        f(key)
     }
 
     pub(crate) fn catalog_key(&self) -> Bytes {
