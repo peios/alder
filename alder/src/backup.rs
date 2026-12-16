@@ -9,7 +9,48 @@ use crate::tree::Chunk;
 use crate::{Database, Error, Maintenance, MaintenanceOptions, Options, ReadTransaction, Result};
 use std::path::Path;
 
+impl Options {
+    /// Recover an offline file pair into a new directory with a fresh
+    /// database identity. See [Database::restore]. The source's provisioned
+    /// lengths and the largest recovered group must fit these host limits.
+    /// Restore always checks the complete checkpoint.
+    pub fn restore(&self, source: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result<Database> {
+        #[cfg(target_os = "linux")]
+        {
+            let limits = self.limits()?;
+            let archive = Files::archive(source.as_ref()).map_err(Error::opening)?;
+            Files::build(dest.as_ref(), |device| {
+                crate::storage::Storage::restore(&archive, device.as_ref(), limits)?;
+                Database::from_device(self.clone(), Some((device, false)))
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (source, dest);
+            Err(Error::Invalid(
+                "physical restore is only qualified on Linux",
+            ))
+        }
+    }
+}
+
 impl Database {
+    /// Restore a closed database or a consistent physical image into a
+    /// new directory on Linux. The source files are locked and read only.
+    /// The new pair is recovered before its final directory name appears.
+    /// A restored copy preserves the recovered sequence, store generations
+    /// and journal keys, and rejects positions from the original database.
+    ///
+    /// A raw file copy opened with [Self::open] would keep the old identity.
+    /// Use this operation before serving a restored or independent history.
+    /// Do not combine files copied separately from a running database. Use
+    /// [Self::backup] for a live, compact copy containing only visible rows.
+    /// Physical restore also copies unused data slots, which can contain
+    /// deleted values.
+    pub fn restore(source: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result<Self> {
+        Options::default().restore(source, dest)
+    }
+
     /// Make an independent, writable copy in a new directory. On disk the
     /// source is synced before registering a durable snapshot. To select a
     /// precise earlier boundary use [ReadTransaction::backup] directly.

@@ -11,6 +11,8 @@ mod log;
 mod meta;
 pub(crate) use meta::COPY_BODY;
 mod private;
+#[cfg(target_os = "linux")]
+mod restore;
 pub(crate) use private::Private;
 #[cfg(test)]
 mod tests;
@@ -117,16 +119,21 @@ impl Storage {
         })
     }
 
-    pub(crate) fn open(
-        device: Arc<dyn Device>,
-        pager: &Pager,
+    // Recovery and offline restore must agree exactly on the winning
+    // records, lengths and recoverable prefix before they change any file.
+    fn inspect(
+        d: &dyn Device,
         limits: Limits,
-    ) -> Result<(Self, Tree)> {
+    ) -> Result<(
+        meta::Selected<Anchor>,
+        meta::Selected<Witness>,
+        Log,
+        log::Verified,
+    )> {
         limits.validate()?;
-        let d = device.as_ref();
         log::check_lengths(d, DATA_START, LOG_START, limits)?;
         let selected = Anchor::latest(d)?;
-        let (anchor, at) = (selected.record, selected.slot);
+        let anchor = selected.record;
         let witnesses = Witness::latest(d)?;
         let proof = witnesses.record;
         if proof.db != anchor.db {
@@ -134,8 +141,20 @@ impl Storage {
         }
         log::check_lengths(d, proof.data_len, proof.log_len, limits)?;
         let log = Log::new(proof, witnesses.slot, anchor.tip);
-        let mut tree = Tree::from_disk(anchor.root);
         let verified = log.verify(d, anchor.tip)?;
+        Ok((selected, witnesses, log, verified))
+    }
+
+    pub(crate) fn open(
+        device: Arc<dyn Device>,
+        pager: &Pager,
+        limits: Limits,
+    ) -> Result<(Self, Tree)> {
+        let d = device.as_ref();
+        let (selected, witnesses, log, verified) = Self::inspect(d, limits)?;
+        let (anchor, at) = (selected.record, selected.slot);
+        let proof = witnesses.record;
+        let mut tree = Tree::from_disk(anchor.root);
         let end = verified.end;
         let cached = arena::index::read(d, limits.checks, &log, anchor, end)?;
         let used_index = cached.is_some();

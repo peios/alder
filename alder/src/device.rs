@@ -193,6 +193,14 @@ impl Files {
         Self::from_opened(sys::open(path)?)
     }
 
+    /// Lock a physical archive without acquiring write access. Recovery
+    /// and every file change take place on a separate, unpublished pair.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn archive(path: &Path) -> io::Result<Self> {
+        split_path(path)?;
+        Self::from_opened(sys::archive(path)?)
+    }
+
     fn from_opened(opened: Opened) -> io::Result<Self> {
         Ok(Self {
             data: Handle::new(opened.data)?,
@@ -525,10 +533,19 @@ mod sys {
     }
 
     pub(super) fn open(path: &Path) -> io::Result<Opened> {
+        open_pair(path, FILE_FLAGS)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn archive(path: &Path) -> io::Result<Opened> {
+        open_pair(path, (FILE_FLAGS - OFlags::RDWR) | OFlags::RDONLY)
+    }
+
+    fn open_pair(path: &Path, flags: OFlags) -> io::Result<Opened> {
         let directory = open_dir(path)?;
         lock(&directory)?;
-        let data = open_file(&directory, DATA_FILE_NAME)?;
-        let log = open_file(&directory, LOG_FILE_NAME)?;
+        let data = open_file(&directory, DATA_FILE_NAME, flags)?;
+        let log = open_file(&directory, LOG_FILE_NAME, flags)?;
         let (data_stat, log_stat) = (rustix::fs::fstat(&data)?, rustix::fs::fstat(&log)?);
         if (data_stat.st_dev, data_stat.st_ino) == (log_stat.st_dev, log_stat.st_ino) {
             return Err(io::Error::new(
@@ -545,13 +562,8 @@ mod sys {
         })
     }
 
-    fn open_file(directory: &File, name: &str) -> io::Result<File> {
-        let file = File::from(rustix::fs::openat(
-            directory,
-            name,
-            FILE_FLAGS,
-            Mode::empty(),
-        )?);
+    fn open_file(directory: &File, name: &str, flags: OFlags) -> io::Result<File> {
+        let file = File::from(rustix::fs::openat(directory, name, flags, Mode::empty())?);
         let stat = rustix::fs::fstat(&file)?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
             return Err(io::Error::new(

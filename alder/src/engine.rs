@@ -194,6 +194,8 @@ impl Database {
         Options::default().create(path)
     }
     /// Open an existing database, validate it and recover complete groups.
+    /// This preserves its identity. For a rollback or independent copy use
+    /// [Self::restore] before allowing writers or journal consumers.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Options::default().open(path)
     }

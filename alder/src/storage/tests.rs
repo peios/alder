@@ -4,6 +4,8 @@ use crate::fault::{Call, Fault, FaultDevice, Image, Plan as Cuts, Survivors};
 use crate::format::Bytes;
 
 mod index;
+#[cfg(target_os = "linux")]
+mod restore;
 mod witness;
 
 const LIMITS: Limits = Limits {
