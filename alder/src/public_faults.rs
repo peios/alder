@@ -11,6 +11,8 @@
 //! Representative histories run in both log layouts. An extended history places medium durable
 //! commits where they can use one barrier, and counts the external copies it actually wrote.
 
+use crate::campaign::with_store_ids;
+use crate::device::FileId;
 use crate::device::FileId::{Data, Log};
 use crate::fault::{
     Call, CrashPoint, Fault, FaultDevice, Image, Interruption, Plan, Survivors, Trace,
@@ -670,6 +672,10 @@ struct Outcomes {
 /// then hold, and a refusal which leaves the database running must be safe to retry.
 fn fail_each_call(options: &Options, ops: &[Op]) -> Outcomes {
     let (image, state) = base(options);
+    // Recreating `extra` changes key order and sometimes the number of pages.
+    // Start a separate ID stream at the same point on every pass, even for
+    // stores created inside abandoned work.
+    let seed = crate::campaign::store_id().unwrap();
     let begin = || {
         let mut run = Run::from_base(&image, &state, options);
         run.quiet = true;
@@ -677,68 +683,129 @@ fn fail_each_call(options: &Options, ops: &[Op]) -> Outcomes {
     };
     let mut clean = begin();
     let from = clean.device.calls().len();
-    ops.iter().for_each(|op| clean.apply(*op).unwrap());
+    with_store_ids(seed, || ops.iter().for_each(|op| clean.apply(*op).unwrap()));
     let calls = clean.device.calls().split_off(from);
 
     let mut seen = Outcomes {
         copies: clean.copies,
         ..Outcomes::default()
     };
-    for (index, (call, file)) in calls.into_iter().enumerate() {
+    for (index, &(call, _)) in calls.iter().enumerate() {
         for fault in failures(call, index) {
             let mut run = begin();
-            run.device.inject(fault);
-            let mut stopped = false;
-            for op in ops {
-                let Err(error) = run.apply(*op) else { continue };
-                let place = format!("{op:?}, {fault:?} on {file:?}: {error}");
-                run.quiet = false;
-                if !run.db.stats().stopped {
-                    let safe = match error {
-                        Error::Pressure(_) => call == Call::Grow,
-                        Error::Io(_) => call == Call::Read,
-                        _ => false,
-                    };
-                    assert!(safe, "{place}");
-                    seen.refused += 1;
-                    run.settle();
-                    run.apply(*op)
-                        .unwrap_or_else(|e| panic!("{place}, then {e}"));
-                    continue;
-                }
-                stopped = true;
-                let unknown = match error {
-                    Error::Io(_) => false,
-                    Error::Indeterminate(_) => true,
-                    _ => panic!("{place}"),
-                };
-                assert!(!unknown || !matches!(op, Op::Sync | Op::Checkpoint | Op::Abandon(_)));
-                run.assert_stopped();
-                let last = run.last;
-                run.after_power_loss(|mut next| {
-                    if unknown {
-                        seen.kept += usize::from(next.last > last);
-                        seen.lost += usize::from(next.last == last);
-                    }
-                    next.apply(Op::Commit(200, Durable)).unwrap();
-                });
-                if unknown {
-                    seen.unknown += 1;
-                } else {
-                    seen.failed += 1;
-                }
-                break;
-            }
+            with_store_ids(seed, || {
+                replay_fault(&mut run, ops, fault, &calls[..=index], &mut seen)
+            });
             seen.retried += run.retried.get();
-            if !stopped {
-                run.quiet = false;
-                run.settle();
-                run.after_power_loss(|_| ());
-            }
         }
     }
     eprintln!("{:?}: {seen:?}", layout(options));
     seen
+}
+
+fn replay_fault(
+    run: &mut Run,
+    ops: &[Op],
+    fault: Fault,
+    expected: &[(Call, FileId)],
+    seen: &mut Outcomes,
+) {
+    let start = run.device.calls().len();
+    run.device.inject(fault);
+    let mut remaining = ops.iter().copied();
+    let failure = remaining.find_map(|op| run.apply(op).err().map(|error| (op, error)));
+
+    // Check even when the engine handled the fault internally. After the
+    // injection the replay is allowed to diverge, including during retries.
+    assert_target(&run.device, start, expected);
+    run.quiet = false;
+    if let Some((op, error)) = failure {
+        let &(call, file) = expected.last().unwrap();
+        let place = format!("{op:?}, {fault:?} on {file:?}: {error}");
+        if run.db.stats().stopped {
+            let unknown = match error {
+                Error::Io(_) => false,
+                Error::Indeterminate(_) => true,
+                _ => panic!("{place}"),
+            };
+            assert!(!unknown || !matches!(op, Op::Sync | Op::Checkpoint | Op::Abandon(_)));
+            run.assert_stopped();
+            let last = run.last;
+            run.after_power_loss(|mut next| {
+                if unknown {
+                    seen.kept += usize::from(next.last > last);
+                    seen.lost += usize::from(next.last == last);
+                }
+                next.apply(Op::Commit(200, Durable)).unwrap();
+            });
+            if unknown {
+                seen.unknown += 1;
+            } else {
+                seen.failed += 1;
+            }
+            return;
+        }
+
+        let safe = match error {
+            Error::Pressure(_) => call == Call::Grow,
+            Error::Io(_) => call == Call::Read,
+            _ => false,
+        };
+        assert!(safe, "{place}");
+        seen.refused += 1;
+        run.settle();
+        run.apply(op)
+            .unwrap_or_else(|e| panic!("{place}, then {e}"));
+        for op in remaining {
+            run.apply(op).unwrap();
+        }
+    }
+    run.settle();
+    run.after_power_loss(|_| ());
+}
+
+fn assert_target(device: &FaultDevice, start: usize, expected: &[(Call, FileId)]) {
+    let target = expected.len() - 1;
+    assert_eq!(
+        device.last_injected(),
+        Some(start + target),
+        "missed fault at call {target} {:?} after {start} setup calls",
+        expected[target]
+    );
+    let actual = device.calls();
+    let actual = &actual[start..];
+    for (index, call) in expected.iter().enumerate() {
+        assert_eq!(
+            actual.get(index),
+            Some(call),
+            "I/O diverged at call {index} while targeting call {target} {:?}",
+            expected[target]
+        );
+    }
+}
+
+// Endurance seed 4163149. A different ID for the store created in maintenance
+// could turn a growth request during Abandon into a read on the next pass.
+#[test]
+fn replay_keeps_the_page_order_after_store_replacement() {
+    let ops = [
+        Op::Put(7),
+        Op::Commit(1, Durable),
+        Op::Commit(2, Durable),
+        Op::Put(4),
+        Op::Checkpoint,
+        Op::Put(1),
+        Op::Maintain(&[3, 4, 5]),
+        Op::Put(2),
+        Op::Abandon(&[6, 7]),
+        Op::Commit(8, Durable),
+        Op::Sync,
+        Op::Commit(252, Durable),
+    ];
+    let ids = 4163149_u128.to_le_bytes();
+    let seen = with_store_ids(ids, || fail_each_call(&tight(Extended), &ops));
+    assert!(seen.refused > 0 && seen.failed > 0 && seen.unknown > 0);
+    assert!(seen.kept > 0 && seen.lost > 0);
 }
 
 // Reduced from endurance seed 4162375. The new inline witness has a zero
@@ -808,7 +875,7 @@ fn mixed_histories_survive_crashes_and_failures() {
         Err(_) => 0..=23,
     };
     for seed in seeds {
-        // Odd seeds use the extended layout. Even seeds keep their earlier histories exactly.
+        // Odd seeds use the extended layout.
         let layout = if seed % 2 == 0 { Compact } else { Extended };
         let options = match seed % 3 {
             0 => sized(layout),
@@ -848,8 +915,12 @@ fn mixed_histories_survive_crashes_and_failures() {
             ops.extend([Op::Sync, Op::Commit(252, Durable)]);
         }
         eprintln!("seed {seed}, {layout:?}: {ops:?}");
-        let mut run = Run::new(&options);
-        ops.iter().for_each(|op| run.apply(*op).unwrap());
+        let ids = u128::from(seed).to_le_bytes();
+        let run = with_store_ids(ids, || {
+            let mut run = Run::new(&options);
+            ops.iter().for_each(|op| run.apply(*op).unwrap());
+            run
+        });
         assert_eq!(run.copies > 0, layout == Extended, "seed {seed}");
         let plan = Plan {
             seed,
@@ -864,7 +935,7 @@ fn mixed_histories_survive_crashes_and_failures() {
                 next.sweep(light, |_, _| ());
             }
         });
-        fail_each_call(&options, &ops);
+        with_store_ids(ids, || fail_each_call(&options, &ops));
     }
 }
 
@@ -1065,11 +1136,13 @@ fn repeat_failed_recovery(layout: LogLayout) {
     let clean = FaultDevice::new(image.clone());
     start(&clean, &run.options).unwrap();
     let mut failed = 0;
-    for (index, (call, file)) in clean.calls().into_iter().enumerate() {
+    let calls = clean.calls();
+    for (index, &(call, file)) in calls.iter().enumerate() {
         for fault in failures(call, index) {
             let device = FaultDevice::new(image.clone());
             device.inject(fault);
             let result = start(&device, &run.options);
+            assert_target(&device, 0, &calls[..=index]);
             let error = result
                 .err()
                 .unwrap_or_else(|| panic!("ignored {fault:?} on {file:?}"));

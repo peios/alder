@@ -992,6 +992,8 @@ struct State {
     calls: Vec<(Call, FileId)>,
     /// Each fault with the number of matching calls seen since it was injected.
     faults: Vec<(Fault, usize)>,
+    /// Index in `calls` of the most recent injected failure.
+    last_injected: Option<usize>,
     /// Files whose next `recover_length` fails, and whether it truncates first.
     recovery_faults: Vec<(FileId, bool)>,
     capacity: u64,
@@ -1011,6 +1013,7 @@ impl State {
             *seen += 1;
         }
         fired.map(|fault| {
+            self.last_injected = Some(self.calls.len() - 1);
             let default = if call == Call::Grow {
                 ErrorKind::StorageFull
             } else {
@@ -1054,6 +1057,7 @@ impl FaultDevice {
             changes: Vec::new(),
             calls: Vec::new(),
             faults: Vec::new(),
+            last_injected: None,
             recovery_faults: Vec::new(),
             capacity: u64::MAX,
         })))
@@ -1085,6 +1089,10 @@ impl FaultDevice {
     /// Every call so far, including reads and failed calls but not `recover_length`.
     pub(crate) fn calls(&self) -> Vec<(Call, FileId)> {
         self.state().calls.clone()
+    }
+
+    pub(crate) fn last_injected(&self) -> Option<usize> {
+        self.state().last_injected
     }
 
     pub(crate) fn inject(&self, fault: Fault) {

@@ -1,4 +1,53 @@
 //! Deterministic inputs shared by the opt-in tests in the endurance kit.
+use crate::format::{Id, fresh_id, hash};
+use std::cell::Cell;
+
+thread_local! {
+    static STORE_IDS: Cell<Option<Id>> = const { Cell::new(None) };
+}
+
+/// Store IDs prefix row keys. Replay their order on this thread without
+/// changing the randomness of database identities, witnesses or redo nonces.
+pub(crate) fn with_store_ids<T>(seed: Id, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Id>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STORE_IDS.set(self.0);
+        }
+    }
+    let _restore = Restore(STORE_IDS.replace(Some(seed)));
+    run()
+}
+
+pub(crate) fn store_id() -> crate::Result<Id> {
+    let Some(previous) = STORE_IDS.get() else {
+        return fresh_id();
+    };
+    let id = hash(&previous);
+    assert_ne!(id, [0; 16], "reserved catalog ID");
+    STORE_IDS.set(Some(id));
+    Ok(id)
+}
+
+#[test]
+fn store_replay_is_scoped_and_keeps_replacements_distinct() {
+    let seed = [42; 16];
+    let create = || {
+        crate::Store::fresh("extra", crate::StoreKind::Bytes, None)
+            .unwrap()
+            .id()
+    };
+    let expected = with_store_ids(seed, || [create(), create()]);
+    assert_ne!(expected[0], expected[1]);
+    with_store_ids(seed, || {
+        assert_eq!(create(), expected[0]);
+        let nested = std::panic::catch_unwind(|| with_store_ids([1; 16], || panic!("abort")));
+        assert!(nested.is_err());
+        assert_eq!(create(), expected[1]);
+    });
+    assert!(STORE_IDS.get().is_none());
+}
+
 pub(crate) struct Rng(u64);
 
 impl Rng {

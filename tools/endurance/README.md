@@ -80,9 +80,12 @@ On a fresh copy of the same kit, use that command, for example
 
 Valid checks are `pages`, `redo`, `restarts`, `transactions`, `records`,
 `faults`, `teams`, `kills` and `ledger`. A seed repeats the generated workload.
-Thread scheduling, clock readings, random file identities, and log nonces
-can vary. Each check has a five-minute timeout. Check host contention if it
-expires. This is randomized correctness testing with explicit oracles.
+The `faults` check also repeats store IDs so that recreating a store puts its
+keys in the same order. Each replay checks the sequence of I/O operations
+and files through the injected fault. Thread scheduling, clock readings,
+database identities and log nonces can still vary. Each check has a
+five-minute timeout. Check host contention if it expires. This is
+randomized correctness testing with explicit oracles.
 It does not measure performance, guarantee exhaustive coverage, or certify
 hardware power-loss behavior.
 

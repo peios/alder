@@ -1,6 +1,10 @@
 //! Store names are catalog keys. User rows begin with a random nonzero
 //! generation, so an obsolete handle can never address a recreated store.
-use crate::format::{Bytes, Id, fresh_id};
+#[cfg(test)]
+use crate::campaign::store_id as fresh_id;
+#[cfg(not(test))]
+use crate::format::fresh_id;
+use crate::format::{Bytes, Id};
 use crate::pager::Pager;
 use crate::range::Interval;
 use crate::tree::{Chunk, Tree};
