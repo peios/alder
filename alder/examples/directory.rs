@@ -1,6 +1,6 @@
 //! One local transaction updates a record, its name index and a change feed.
 //! Run with `cargo run -p alder --example directory`.
-use alder::{Database, Result, Scan, Stamp};
+use alder::{Database, Result, Stamp};
 
 fn main() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -38,10 +38,11 @@ fn main() -> Result<()> {
 
     let live = db.read_durable()?;
     assert_eq!(live.get(&people, id)?.unwrap(), b"Jack Smith");
-    for entry in live.cursor(&changes, Scan::range(boundary.after()..))? {
+    for entry in live.since(&changes, boundary)? {
         let (key, value) = entry?;
         let stamp = Stamp::decode(&key)?;
-        println!("{} changed {:?}", stamp.sequence(), value);
+        let person = u64::from_be_bytes(value.try_into().expect("a person ID has eight bytes"));
+        println!("Commit {} changed person {person}", stamp.sequence());
     }
     Ok(())
 }

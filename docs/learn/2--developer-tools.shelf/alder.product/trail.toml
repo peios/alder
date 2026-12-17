@@ -1,0 +1,4 @@
+title = "Alder"
+monogram = "Al"
+color = "#13816a"
+description = "Build local Rust applications with ordered stores, transactions, journals, and optional record indexes."

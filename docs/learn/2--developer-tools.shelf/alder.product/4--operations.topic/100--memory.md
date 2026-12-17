@@ -1,0 +1,130 @@
+---
+title: Memory and Storage Limits
+type: reference
+description: Default budgets, live adjustments, and the space needed for a
+  write when files are nearly full.
+related:
+  - alder/operations/maintenance
+  - alder/transactions/outcomes
+  - alder/transactions/snapshots
+  - alder/operations/backups
+---
+
+`Options` sets limits for one opening of a database. Cloned handles share
+these limits. Each size is a byte count. An idle database allocates resources
+on demand.
+
+## Memory budgets
+
+| Option | Default | What consumes it |
+| --- | --- | --- |
+| `cache_bytes` | 64 MiB | Clean pages cached between calls |
+| `dirty_bytes` | 64 MiB | Modified pages and retirement bookkeeping, or the entire tree in memory mode |
+| `history_bytes` | 32 MiB | Earlier values and conflict evidence |
+| `staging_bytes` | 128 MiB | All writers' pending edits, appends, and observations |
+| `transaction_bytes` | 64 MiB | One writer's share of staging |
+| `max_views` | 8,192 | Ordinary read and write transactions, including queued writers |
+| `view_lifetime` | None | Maximum age of an ordinary view, checked cooperatively |
+
+Allow additional memory for the store catalog, page allocation map, allocator
+overhead, work in progress, temporary buffers, and results held by the
+application. A cursor lets you consume a large result without collecting
+every row. A smaller budget doesn't force the host allocator to return pages
+to the operating system.
+
+`db.stats()` reports current charges, the oldest active lease, queue length,
+and time spent waiting to publish. Look at `publishing` and
+`admission_paused` alongside these counts. The call can briefly wait for an
+in-memory update. It can report the last published file sizes while a writer
+waits on storage.
+
+`catalog_bytes` estimates the current catalog. Snapshots share unchanged
+blocks. A catalog change can keep older blocks alive. Budget separately for
+these and for `prefetch_pages`. A writer can temporarily retain up to 16
+clean pages for a small commit, with a maximum of 64 pages per database.
+These references can share cached pages or outlive an eviction, even when the
+cache limit becomes zero.
+
+`apply` and `drop_store` reserve staging as they build a batch. Allow for the
+whole batch alongside the transaction's existing edits until the call
+succeeds. A rejected batch releases the rows before returning its staging
+allowance. Replacing one value with `put` charges the larger of the old and
+new edits during the swap. Both values can briefly occupy memory.
+
+## Adjusting a running database
+
+`db.memory_budget()` returns the four shared byte limits. Change the fields
+you need and pass the result to `db.set_memory_budget()`. A smaller dirty
+budget can trigger a checkpoint. A smaller history budget can advance
+durability. These changes can happen even if the request returns `Pressure`
+and the old limits stay in force.
+
+If writers keep the staging pool busy, call `db.shrink_staging_to(target)`
+with a positive byte count. The call takes unclaimed capacity out of the pool
+and returns the new limit. Repeat after writers finish if the limit still
+exceeds the target. It never raises a limit.
+
+`db.resize_cache(bytes)` adjusts only the clean cache. Zero disables it.
+`db.trim(bytes)` also reclaims obsolete history. Neither call invalidates a
+live snapshot. A call already using an evicted page can keep that page alive
+until the call finishes.
+
+An old reader or writer can force new writes to retain old values. A durable
+boundary behind weak commits can do the same even without an open reader.
+Release unused views and consider a sync. If a view expires, discard its
+incomplete results. A long export and concurrent writers must share enough
+history for the export to finish.
+
+The host can call `db.revoke_before(sequence)` to expire ordinary readers and
+writers older than a boundary. The boundary can't exceed the durable sequence
+on disk or the current sequence in memory. Sync first to include weak
+commits. Revocation frees view slots and unneeded history. An operation that
+already captured a result can finish. Later reads and commit checks return
+`Expired`. A revoked writer's staged edits stay charged until its owner drops
+it.
+
+## Key and transaction limits
+
+| Item | Limit |
+| --- | --- |
+| Store name | 1 to 1,024 UTF-8 bytes |
+| Application key | 16 KiB including any application encoding |
+| Value | 16 MiB |
+| Physical tree depth | 128 levels, including long key segments |
+| Final edits and appends in an ordinary transaction | Up to 262,144 |
+| Encoded log group | 64 MiB including framing and padding |
+| Ready writers grouped together | 128 by default |
+| Staging target per group | 4 MiB by default |
+
+Long keys sharing many prefixes can reach the depth limit even when each key
+is legal. Changes spread over many pages can exhaust dirty memory before the
+log fills. A single transaction can exceed the group staging target if it
+fits all other limits. Use [maintenance](~alder/operations/maintenance) for a
+larger atomic change.
+
+## File space
+
+`log_file_bytes` defaults to 256 MiB. The default data file limit is the
+largest multiple of 4,096 bytes below 2 to the power of 63. Each file
+includes two 4 KiB headers. The [extended
+log](~alder/transactions/durability) also reserves 128 KiB. Allow at least
+one more 4 KiB block in each file. Alder reuses space within files. A
+checkpoint doesn't shrink them. You can't lower a file limit below the
+existing length when reopening. Use a [compact
+backup](~alder/operations/backups) to move live data into smaller files.
+
+Even a deletion can require new space. Alder must write replacement pages
+before it can reuse old ones. Updating indexes and appending to a journal
+increase that cost.
+
+`db.set_space_reserve()` provisions an allowance for administrative work.
+`SpaceReserve::data_bytes` covers new page images, affected paths, splits,
+and overflow values. `log_bytes` covers a complete group in an empty log.
+Both amounts round up to 4 KiB blocks.
+
+Only use `commit_using_reserve()` for work the host allows to spend that
+margin. This durable commit runs alone. Check `space_available` in the
+statistics afterward and replenish the allowance before relying on it again.
+The policy lasts for this opening and is shared across callers. It provides
+no exclusive reservation for a particular request. [Conflict and resource
+checks](~alder/transactions/outcomes) still apply.

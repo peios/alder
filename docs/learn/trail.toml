@@ -1,0 +1,15 @@
+sitename = "Peios Learn"
+title = "Alder"
+description = "Using Alder for local transactional storage in Rust."
+footer = "Peios Learn"
+featured = ["alder"]
+
+[lint]
+rules = [
+  "em-dash", "double-hyphen", "curly-quotes", "invisible-characters",
+  "exclamation", "ampersand", "double-space", "title-case", "heading-case",
+  "heading-punctuation", "heading-levels", "code-language", "shell-prompt",
+  "line-length", "hex-case", "serial-comma",
+]
+line_length = 78
+proper_nouns = ["Alder", "Cargo", "Linux", "Peios", "Rust", "UTF-8", "WAL", "API"]

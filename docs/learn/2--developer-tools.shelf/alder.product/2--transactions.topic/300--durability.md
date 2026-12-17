@@ -1,0 +1,91 @@
+---
+title: Commit Durability
+type: concept
+description: What a successful commit promises and how a checkpoint differs
+  from a durable write.
+related:
+  - alder/transactions/journals
+  - alder/transactions/outcomes
+  - alder/operations/backups
+---
+
+Alder publishes whole groups of transactions. You choose how much work the
+host must finish before the caller gets a successful receipt. The default for
+persistent databases is `Durability::Durable`.
+
+## What can survive an interruption
+
+| Level | Guarantee when the call succeeds |
+| --- | --- |
+| `Volatile` | Readers can see the changes. A crash can lose them. |
+| `Process` | The operating system has accepted the changes. They survive an application crash on a supported host, but a host crash can lose them. |
+| `Durable` | The storage system has confirmed the changes and every earlier commit in local order. |
+
+A memory database supports only `Volatile`. On disk, `commit_with` chooses a
+level for one transaction. A group takes the strongest request in it, and
+Alder can make a weak commit durable to free history. The receipt reports the
+guarantee you obtained. Even committing a writer with no edits consumes a
+sequence and requests its commit guarantee. Drop an unused writer to discard
+it.
+
+Leave `Options::durability` unset to use each mode's default. A memory
+database rejects a request for `Process` or `Durable`.
+
+A later durable commit covers earlier weak commits, even from other threads.
+`db.sync()` makes the current prefix durable without writing a new
+application record. `db.sync_through(receipt)` checks the receipt came from
+this opening and returns a durable boundary that includes it. Dropping
+handles gives no extra durability guarantee.
+
+## Two ways to read
+
+`db.read()` sees the latest published group. `db.read_durable()` sees the
+latest complete group Alder offers as durable. The two views can differ after
+a weak commit. Only a read snapshot known to be durable when it opened has a
+[durable position](~alder/transactions/journals). A later sync doesn't change
+an existing snapshot.
+
+## What a checkpoint does
+
+A normal persistent commit records the changes in a log. Recovery uses that
+log to bring the last checkpoint up to date. A checkpoint writes changed
+pages to free space, makes the new root durable, and allows Alder to reuse
+old space. A checkpoint holds up other writers. Readers can continue, but a
+disk read already in progress can delay the reuse of older pages and extend
+the wait for writers.
+
+Alder can run a checkpoint when a write needs space. `db.checkpoint()` lets
+the host choose a convenient time to do the work. Calling it after every
+commit increases the amount of data written. The log is private to recovery.
+Applications that need a change feed use a journal.
+
+## Choosing a log layout
+
+Leave `Options::log_layout` unset to create a compact log or open either
+layout. An explicit layout must match an existing database. Check
+`db.stats().log_layout` to see which layout is in use. Memory databases have
+no log.
+
+`LogLayout::Compact` lets a small durable group complete with one storage
+barrier when a copy fits in the confirming header. `LogLayout::Extended`
+reserves another 128 KiB in the log. It can write two copies of a padded
+group up to 60 KiB and confirm both with one barrier. This can help when
+medium writes spend most of their time waiting for flushes. It increases
+write volume. Larger groups and groups following an unconfirmed prefix can
+require two barriers. File growth and checkpoints cost extra in either
+layout.
+
+Use a [snapshot backup](~alder/operations/backups) to change layouts. Both
+layouts rely on the same storage assumptions. Damage that destroys both a log
+record and its confirming copy can go undetected.
+
+## Storage assumptions
+
+The storage stack must honor file locks, space reservations, and requests to
+make writes durable. Use a local Linux file system for development. Network
+storage, file systems that copy blocks on overwrite, and thinly provisioned
+disks need separate qualification. A checksum can detect damage, but it can't
+force a device to honor a flush.
+
+After a failed write or flush, follow the [failure
+guidance](~alder/transactions/outcomes) before restarting.
