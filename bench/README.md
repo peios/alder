@@ -1,0 +1,137 @@
+# Measuring Alder
+
+This independent Cargo workspace contains the comparison engines and Linux
+diagnostics. The library crates have no dependency on them. Run the following
+commands from the root of the Alder checkout on a disposable local disk.
+
+```sh
+cargo build --release --locked --manifest-path bench/Cargo.toml --bins
+cargo test --release --locked --manifest-path bench/Cargo.toml
+bench/target/release/alder-bench alder clients=4 ops=8000 writes=20
+python3 bench/sweep.py smoke --rounds 1 > smoke.csv
+```
+
+The sweep prints commands to standard error and one CSV table to standard
+output. It creates a fresh database per row and rotates engine order by
+workload and seed. Each command in the log can run on its own after removing
+the profile name. Add `--set name=value` to override any workload option.
+The last occurrence of a setting wins. Use `--binary` for a custom build path.
+
+## Workloads
+
+The comparable unit is a completed application transaction. Each logical
+rename checks an object and two name entries, updates the object, removes
+the old name, adds the new one, and writes a distinct event. The event key
+comes from the input trace. It doesn't exercise Alder's native journal.
+Every engine must reopen with the right bytes, revision counts, names, and
+events. A read can check both sides of a name lookup in a single snapshot.
+
+By default, writers have disjoint object sets and readers use the full set.
+Every 100 operations include the selected number of writes. The default
+read mix is 45% lookups, 35% paired lookups, 10% misses, and 5% each of
+key and value scans in expectation. The data and operation choices are
+seeded. Thread interleavings and the winners of conflicts can vary.
+
+| Profile | What changes |
+| --- | --- |
+| `overlap` | 1, 4, or 8 clients with 5%, 20%, 50%, or 90% writes |
+| `burst`, `parallel` | 1, 16, or 64 renames in a write transaction, up to 32 clients |
+| `interference` | One write per 100 requests grows to 16 or 256 renames. Report the other writes separately |
+| `contended` | Hot regions or four shared write targets. Retry delay counts toward latency |
+| `rates` | Four clients with fixed arrival times. Include delays behind earlier requests and retries |
+| `steady`, `working-set` | Longer churn or smaller managed caches, with warmup controlled separately |
+| `reads`, `resident`, `tiny` | Read types, weaker commits, or very small databases |
+| `restart` | Full or deferred page checking on open, Alder only |
+| `evict` | Ask Linux to discard cached data from these temporary files and check actual read counters |
+
+`batch` counts renames in an ordinary write. A nonzero `bulk` replaces one
+ordinary write in each block with a wider transaction. All use the ordinary
+commit API. The separate large maintenance tests live in
+[`bulk.rs`](../alder/tests/bulk.rs).
+
+## Comparing the engines
+
+Use an optimized build and repeat the same seeds for every engine. For
+example, this compares the two log layouts with concurrent and grouped
+baselines. Allow space for temporary databases and write traffic.
+
+```sh
+python3 bench/sweep.py overlap burst parallel interference \
+  --engines alder,redb,redb-group,fjall,fjall-group,alder-extended \
+  --rounds 5 --set warmup=400 > comparison.csv 2> commands.log
+```
+
+- `alder` uses the compact log and `alder-extended` the larger paired copy
+  areas. Both use serializable transactions and durable commits by default.
+  `memory` is a volatile control.
+- redb uses immediate durability. Fjall uses optimistic transactions with
+  `SyncAll`. The `-group` variants also run a caller-led queue, putting
+  several prepared requests in one enclosing transaction and acknowledging
+  them together. All renames in this trace can succeed in any serial order.
+  This optimization doesn't give each request independent failure handling
+  inside that transaction.
+- Optional WiredTiger 3.2 uses a session per active client, snapshot isolation,
+  and synchronous log commits. This trace writes every key on which a rename
+  depends. Its results cannot establish serializable range-read behavior.
+  Use a C compiler and set `ALDER_WT_PREFIX` to a prefix with
+  `include/wiredtiger.h` and a static `libwiredtiger.a` under `lib/` or
+  `lib/x86_64-linux-gnu/`. Rebuild with `--features wiredtiger` and add
+  `wiredtiger,wiredtiger-group` to the engine list. Use unwind-enabled Rust
+  builds. The adapter checks for conflicts by unwinding out of the callback.
+- With `aligned=true`, redb and WiredTiger receive the sum of the cache
+  and dirty targets. Fjall receives separate cache and memory table targets,
+  with compression and index and filter pinning disabled. Use `aligned=false`
+  for a sensitivity check with more engine defaults. These targets don't
+  equalize RSS, background work, or the operating system's cache.
+- `durable=false` weakens acknowledgement across all persistent engines.
+  Keep these runs separate. Weak failure guarantees differ by engine.
+
+## Interpreting a run
+
+`tx_s` covers foreground operations. `drained_tx_s` includes a final drain.
+`closed_tx_s` also includes closing the database. Loading, initial drain,
+reopen, cache warming, and `warmup` operations precede the timed interval.
+The drain checkpoints Alder, rotates and flushes Fjall's memory tables, and
+checkpoints WiredTiger. redb has no extra barrier after immediate commits.
+Fjall can still schedule more work. Set `compact=true` to request extra
+compaction where supported. Consider both foreground and drained figures.
+
+Read and write latency samples include every retry. In scheduled runs the
+clock starts at the planned arrival. `read_over_1ms` and `write_over_10ms`
+count completed operations above two diagnostic thresholds. Report these
+alongside throughput. The harness fails on unexpected refusals or 10,000
+retries. It never treats them as fast successful operations. A missing p99.9
+means fewer than 2,000 samples. Treat even p99 cautiously on short bursts.
+`regular_p99_ns` excludes the wider writes in the interference test.
+
+The Linux process counters report submitted bytes, bytes read from storage,
+and bytes dirtied. They don't measure traffic at the flash cells. Page
+reads can hit the kernel cache. File size and allocated blocks have separate
+columns. WiredTiger reserves log files on open. Background work can cross
+sampling boundaries. Engine-specific fields can be zero on other backends.
+
+## Focused checks
+
+Each program has its options and checks in the source. They print CSV and
+exit unsuccessfully if any check fails.
+
+```sh
+bench/target/release/records rows=2000 work=3000 batch=8 mode=both
+bench/target/release/records rows=200 work=400 batch=4 shape=long mode=both
+bench/target/release/catchup catchup_rate=40000 durability=durable
+bench/target/release/checkpoint rows=16384 cache=64 rounds=4
+bench/target/release/footprint
+```
+
+- [Records](src/bin/records.rs) compares a typed collection with an
+  application that maintains equivalent indexes using Core. Both must
+  match a separate model. The application reuses some of its earlier reads.
+- [Catch-up](src/bin/catchup.rs) checks interactive reads during ordered
+  or shuffled updates. It verifies the journal and complete state on reopen.
+- [Checkpoint](src/bin/checkpoint.rs) separates sealing from the first
+  and second reads over a recently changed or disjoint working set.
+- [Footprint](src/bin/footprint.rs) reports managed charges and Linux
+  process memory for idle databases, growth, and stalled snapshots.
+
+Use the [endurance kit](../tools/endurance/README.md) for low-load
+correctness checks. Shared VM timing is unsuitable for comparing engines.

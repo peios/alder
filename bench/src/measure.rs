@@ -6,6 +6,8 @@ use std::time::Duration;
 pub struct Timing {
     pub read: Vec<u64>,
     pub write: Vec<u64>,
+    pub regular: Vec<u64>,
+    pub bulk: Vec<u64>,
     pub wait: Vec<u64>,
     pub retries: usize,
     pub commits: u64,
@@ -16,6 +18,8 @@ impl Timing {
         Self {
             read: Vec::with_capacity(capacity),
             write: Vec::with_capacity(capacity),
+            regular: Vec::new(),
+            bulk: Vec::new(),
             wait: Vec::new(),
             retries: 0,
             commits: 0,
@@ -155,6 +159,8 @@ impl Measurements {
         for mut t in all {
             timing.read.append(&mut t.read);
             timing.write.append(&mut t.write);
+            timing.regular.append(&mut t.regular);
+            timing.bulk.append(&mut t.bulk);
             timing.wait.append(&mut t.wait);
             timing.retries += t.retries;
             timing.commits += t.commits;
@@ -181,6 +187,9 @@ impl Measurements {
         let t = &mut self.timing;
         t.read.sort_unstable();
         t.write.sort_unstable();
+        t.regular.sort_unstable();
+        t.bulk.sort_unstable();
+        let regular = if cfg.bulk == 0 { &t.write } else { &t.regular };
         t.wait.sort_unstable();
         let mut fields = Vec::<(&str, String)>::new();
         macro_rules! field {
@@ -197,6 +206,7 @@ impl Measurements {
         field!("rate", cfg.rate);
         field!("writes_pct", cfg.writes);
         field!("batch", cfg.batch);
+        field!("bulk", cfg.bulk);
         field!("read", cfg.read);
         field!("scan", cfg.scan);
         field!("skew", cfg.skew);
@@ -216,6 +226,11 @@ impl Measurements {
         field!("durable", cfg.durable);
         field!("reads", t.read.len());
         field!("writes", t.write.len());
+        field!("bulk_writes", t.bulk.len());
+        field!(
+            "renames",
+            regular.len() * cfg.batch + t.bulk.len() * cfg.bulk
+        );
         field!("retries", t.retries);
         field!("load_us", load.as_micros());
         field!("seed_close_us", close_seed.as_micros());
@@ -252,11 +267,20 @@ impl Measurements {
         field!("write_p95_ns", percentile(&t.write, 950));
         field!("write_p99_ns", percentile(&t.write, 990));
         field!("write_p999_ns", tail(&t.write));
+        field!("regular_p99_ns", percentile(regular, 990));
+        field!("bulk_p50_ns", percentile(&t.bulk, 500));
+        field!("bulk_max_ns", t.bulk.last().copied().unwrap_or_default());
+        // Diagnostic deadlines, fixed for every engine and offered rate.
+        // Count completions at the deadline as on time.
+        let late = |v: &[u64], ns| v.len() - v.partition_point(|&t| t <= ns);
+        field!("read_over_1ms", late(&t.read, 1_000_000));
+        field!("write_over_10ms", late(&t.write, 10_000_000));
         field!("wait_p99_ns", percentile(&t.wait, 990));
         field!(
             "groups",
             match cfg.engine.as_str() {
-                "alder" | "memory" => self.foreground.groups - self.before.groups,
+                "alder" | "alder-extended" | "memory" =>
+                    self.foreground.groups - self.before.groups,
                 _ => t.commits,
             }
         );

@@ -19,6 +19,7 @@ pub struct Config {
     pub rate: u64,
     pub writes: usize,
     pub batch: usize,
+    pub bulk: usize,
     pub scan: usize,
     pub read: String,
     pub skew: String,
@@ -37,7 +38,7 @@ pub struct Config {
 }
 
 impl Config {
-    pub const USAGE: &str = "rows=16384 size=512 variable=false clients=4 ops=10000 rate=0 writes=5 batch=1 read=mixed scan=16 skew=uniform seed=1 cache=64 dirty=64 group=128 warm=true warmup=0 aligned=true compact=false evict=false partitioned=true durable=true on_read=false";
+    pub const USAGE: &str = "rows=16384 size=512 variable=false clients=4 ops=10000 rate=0 writes=5 batch=1 bulk=0 read=mixed scan=16 skew=uniform seed=1 cache=64 dirty=64 group=128 warm=true warmup=0 aligned=true compact=false evict=false partitioned=true durable=true on_read=false";
 
     pub fn parse() -> Self {
         let args: Vec<_> = std::env::args().collect();
@@ -61,6 +62,7 @@ impl Config {
             rate: number("rate") as u64,
             writes: number("writes"),
             batch: number("batch"),
+            bulk: number("bulk"),
             read: options["read"].into(),
             scan: number("scan"),
             skew: options["skew"].into(),
@@ -79,10 +81,16 @@ impl Config {
         };
         assert!((1..=256).contains(&cfg.clients) && cfg.clients <= cfg.ops);
         assert!(cfg.warmup <= 100_000_000);
-        assert!(!cfg.on_read || cfg.engine == "alder");
+        assert!(!cfg.on_read || matches!(cfg.engine.as_str(), "alder" | "alder-extended"));
         assert!(!cfg.evict || (!cfg.warm && cfg.warmup == 0 && cfg.engine != "memory"));
         assert!(cfg.rows >= cfg.clients && cfg.ops <= 100_000_000 && cfg.rows <= 100_000_000);
         assert!((1..=4096).contains(&cfg.batch) && cfg.batch <= cfg.rows / cfg.clients);
+        assert!(
+            cfg.bulk == 0
+                || (cfg.writes > 0
+                    && cfg.bulk > cfg.batch
+                    && cfg.bulk <= 4096.min(cfg.rows / cfg.clients))
+        );
         assert!((8..=65536).contains(&cfg.size) && (1..=4096).contains(&cfg.scan));
         assert!(cfg.writes <= 100 && cfg.group > 0 && cfg.dirty > 0);
         assert!(matches!(
@@ -209,6 +217,7 @@ pub struct Op {
     owner: usize,
     stride: usize,
     pool: usize,
+    width: usize,
     write: bool,
 }
 
@@ -220,6 +229,13 @@ impl Op {
         // worker to every write in each block.
         let slot = (37 * (i % 100) + mix(cfg.seed ^ (i / 100) as u64) as usize % 100) % 100;
         let write = slot < cfg.writes;
+        // A large write replaces a regular write once per full block.
+        // Keep the operation count, write ratio and the other rows fixed.
+        let width = if slot == 0 && cfg.bulk > 0 {
+            cfg.bulk
+        } else {
+            cfg.batch
+        };
         let shared = !write || !cfg.partitioned;
         let (owner, stride) = if shared {
             (0, 1)
@@ -228,10 +244,8 @@ impl Op {
         };
         let slots = (cfg.rows - 1 - owner) / stride + 1;
         let pool = match cfg.skew.as_str() {
-            "hot" if !mix(token).is_multiple_of(10) => (slots / 100).max(cfg.batch),
-            "contended" if write || !mix(token).is_multiple_of(10) => {
-                4usize.max(cfg.batch).min(slots)
-            }
+            "hot" if !mix(token).is_multiple_of(10) => (slots / 100).max(width),
+            "contended" if write || !mix(token).is_multiple_of(10) => 4usize.max(width).min(slots),
             _ => slots,
         };
         Self {
@@ -240,12 +254,13 @@ impl Op {
             owner,
             stride,
             pool,
+            width,
             write,
         }
     }
     pub fn apply(self, tx: &mut dyn Write, cfg: &Config) {
-        for j in 0..cfg.batch {
-            rename(tx, self.row(j), self.i * cfg.batch + j);
+        for j in 0..self.width {
+            rename(tx, self.row(j), self.i * cfg.batch.max(cfg.bulk) + j);
         }
     }
 
@@ -306,7 +321,13 @@ fn client(run: &Run<'_>, worker: usize, ready: Sender<Sender<Instant>>) -> Timin
         };
         if op.write {
             issue_write(run, op, &mut out);
-            out.write.push(tick.elapsed().as_nanos() as u64);
+            let ns = tick.elapsed().as_nanos() as u64;
+            out.write.push(ns);
+            if op.width > cfg.batch {
+                out.bulk.push(ns);
+            } else if cfg.bulk > 0 {
+                out.regular.push(ns);
+            }
         } else {
             db.read(|tx| read(tx, op.row(0), kind, cfg));
             out.read.push(tick.elapsed().as_nanos() as u64);
@@ -381,20 +402,35 @@ pub fn verify(db: &impl Engine, cfg: &Config, m: &Measurements) {
     let mut expected = 0;
     db.read(|tx| {
         let mut timed = 0;
+        let mut large = 0;
         for i in 0..cfg.ops + cfg.warmup {
             let op = Op::new(i, cfg);
             if !op.write {
                 continue;
             }
-            expected += 1;
-            timed += usize::from(i >= cfg.warmup);
-            for j in 0..cfg.batch {
+            expected += op.width;
+            if i >= cfg.warmup {
+                timed += 1;
+                large += usize::from(op.width > cfg.batch);
+            }
+            for j in 0..op.width {
                 let id = op.row(j);
                 revisions[id] += 1;
-                assert_eq!(tx.get(&event(i * cfg.batch + j)).unwrap(), key(0, id));
+                assert_eq!(
+                    tx.get(&event(i * cfg.batch.max(cfg.bulk) + j)).unwrap(),
+                    key(0, id)
+                );
             }
         }
         assert_eq!(m.timing.write.len(), timed);
+        assert_eq!(m.timing.bulk.len(), large);
+        if cfg.bulk > 0 {
+            assert_eq!(m.timing.regular.len(), timed - large);
+            if cfg.warmup.is_multiple_of(100) && cfg.ops.is_multiple_of(100) {
+                assert_eq!(large, cfg.ops / 100);
+                assert_eq!(timed, cfg.ops / 100 * cfg.writes);
+            }
+        }
         // Also detect unexpected keys, including events from failed attempts.
         let mut counts = [0usize; 4];
         let mut lower = Vec::new();
@@ -409,7 +445,7 @@ pub fn verify(db: &impl Engine, cfg: &Config, m: &Measurements) {
         }
         assert_eq!(counts[0], cfg.rows);
         assert_eq!(counts[1] + counts[2], cfg.rows);
-        assert_eq!(counts[3], expected * cfg.batch);
+        assert_eq!(counts[3], expected);
         for (i, &n) in revisions.iter().enumerate() {
             let k = key(0, i);
             let v = tx.get(&k).unwrap();

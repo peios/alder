@@ -69,12 +69,19 @@ def cases(profile):
                     rows=131072, dirty=8, cache=8, clients=4, skew=skew,
                     ops=16000, writes=writes, warm=False, evict=True,
                 )
-    elif profile == "burst":
-        for clients in (1, 4, 8):
+    elif profile in ("burst", "parallel"):
+        for clients in ((1, 4, 8) if profile == "burst" else (16, 32)):
             for batch in (1, 16, 64):
                 yield dict(
                     clients=clients, writes=20, batch=batch,
-                    ops=4000 if batch == 1 else 600,
+                    ops=4000 if batch == 1 else (2000 if profile == "parallel" else 600),
+                )
+    elif profile == "interference":
+        for cache in (2, 64):
+            for bulk in (0, 16, 256):
+                yield dict(
+                    clients=4, writes=20, ops=5000, warmup=400, dirty=32,
+                    cache=cache, bulk=bulk,
                 )
     elif profile == "contended":
         for skew in ("hot", "contended"):
@@ -113,8 +120,8 @@ def main():
             for index, case in enumerate(cases(profile)):
                 case["seed"] = seed
                 if profile == "restart":
-                    if engines != ["alder"]:
-                        cli.error("restart requires --engines alder")
+                    if not set(engines) <= {"alder", "alder-extended"}:
+                        cli.error("restart requires alder or alder-extended")
                     if seed % 2 == 0:
                         case["on_read"] = not case["on_read"]
                 # Each engine takes every position once in a complete cycle.

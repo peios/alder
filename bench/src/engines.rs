@@ -54,8 +54,11 @@ impl Backend {
 
     fn start(path: &Path, cfg: &Config, create: bool) -> Self {
         match cfg.engine.as_str() {
-            "alder" | "memory" => {
+            "alder" | "alder-extended" | "memory" => {
                 let mut options = Options::default();
+                if cfg.engine == "alder-extended" {
+                    options.log_layout = Some(alder::LogLayout::Extended);
+                }
                 if cfg.on_read {
                     options.page_checks = alder::PageChecks::OnRead;
                 }
