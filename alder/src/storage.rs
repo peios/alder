@@ -371,7 +371,7 @@ impl Storage {
         }
         let (data, log) = self.file_sizes();
         let margin = self.current.height().max(self.reserve.data_bytes / BLOCK);
-        let slots = self.arena.span().max(self.anchor.live + margin);
+        let slots = self.arena.trim_span().max(self.anchor.live + margin);
         let data_end = data.min(DATA_START + slots * BLOCK);
         let log_end = log.min(self.layout().start() + self.reserve.log_bytes.max(BLOCK));
         self.log

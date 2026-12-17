@@ -147,14 +147,16 @@ impl Arena {
         self.map.len() * (WORDS * 8 + 64)
     }
 
-    /// Slots through the highest live block, excluding the two anchors.
-    /// Deletions can leave whole empty chunks at the high end.
-    pub(super) fn span(&self) -> u64 {
-        for (&chunk, words) in self.map.iter().rev() {
+    /// Count through the highest live block, excluding the two anchors.
+    /// Also drop empty trailing chunks. After truncation they may lie
+    /// beyond the end of the next checkpoint's allocation map.
+    pub(super) fn trim_span(&mut self) -> u64 {
+        while let Some((&chunk, words)) = self.map.last_key_value() {
             if let Some(i) = words.iter().rposition(|&word| word != 0) {
                 let used = 64 - words[i].leading_zeros();
                 return chunk * BITS + i as u64 * 64 + u64::from(used);
             }
+            self.map.pop_last();
         }
         0
     }
@@ -217,16 +219,18 @@ fn bit(id: u64) -> u64 {
 #[test]
 fn span_tracks_the_highest_set_bit_across_empty_chunks() {
     let mut arena = Arena::default();
-    let ids = [0, 63, 64, BITS - 1, BITS, 7 * BITS + 65];
+    let ids = [0, 63, 64, BITS - 1, BITS, 32 * BITS + 65];
     for id in ids {
         *arena.word(id) |= bit(id);
         arena.live += 1;
     }
     for id in ids.into_iter().rev() {
-        assert_eq!(arena.span(), id + 1);
+        assert_eq!(arena.trim_span(), id + 1);
+        assert_eq!(arena.map.last_key_value().unwrap().0, &(id / BITS));
         arena.release(&[START + id]).unwrap();
     }
-    assert_eq!(arena.span(), 0);
+    assert_eq!(arena.trim_span(), 0);
+    assert!(arena.map.is_empty());
 }
 
 struct Writer<'a> {
