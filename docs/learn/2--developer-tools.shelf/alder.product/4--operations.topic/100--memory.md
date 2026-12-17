@@ -62,6 +62,17 @@ that no reader needs. Allow up to one eighth of the dirty budget, capped at
 the budget changes. Alder releases the pool when the queue empties.
 Writing adjacent pages together can also use a 64 KiB temporary buffer.
 
+When many small writes change scattered keys, Alder can write some pages
+to free space before the next checkpoint. This spreads work across
+commits. A checkpoint still has to flush the data file. Changing the same
+pages again can waste those early writes, so Alder pauses the practice
+when it sees frequent replacements.
+
+Alder tracks up to 4,096 candidate pages and writes at most 64 of them per
+commit group. Tracking doesn't keep old page contents alive. Allow up to
+1 MiB for this bookkeeping on a 64-bit host. The estimate in
+`db.stats().allocator_bytes` includes it.
+
 `apply` and `drop_store` reserve staging as they build a batch. Allow for the
 whole batch alongside the transaction's existing edits until the call
 succeeds. A rejected batch releases the rows before returning its staging

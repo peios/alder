@@ -8,7 +8,7 @@ use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Block, hash};
 use crate::page::Page;
 use crate::pager::{Pager, Sink};
-use crate::tree::Tree;
+use crate::tree::{Prewrite, Tree};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
 
@@ -31,7 +31,7 @@ fn write_buffer(pages: u64) -> Vec<u8> {
 
 pub(super) enum Seal<'a> {
     /// Both anchors will switch to a new log chain.
-    Checkpoint(&'a Pager),
+    Checkpoint(&'a Pager, Option<&'a mut Prewrite>),
     /// Keep the exact shape used for admission.
     Replay,
     /// No allocation may overlap the original tree.
@@ -182,6 +182,48 @@ impl Arena {
         0
     }
 
+    // Search [id, end), including a possible partial word at either end.
+    fn next_free(&self, mut id: u64, end: u64) -> Option<u64> {
+        while id < end {
+            let skipped = self.occupied(id) | (bit(id) - 1);
+            id = (id & !63) + u64::from(skipped.trailing_ones());
+            if skipped != u64::MAX {
+                return (id < end).then_some(id);
+            }
+        }
+        None
+    }
+
+    // These slots are free in the current checkpoint. Only a checkpoint
+    // can allocate them. A single monotone cursor keeps tentative writes
+    // disjoint without reserving memory proportional to the data file.
+    pub(super) fn prewrite(
+        &self,
+        device: &dyn Device,
+        slots: u64,
+        batch: &mut Prewrite,
+    ) -> Result<()> {
+        let mut id = batch.cursor.max(self.free_from);
+        // Bound the search even through a long stretch of occupied space.
+        let end = (id + 16_384).min(slots);
+        batch.advance(|page| {
+            let Some(next) = self.next_free(id, end) else {
+                id = end;
+                return Ok(None);
+            };
+            let slot = START + next;
+            device.write(FileId::Data, slot * BLOCK, page.bytes())?;
+            id = next + 1;
+            Ok(Some(Block {
+                slot,
+                height: 1,
+                digest: hash(page.bytes()),
+            }))
+        })?;
+        batch.cursor = id;
+        Ok(())
+    }
+
     pub(super) fn seal(
         &mut self,
         device: &dyn Device,
@@ -194,11 +236,37 @@ impl Arena {
             return Err(Error::Corrupt("insufficient checkpoint space"));
         }
         // Never stream a bulk checkpoint through a smaller cache.
-        let (protected, seed) = match mode {
-            Seal::Checkpoint(p) => (None, (tree.dirty_count() <= p.frames() as u64).then_some(p)),
-            Seal::Private(arena) => (Some(arena), None),
-            Seal::Replay => (None, None),
+        let replay = matches!(&mode, Seal::Replay);
+        let (protected, seed, mut ready) = match mode {
+            Seal::Checkpoint(p, batch) => (
+                None,
+                (tree.dirty_count() <= p.frames() as u64).then_some(p),
+                batch,
+            ),
+            Seal::Private(arena) => (Some(arena), None, None),
+            Seal::Replay => (None, None, None),
         };
+        if let Some(batch) = ready.as_deref_mut() {
+            // Claim all reusable slots before the first ordinary allocation.
+            // If none survived, the usual packing policy can still apply.
+            let reused = batch.claim_live(tree, |at| {
+                let id = at
+                    .slot
+                    .checked_sub(START)
+                    .filter(|&id| id < slots)
+                    .ok_or(Error::Corrupt("bad prewritten address"))?;
+                let word = self.word(id);
+                if *word & bit(id) != 0 {
+                    return Err(Error::Corrupt("prewritten slot in use"));
+                }
+                *word |= bit(id);
+                self.live += 1;
+                Ok(())
+            })?;
+            if reused == 0 {
+                ready = None;
+            }
+        }
         let mut writer = Writer {
             arena: self,
             device,
@@ -210,7 +278,9 @@ impl Arena {
         };
         // Private changes install a complete root without a redo frame.
         // Only replay has later frames admitted against the exact splits.
-        let (root, saved) = if !matches!(mode, Seal::Replay) {
+        let (root, saved) = if let Some(batch) = ready {
+            (tree.seal_prewritten(&mut writer, batch)?, 0)
+        } else if !replay {
             tree.seal_packed(&mut writer)?
         } else {
             (tree.seal(&mut writer)?, 0)
@@ -225,6 +295,25 @@ impl Arena {
 
 fn bit(id: u64) -> u64 {
     1 << (id % 64)
+}
+
+#[test]
+fn early_writes_skip_occupied_spans_without_revisiting_holes() {
+    let mut arena = Arena::default();
+    let end = BITS * 5 + 7;
+    let holes = [0, 1, 31, 63, 64, 65, BITS - 1, end - 1];
+    for id in 0..end {
+        if !holes.contains(&id) {
+            *arena.word(id) |= bit(id);
+        }
+    }
+    for id in 0..=end {
+        let expected = holes.iter().copied().find(|&n| n >= id);
+        let split = (id + 16_384).min(end);
+        let first = arena.next_free(id, split);
+        assert_eq!(first, expected.filter(|&n| n < split));
+        assert_eq!(first.or_else(|| arena.next_free(split, end)), expected);
+    }
 }
 
 #[test]

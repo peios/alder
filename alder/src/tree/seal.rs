@@ -1,15 +1,21 @@
 //! Seal only dirty pages, bottom up. An existing pointer is reused verbatim.
 //! Restart checks the entire graph before permitting any allocation.
 use super::blob::{self, Blob, DESCRIPTOR};
-use super::{Branch, INLINE_LIMIT, Leaf, Link, MAX_DEPTH, NodeKind, SEGMENT, Tree};
+use super::{Branch, INLINE_LIMIT, Leaf, Link, MAX_DEPTH, NodeKind, Prewrite, SEGMENT, Tree};
 use crate::format::{Block, INTERNAL_KEY};
 use crate::page::{Kind, Page, SplitEntry};
 use crate::pager::{Pager, Sink};
 use crate::{Error, Result};
 
+enum Output<'a> {
+    Exact,
+    Pack(&'a mut u64),
+    Prewritten(&'a Prewrite),
+}
+
 impl Tree {
     pub(crate) fn seal(&self, sink: &mut impl Sink) -> Result<Option<Block>> {
-        self.emit(sink, None)
+        self.emit(sink, &mut Output::Exact)
     }
 
     /// Only when starting a new redo chain or staging a private tree.
@@ -17,14 +23,22 @@ impl Tree {
     /// reservation made when that frame was admitted.
     pub(crate) fn seal_packed(&self, sink: &mut impl Sink) -> Result<(Option<Block>, u64)> {
         let mut saved = 0;
-        let root = self.emit(sink, Some(&mut saved))?;
+        let root = self.emit(sink, &mut Output::Pack(&mut saved))?;
         Ok((root, saved))
     }
 
-    fn emit(&self, sink: &mut impl Sink, packed: Option<&mut u64>) -> Result<Option<Block>> {
+    pub(crate) fn seal_prewritten(
+        &self,
+        sink: &mut impl Sink,
+        written: &Prewrite,
+    ) -> Result<Option<Block>> {
+        self.emit(sink, &mut Output::Prewritten(written))
+    }
+
+    fn emit(&self, sink: &mut impl Sink, mode: &mut Output<'_>) -> Result<Option<Block>> {
         self.root
             .as_ref()
-            .map(|root| root.seal(sink, 0, packed))
+            .map(|root| root.seal(sink, 0, mode))
             .transpose()
     }
 
@@ -49,12 +63,7 @@ impl Tree {
 }
 
 impl Link {
-    fn seal(
-        &self,
-        sink: &mut impl Sink,
-        depth: usize,
-        mut packed: Option<&mut u64>,
-    ) -> Result<Block> {
+    fn seal(&self, sink: &mut impl Sink, depth: usize, mode: &mut Output<'_>) -> Result<Block> {
         if depth >= MAX_DEPTH {
             return Err(Error::Limit("tree depth"));
         }
@@ -65,24 +74,28 @@ impl Link {
             return Ok(*block);
         };
         match &node.kind {
-            NodeKind::Leaf(leaf) => leaf.seal(sink, depth, node.height),
+            NodeKind::Leaf(leaf) => {
+                if let Output::Prewritten(written) = mode
+                    && let Some(at) = written.find(node)
+                {
+                    sink.sealed(at, &leaf.page);
+                    return Ok(at);
+                }
+                leaf.seal(sink, depth, node.height)
+            }
             NodeKind::Branch(edges) => {
                 // Each eligible leaf contributes exactly one dirty block.
                 // Reject lightly touched branches before allocating scratch.
                 if node.height == 2
                     && node.dirty == 1 + edges.len() as u64
-                    && let Some(saved) = packed.as_deref_mut()
+                    && let Output::Pack(saved) = mode
                     && let Some(at) = pack_leaves(sink, edges, saved)?
                 {
                     return Ok(at);
                 }
                 let mut addresses = Vec::with_capacity(edges.len());
                 for edge in edges.iter() {
-                    addresses.push(
-                        edge.target
-                            .seal(sink, depth + 1, packed.as_deref_mut())?
-                            .encode(),
-                    );
+                    addresses.push(edge.target.seal(sink, depth + 1, mode)?.encode());
                 }
                 emit_branch(sink, edges, &addresses, node.height)
             }
@@ -209,7 +222,7 @@ impl Leaf {
         }
         let mut children = Vec::with_capacity(self.suffixes.len());
         for child in &self.suffixes {
-            children.push(child.seal(sink, depth + 1, None)?.encode());
+            children.push(child.seal(sink, depth + 1, &mut Output::Exact)?.encode());
         }
         let mut values = Vec::with_capacity(self.pending.len());
         for v in &self.pending {

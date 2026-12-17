@@ -10,12 +10,14 @@ mod branch;
 #[cfg(test)]
 mod costs;
 mod edit;
+mod prewrite;
 mod recycling;
 mod seal;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use edit::Plan;
+pub(crate) use prewrite::Prewrite;
 pub(crate) use recycling::Buffers;
 
 use crate::format::{Block, Bytes};

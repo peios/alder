@@ -170,7 +170,7 @@ pub struct Stats {
     /// Blocks in the current tree, including clean pages. A checkpoint
     /// can combine neighbouring dirty leaves and reduce this count.
     pub live_pages: u64,
-    /// Approximate slot bitmap and retirement memory.
+    /// Approximate slot bitmap, retirement and early page write bookkeeping.
     pub allocator_bytes: usize,
     /// Estimated clean page cache bytes.
     pub cache_bytes: usize,

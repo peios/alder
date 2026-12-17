@@ -1,6 +1,7 @@
 //! Single ordered disk publisher. Read calls only need Pager. The publisher
-//! must drain prior physical readers before its next checkpoint or private
-//! stage. Ordinary checkpoints retain logical snapshots through history.
+//! must drain prior physical readers before returning to ordinary writes
+//! or private staging after a switch. Either can reuse released slots.
+//! Ordinary checkpoints retain logical snapshots through history.
 //! A maintenance switch instead requires every old snapshot to finish first.
 //!
 //! The data file contains two anchors and immutable blocks. The log file
@@ -24,7 +25,7 @@ use self::meta::{Anchor, Record, Tip, Witness};
 use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Changes, Id, fresh_id};
 use crate::pager::Pager;
-use crate::tree::{Plan, Tree};
+use crate::tree::{Plan, Prewrite, Tree};
 use crate::{Error, LogLayout, PageChecks, Result, SpaceReserve, redo};
 use std::sync::{Arc, Weak};
 
@@ -74,6 +75,9 @@ pub(crate) struct Storage {
     arena: Arena,
     retired: Vec<u64>,
     peak: u64,
+    prewrite: Option<Box<Prewrite>>,
+    groups: u64,
+    skip_prewrite: u8,
     stopped: bool,
 }
 
@@ -124,6 +128,9 @@ impl Storage {
             arena: Arena::default(),
             retired: Vec::new(),
             peak: 0,
+            prewrite: None,
+            groups: 0,
+            skip_prewrite: 0,
             stopped: false,
         })
     }
@@ -219,6 +226,9 @@ impl Storage {
             arena,
             retired: Vec::new(),
             peak: anchor.live,
+            prewrite: None,
+            groups: 0,
+            skip_prewrite: 0,
             stopped: false,
         };
         while storage.log.tip != end {
@@ -340,7 +350,9 @@ impl Storage {
         self.log.tip.offset - self.layout().start()
     }
     pub(crate) fn overhead(&self) -> usize {
-        self.arena.bytes() + 8 * self.retired.capacity()
+        self.arena.bytes()
+            + 8 * self.retired.capacity()
+            + self.prewrite.as_ref().map_or(0, |p| p.bytes())
     }
     pub(crate) fn live(&self) -> u64 {
         self.anchor.live - self.retired.len() as u64 + self.current.dirty_count()
@@ -560,6 +572,28 @@ impl Storage {
             .inspect_err(|_| self.stopped = true)
     }
 
+    // Spread small, scattered writes over the last part of a checkpoint
+    // interval. Keep dense loads on the packing path. Small trees and
+    // large batches rarely have enough turns left to amortise the walk.
+    fn prewrite(&mut self, plan: &Plan, durable: bool) -> Result<()> {
+        let pages = plan.tree.dirty_count();
+        if self.prewrite.is_none()
+            && durable
+            && self.skip_prewrite == 0
+            && self.groups >= 16
+            && (256..=4096).contains(&pages)
+            && pages * 4 < self.anchor.live
+            && self.dirty_cost(plan) >= self.limits.dirty / 4 * 3
+        {
+            self.prewrite = Some(Box::new(Prewrite::new(&plan.tree, self.groups)?));
+        }
+        if let Some(batch) = self.prewrite.as_mut() {
+            self.arena
+                .prewrite(self.device.as_ref(), self.log.slots(), batch)?;
+        }
+        Ok(())
+    }
+
     /// The caller must publish the returned disk tree in place of all
     /// current references before allowing another storage operation.
     pub(crate) fn checkpoint(&mut self, pager: &Pager) -> Result<Tree> {
@@ -595,11 +629,18 @@ impl Storage {
             .checked_add(1)
             .ok_or(Error::Limit("checkpoint generations exhausted"))?;
         let d = self.device.as_ref();
+        let mut batch = self.prewrite.take();
+        self.groups = 0;
         let mode = match seed {
-            Some(pager) if reset => arena::Seal::Checkpoint(pager),
+            Some(pager) if reset => arena::Seal::Checkpoint(pager, batch.as_deref_mut()),
             _ => arena::Seal::Replay,
         };
         let root = self.arena.seal(d, self.log.slots(), tree, mode)?;
+        self.skip_prewrite = if batch.as_ref().is_some_and(|b| b.wasteful()) {
+            4
+        } else {
+            self.skip_prewrite.saturating_sub(1)
+        };
         // All allocations are complete. Both old anchors stay protected
         // on disk until the switch. A failed switch stops the publisher.
         self.arena.release(&self.retired)?;
@@ -687,6 +728,11 @@ impl Prepared<'_> {
                 return Err(e);
             }
         }
+        // Only touch free, provisioned space. If this fails the caller's
+        // log frame has not been written and its outcome is unambiguous.
+        storage
+            .prewrite(&plan, durable)
+            .inspect_err(|_| storage.stopped = true)?;
         if let Err(e) = storage
             .log
             .append(storage.device.as_ref(), last, changes, durable, encoded)
@@ -694,6 +740,7 @@ impl Prepared<'_> {
             storage.stopped = true;
             return Err(e);
         }
+        storage.groups += 1;
         storage.peak = storage.peak.max(live);
         storage.retired.extend(plan.retired);
         storage.current = plan.tree;
