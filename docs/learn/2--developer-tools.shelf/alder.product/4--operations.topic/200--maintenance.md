@@ -103,7 +103,10 @@ advances the sequence and frees old pages for reuse. The database keeps its
 identity, store handles, and journal keys. Repacking adds no journal entry of
 its own. The original pages stay protected during the copy. The replacement
 can occupy higher blocks and leave a larger file even if it uses fewer pages.
-After publication, you can
-[trim unused space](~alder/operations/memory#returning-space-to-the-filesystem)
-at the ends of the files. To make a smaller independent database, use a
+After publication, use `db.trim_files()` to release unused space at
+the ends of the files. If the replacement occupies higher blocks, use
+`db.compact_files()` to move them down and trim the files in one call.
+Allow extra time without other writers for this
+[compaction](~alder/operations/memory#returning-space-to-the-filesystem).
+To make a smaller independent database, use a
 [backup](~alder/operations/backups).

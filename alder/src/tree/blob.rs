@@ -48,6 +48,35 @@ impl Blob {
         self.walk(src, visit, |_| {})
     }
 
+    /// The last block beyond the cutoff and all its predecessors have to
+    /// move. Remember only the addresses of one value, never the payload.
+    #[inline(never)]
+    pub(super) fn relocate(
+        self,
+        src: &Pager,
+        sink: &mut impl Sink,
+        end: u64,
+    ) -> Result<Option<Self>> {
+        let mut path = Vec::with_capacity(blocks(self.len) as usize);
+        let mut count = 0;
+        self.visit(src, |at| {
+            path.push(at);
+            if at.slot >= end {
+                count = path.len();
+            }
+            Ok(())
+        })?;
+        let mut next: Option<Block> = None;
+        for &at in path[..count].iter().rev() {
+            let mut bytes = src.load(at)?;
+            if let Some(new) = next {
+                bytes[..Block::WIDTH].copy_from_slice(&new.encode());
+            }
+            next = Some(sink.put(&bytes)?);
+        }
+        Ok(next.map(|first| Self { first, ..self }))
+    }
+
     pub(super) fn visit_read(
         self,
         src: &Pager,

@@ -136,6 +136,11 @@ impl Inner {
         let next = storage
             .checkpoint(&self.pager)
             .inspect_err(|_| self.stop())?;
+        self.publish_checkpoint(storage, next);
+        Ok(())
+    }
+
+    fn publish_checkpoint(&self, storage: &Storage, next: Tree) {
         let mut view = self.visible.write().unwrap();
         let old = std::mem::replace(&mut view.tree, next);
         view.refresh(storage);
@@ -148,7 +153,6 @@ impl Inner {
         drop(view);
         drop((old, history));
         self.pager.drain(prior);
-        Ok(())
     }
 
     pub(crate) fn snapshot(
@@ -399,10 +403,30 @@ impl Database {
     /// the space still available. A later open may need a full page walk.
     ///
     /// A live block near the end can prevent the data file from shrinking.
-    /// This call never moves live blocks to fill holes. See [Self::repack]
+    /// See [Self::compact_files] to move blocks into holes or [Self::repack]
     /// to rebuild sparse pages. Returns [Error::Busy] during maintenance
     /// and [Error::MemoryOnly] without files.
     pub fn trim_files(&self) -> Result<u64> {
+        self.shrink_files(false)
+    }
+
+    /// Checkpoint and move live blocks into holes near the start of
+    /// the data file before [trimming both files](Self::trim_files).
+    /// Returns the reduction in file lengths in bytes. This keeps the
+    /// same sequence, journal positions and snapshots.
+    ///
+    /// Writers wait through up to three additional full tree walks and
+    /// the copy. Readers can continue. The move uses existing holes and
+    /// needs no file growth. If there is too little space for replacement
+    /// pointers, only the free tails are trimmed. To combine sparse
+    /// pages, use [Self::repack]. Returns [Error::Busy] during maintenance
+    /// and [Error::MemoryOnly] without files. As with [Self::verify],
+    /// an error checking the stored tree stops this instance.
+    pub fn compact_files(&self) -> Result<u64> {
+        self.shrink_files(true)
+    }
+
+    fn shrink_files(&self, compact: bool) -> Result<u64> {
         let db = &self.inner;
         let mut writer = db.lock_writer()?;
         db.check()?;
@@ -411,6 +435,9 @@ impl Database {
         }
         let storage = writer.as_mut().ok_or(Error::MemoryOnly)?;
         db.checkpoint(storage)?;
+        if compact && let Some(tree) = storage.compact().inspect_err(|_| db.stop())? {
+            db.publish_checkpoint(storage, tree);
+        }
         let result = storage.trim_files();
         if storage.stopped() {
             db.stop();

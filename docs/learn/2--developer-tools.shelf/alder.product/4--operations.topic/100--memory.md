@@ -190,7 +190,23 @@ need to grow the files again. The next open may need to
 [check every page](~alder/operations/backups) if the log no longer holds
 the allocation map.
 
-A live page near the end can keep the data file large. Trimming leaves
-those pages where they are. You can [repack sparse
-pages](~alder/operations/maintenance) before trimming or make a
-[compact backup](~alder/operations/backups) with a new identity.
+A live page near the end can keep the data file large. Compare
+`db.stats().data_file_bytes` with `db.stats().live_pages * 4096` after
+a checkpoint. If the gap is large even after allowing for the headers
+and reserve, use `db.compact_files()` during a quiet period. It moves
+live blocks into holes near the start before trimming both files. Like
+`trim_files()`, it returns the reduction in file length in bytes and
+keeps the same views, identity, and journal positions.
+
+The move uses only space already available in the data file. Alder keeps
+the original blocks until it has checked and installed the new tree.
+It can leave holes if it can't guarantee enough space for all replacement
+pointers. This is more likely with large values. Readers can continue,
+but writers can wait for up to three extra walks of the tree and the copy.
+An error checking the tree stops the database. Follow the
+[recovery guidance](~alder/transactions/outcomes) before reopening.
+
+If the live pages themselves contain many gaps after deletions,
+[repack the rows](~alder/operations/maintenance) first. To make a
+smaller independent database, use a
+[backup](~alder/operations/backups) with a new identity.

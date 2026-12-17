@@ -47,7 +47,17 @@ pub(super) struct Arena {
 
 impl Arena {
     pub(super) fn load(tree: &Tree, pager: &Pager, slots: u64, expected: u64) -> Result<Self> {
+        Self::inspect(tree, pager, slots, expected).map(|(arena, _)| arena)
+    }
+
+    pub(super) fn inspect(
+        tree: &Tree,
+        pager: &Pager,
+        slots: u64,
+        expected: u64,
+    ) -> Result<(Self, u64)> {
         let mut arena = Self::default();
+        let mut pointers = 0;
         tree.inventory(pager, |block| {
             let id = block
                 .slot
@@ -60,12 +70,60 @@ impl Arena {
             }
             *word |= bit(id);
             arena.live += 1;
+            // Bound the number of blocks containing pointers. Height > 1
+            // covers branches and leaves with suffix trees. Each chain of
+            // n overflow blocks accounts for n-1 links plus its leaf.
+            pointers += u64::from(block.height != 1);
             Ok(())
         })?;
         if arena.live != expected {
             return Err(Error::Corrupt("incorrect checkpoint live count"));
         }
-        Ok(arena)
+        Ok((arena, pointers))
+    }
+
+    /// With H live blocks above live + pointers there are H + pointers
+    /// free slots below. Moving all H needs at most one more copy per
+    /// pointer-bearing block still below. An earlier cutoff is safe if
+    /// even a complete second copy fits in the holes before it. This
+    /// helps long overflow chains written above a freed generation.
+    pub(super) fn compact_end(&self, pointers: u64) -> u64 {
+        let bound = self.live + pointers;
+        let mut end = 0;
+        for _ in 0..self.live {
+            let Some(slot) = self.next_free(end, bound) else {
+                return bound;
+            };
+            end = slot + 1;
+        }
+        end
+    }
+
+    /// The destination is disjoint from every source block, even those
+    /// we are moving. Rebuild the resulting bitmap from the written graph
+    /// and check that it fits entirely below the new end before publication.
+    pub(super) fn relocate(
+        &self,
+        tree: &Tree,
+        pager: &Pager,
+        device: &dyn Device,
+        slots: u64,
+    ) -> Result<(Tree, Self)> {
+        let mut scratch = Arena::default();
+        let mut writer = Writer {
+            arena: &mut scratch,
+            device,
+            slots,
+            protected: Some(self),
+            seed: None,
+            start: 0,
+            run: Vec::new(),
+        };
+        let next = tree.relocate(pager, &mut writer, START + slots)?;
+        writer.write_run()?;
+        drop(scratch);
+        let arena = Self::load(&next, pager, slots, self.live)?;
+        Ok((next, arena))
     }
 
     fn word(&mut self, id: u64) -> &mut u64 {

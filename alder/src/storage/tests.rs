@@ -4,6 +4,7 @@ use crate::fault::{Call, Fault, FaultDevice, Image, Plan as Cuts, Survivors};
 use crate::format::Bytes;
 
 mod campaign;
+mod compact;
 mod extended;
 mod index;
 mod packing;

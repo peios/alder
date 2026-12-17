@@ -64,6 +64,7 @@ fn trim_keeps_the_database_and_journal_and_releases_real_file_tails() -> Result<
         // the checkpoint. The old generation is no longer needed.
         let mut m = db.repack(Default::default())?;
         assert!(matches!(db.trim_files(), Err(Error::Busy)));
+        assert!(matches!(db.compact_files(), Err(Error::Busy)));
         m.try_publish()?;
         drop(m);
         db.trim_files()?;
@@ -108,6 +109,10 @@ fn trim_keeps_the_database_and_journal_and_releases_real_file_tails() -> Result<
 #[test]
 fn an_active_reserve_survives_and_releasing_it_does_not_implicitly_trim() -> Result<()> {
     assert!(matches!(
+        Database::memory()?.compact_files(),
+        Err(Error::MemoryOnly)
+    ));
+    assert!(matches!(
         Database::memory()?.trim_files(),
         Err(Error::MemoryOnly)
     ));
@@ -131,4 +136,79 @@ fn an_active_reserve_survives_and_releasing_it_does_not_implicitly_trim() -> Res
     assert_eq!(db.stats().space_available, keep);
     assert!(db.trim_files()? > 0);
     db.verify()
+}
+
+#[test]
+fn moving_high_blocks_preserves_readers_writers_and_journal_positions() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("db");
+    let db = Database::create(&path)?;
+    assert_eq!(db.compact_files()?, 0);
+    let id = db.id();
+    let store = db.create_store("records")?;
+    let journal = db.create_journal("changes")?;
+    let long = vec![255; alder::MAX_KEY_SIZE];
+    let replace = |version: u8| -> Result<_> {
+        let mut tx = db.write()?;
+        for i in 0..3000u32 {
+            tx.put(&store, i.to_be_bytes(), vec![i as u8 ^ version; 500])?;
+        }
+        tx.put(&store, &long, vec![version; 20_000])?;
+        tx.append(&journal, [version])?;
+        tx.commit()
+    };
+    replace(1)?;
+    db.checkpoint()?;
+    let old = db.read_durable()?;
+    let first = old.durable_position().unwrap();
+    let seq = replace(2)?.sequence();
+    db.trim_files()?;
+    let keep = SpaceReserve {
+        data_bytes: 40 * BLOCK,
+        log_bytes: 3 * BLOCK,
+    };
+    db.set_space_reserve(keep)?;
+    let before = sizes(&path);
+    let mut writer = db.write()?;
+    assert_eq!(writer.get(&store, &long)?, Some(vec![2; 20_000]));
+    let boundary = db.read_durable()?.durable_position().unwrap();
+    let live = db.stats().live_pages;
+    db.trim(0)?;
+    let returned = db.compact_files()?;
+    let after = sizes(&path);
+    assert!(after[0] * 3 < before[0] * 2);
+    assert_eq!(before[0] + before[1] - after[0] - after[1], returned);
+    assert_eq!(db.compact_files()?, 0);
+    assert_eq!(db.stats().sequence, seq);
+    assert_eq!(db.stats().live_pages, live);
+    assert_eq!(db.stats().space_available, keep);
+    assert_eq!(db.read_durable()?.durable_position(), Some(boundary));
+    assert_eq!(old.get(&store, &long)?, Some(vec![1; 20_000]));
+    assert_eq!(old.scan(&store, Scan::all())?.len(), 3001);
+    drop(old);
+    writer.put(&store, "new", "row")?;
+    writer.append(&journal, [3])?;
+    assert_eq!(writer.commit()?.sequence(), seq + 1);
+    drop(db);
+    let db = Database::open(&path)?;
+    db.verify()?;
+    let r = db.read_durable()?;
+    let store = r.store("records")?;
+    assert_eq!(db.id(), id);
+    assert_eq!(r.get(&store, "new")?, Some(b"row".to_vec()));
+    assert_eq!(r.get(&store, &long)?, Some(vec![2; 20_000]));
+    for i in 0..3000u32 {
+        assert_eq!(
+            r.get(&store, i.to_be_bytes())?,
+            Some(vec![i as u8 ^ 2; 500])
+        );
+    }
+    for (pos, expected) in [(first, vec![2, 3]), (boundary, vec![3])] {
+        let seen = r
+            .since(&r.store("changes")?, pos)?
+            .map(|row| row.map(|(_, v)| v[0]))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(seen, expected);
+    }
+    Ok(())
 }

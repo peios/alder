@@ -283,6 +283,10 @@ impl Storage {
     /// base and compare it to the map that currently controls allocation.
     /// Ignore clean cache hits and any optional map stored in the log.
     pub(crate) fn verify(&self) -> Result<()> {
+        self.verify_and_count().map(|_| ())
+    }
+
+    fn verify_and_count(&self) -> Result<u64> {
         let d = self.device.as_ref();
         for slot in 0..2 {
             if Anchor::read(d, slot)? != Some(self.anchor) || Witness::read(d, slot)?.is_none() {
@@ -300,7 +304,7 @@ impl Storage {
         )?;
         let pager = Pager::new(Some(self.device.clone()), 0);
         let tree = Tree::from_disk(self.anchor.root);
-        let arena = Arena::load(&tree, &pager, self.log.slots(), self.anchor.live)?;
+        let (arena, pointers) = Arena::inspect(&tree, &pager, self.log.slots(), self.anchor.live)?;
         if self.arena.live != arena.live || arena.absent_from(&self.arena) != 0 {
             return Err(Error::Corrupt("incorrect allocation map"));
         }
@@ -308,7 +312,7 @@ impl Storage {
         if log.end != self.log.tip || log.repair.is_some() {
             return Err(Error::Corrupt("damaged active log"));
         }
-        Ok(())
+        Ok(pointers)
     }
     pub(crate) fn seq(&self) -> u64 {
         self.log.tip.seq
@@ -369,9 +373,7 @@ impl Storage {
         }
     }
 
-    /// Called only after switching roots and draining old physical readers.
-    /// Do not spend the host's reserve or grow a file to restore a spent one.
-    pub(crate) fn trim_files(&mut self) -> Result<u64> {
+    fn check_shrink(&self) -> Result<u64> {
         if self.stopped {
             return Err(Error::Stopped);
         }
@@ -381,9 +383,40 @@ impl Storage {
         {
             return Err(Error::Busy);
         }
+        Ok(self.anchor.live + self.current.height().max(self.reserve.data_bytes / BLOCK))
+    }
+
+    /// Only on a clean checkpoint. The caller must publish a changed
+    /// root and drain its predecessor before trimming or reusing space.
+    pub(crate) fn compact(&mut self) -> Result<Option<Tree>> {
+        let minimum = self.check_shrink()?;
+        let span = self.arena.trim_span();
+        if span <= minimum {
+            return Ok(None);
+        }
+        self.relocate(span).inspect_err(|_| self.stopped = true)
+    }
+
+    fn relocate(&mut self, span: u64) -> Result<Option<Tree>> {
+        let target = self.arena.compact_end(self.verify_and_count()?);
+        if target >= span {
+            return Ok(None);
+        }
+        let pager = Pager::new(Some(self.device.clone()), 0);
+        let (tree, arena) =
+            self.arena
+                .relocate(&self.current, &pager, self.device.as_ref(), target)?;
+        self.arena = arena;
+        self.current = self.seal(&tree, true, None)?;
+        Ok(Some(self.current.clone()))
+    }
+
+    /// Called only after switching roots and draining old physical readers.
+    /// Do not spend the host's reserve or grow a file to restore a spent one.
+    pub(crate) fn trim_files(&mut self) -> Result<u64> {
+        let minimum = self.check_shrink()?;
+        let slots = self.arena.trim_span().max(minimum);
         let (data, log) = self.file_sizes();
-        let margin = self.current.height().max(self.reserve.data_bytes / BLOCK);
-        let slots = self.arena.trim_span().max(self.anchor.live + margin);
         let data_end = data.min(DATA_START + slots * BLOCK);
         let log_end = log.min(self.layout().start() + self.reserve.log_bytes.max(BLOCK));
         self.log

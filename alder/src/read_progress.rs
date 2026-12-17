@@ -2,7 +2,8 @@
 //!
 //! A test device holds one chosen reader inside a real data-block read. While it is held,
 //! unrelated work must finish, racing commits must not change what the held reader returns,
-//! and checkpoints may reuse the blocks it was reading. Everything else uses the public API.
+//! and checkpoints may reuse the blocks it was reading. The compaction test
+//! takes a physical pin directly to span the second root switch.
 //!
 //! Waits are bounded: the main thread touches the database only through helper threads and
 //! channels while a reader is held, and the hold is released on drop, so a failure ends in a
@@ -787,8 +788,52 @@ fn checkpoints_may_reuse_blocks_under_a_held_reader() {
     assert!(!db.stats().stopped);
 }
 
-/// A view that expires while its read waits for storage either returns its snapshot or
-/// reports expiry, even after history it needed has been reclaimed.
+/// Start a read after the ordinary checkpoint. The second switch must
+/// drain that pin before shortening the data file.
+#[test]
+fn compaction_serves_the_new_root_while_an_old_pin_defers_truncation() -> Result<()> {
+    let (db, dev, store, _) = fixture(Options {
+        cache_bytes: 0,
+        ..Options::default()
+    });
+    let mut tx = db.write()?;
+    for i in 0..ROWS {
+        tx.put(&store, key(i), val(i, 1))?;
+    }
+    tx.put(&store, BIG, big(1))?;
+    tx.commit()?;
+    db.trim_files()?;
+    let bytes = dev.len(FileId::Data)?;
+    scope(|sc| {
+        let (entered, release) = dev.episode();
+        let done = bg(sc, || {
+            ARM.set(Some(0)); // after the entry checkpoint, during verification
+            db.compact_files()
+        });
+        entered.recv_timeout(SAFETY).unwrap();
+        let pager = &db.inner.pager;
+        let view = db.inner.visible.read().unwrap();
+        let root = view.tree.clean_root().unwrap();
+        let pin = pager.pin(view.bank);
+        let prior = pager.generation();
+        drop(view);
+        drop(release);
+        let start = Instant::now();
+        while pager.generation() == prior {
+            assert!(start.elapsed() < SAFETY, "second switch never started");
+            std::thread::yield_now();
+        }
+        let read = bg(sc, || db.read()?.get(&store, BIG));
+        assert_eq!(read.recv_timeout(SAFETY).unwrap()?, Some(big(1)));
+        assert_eq!(dev.len(FileId::Data)?, bytes);
+        pager.load(root)?;
+        drop(pin);
+        assert!(done.recv_timeout(SAFETY).unwrap()? > 0);
+        assert!(root.slot * 4096 >= dev.len(FileId::Data)?);
+        db.verify()
+    })
+}
+
 #[test]
 fn revoking_a_held_read_releases_history_but_keeps_its_physical_pin() {
     let (db, dev, s, _) = fixture(cached());
@@ -828,6 +873,8 @@ fn revoking_a_held_read_releases_history_but_keeps_its_physical_pin() {
     );
 }
 
+/// A view that expires while its read waits for storage either returns its snapshot or
+/// reports expiry, even after history it needed has been reclaimed.
 #[test]
 fn expiry_during_a_held_read_never_returns_newer_data() {
     // A slow host can expire the view before its read reaches storage: retry longer.

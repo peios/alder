@@ -12,6 +12,7 @@ mod costs;
 mod edit;
 mod prewrite;
 mod recycling;
+mod relocate;
 mod seal;
 #[cfg(test)]
 mod tests;

@@ -443,6 +443,12 @@ impl Page {
     pub(crate) fn bytes(&self) -> &[u8; SIZE] {
         &self.bytes
     }
+
+    /// Edit a fixed-width value in an owned copy, preserving every slot.
+    pub(crate) fn value_mut(&mut self, index: usize) -> &mut [u8] {
+        let range = self.key_end(index)..self.val_end(index);
+        &mut self.bytes[range]
+    }
 }
 
 impl View {
