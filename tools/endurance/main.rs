@@ -24,6 +24,11 @@ const CHECKS: &[(&str, &str, &str)] = &[
         "alder",
         "public_faults::mixed_histories_survive_crashes_and_failures",
     ),
+    (
+        "teams",
+        "alder",
+        "commit::teams::cooperative_publication_and_splitting_recover_exact_prefixes",
+    ),
     ("kills", "process", "interrupt_once"),
     ("ledger", "soak", "mixed_lifecycle_soak"),
 ];
@@ -31,7 +36,7 @@ const CHECKS: &[(&str, &str, &str)] = &[
 const CASE_LIMIT: Duration = Duration::from_secs(300);
 const DISK_GAP: Duration = Duration::from_secs(600);
 const USAGE: &str =
-    "usage: ./run smoke [SEED] | start HOURS SEED | resume HOURS | replay CHECK SEED";
+    "usage: ./run smoke [SEED] | start HOURS SEED [DISK_SEED] | resume HOURS | replay CHECK SEED";
 
 fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
@@ -191,13 +196,12 @@ fn main() -> io::Result<()> {
             None,
             State::load(&work, revision)?,
         ),
-        ["start", duration, seed] => {
+        ["start", duration, seed] | ["start", duration, seed, _] => {
             let until = deadline(duration)?;
-            let seed = number(seed)?;
             let state = State {
-                seed,
+                seed: number(seed)?,
                 cycles: 0,
-                disk: seed,
+                disk: number(args.get(3).unwrap_or(seed))?,
             };
             if work.try_exists()? {
                 return Err(invalid(
@@ -242,18 +246,19 @@ fn main() -> io::Result<()> {
     let mut disk_at = Instant::now();
     let mut report_at = Instant::now();
     println!(
-        "Alder {revision} at seed {}. Scratch {}",
+        "Alder {revision} at model seed {} and disk seed {}. Scratch {}",
         state.seed,
+        state.disk,
         work.display()
     );
     'campaign: loop {
         let disk = Instant::now() >= disk_at;
         for &(check, _, _) in CHECKS {
-            let files = matches!(check, "kills" | "ledger");
-            if only.is_some_and(|selected| check != selected) || files && !disk {
+            let periodic = matches!(check, "teams" | "kills" | "ledger");
+            if only.is_some_and(|selected| check != selected) || periodic && !disk {
                 continue;
             }
-            let seed = if files { state.disk } else { state.seed };
+            let seed = if periodic { state.disk } else { state.seed };
             let start = Instant::now();
             if until.is_some_and(|end| start >= end) {
                 break 'campaign;

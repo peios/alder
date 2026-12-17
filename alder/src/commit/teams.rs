@@ -229,14 +229,15 @@ fn check_restarts(
     use crate::{Database, Options, Scan};
 
     let trace = device.trace();
+    let mut rng = crate::campaign::Rng::from_env();
     let mut checked = 0;
     let mut seen = [false; 8];
     for cut in first..=trace.len() {
         for interruption in [
             Interruption::Power(Survivors::Nothing),
             Interruption::Power(Survivors::Everything),
-            Interruption::Power(Survivors::Sectors(0x7968 + cut as u64)),
-            Interruption::Power(Survivors::Torn(0x3764 + cut as u64)),
+            Interruption::Power(Survivors::Sectors(rng.next())),
+            Interruption::Power(Survivors::Torn(rng.next())),
             Interruption::Process { applied: 0 },
         ] {
             let point = CrashPoint { cut, interruption };

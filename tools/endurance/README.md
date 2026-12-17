@@ -35,6 +35,17 @@ can repeat a cycle. An incomplete cycle does not count. If shutdown interrupts
 the first checkpoint and there is no `next` file, start in a fresh copy.
 Smoke checks and individual replays use `trial` instead.
 
+To continue on a new revision, keep the old directory intact and unpack the
+new kit in a fresh directory. Pass the first and third fields of the old
+`work/next` to `start` as the model and disk seeds. For example,
+
+```sh
+./run start 24 4162375 4161259
+```
+
+The new run starts its own cycle count at zero. If you omit the disk seed,
+both sequences start at the model seed. Use `resume` only for the same kit.
+
 ## Load on the host
 
 The timed modes leave nine parts of idle time for every part spent running
@@ -46,8 +57,11 @@ The page, log, storage-recovery, transaction, record and simulated fault
 checks run once per model seed. The recovery check covers both log layouts.
 The simulated public API faults and process kills use the compact log for
 even seeds and the extended log for odd seeds. Disk seeds advance separately.
-The two file-backed checks run together in the first cycle of each timed
-session and at least ten minutes apart after that. The ledger uses two
+The two file-backed checks and a simulated group commit check run together
+on the disk seed in the first cycle of each timed session and at least ten
+minutes apart after that. The group check queues eleven writers and cuts
+recovery at different points around publication and checkpointing, both
+with and without a log limit that forces the group to split. The ledger uses two
 writers paced at 100 ms per operation, with 24 operations each in three
 rounds. The process test kills only its own helper processes. Success removes
 the temporary databases. A stopped or failed test can leave a small scratch
@@ -65,7 +79,7 @@ On a fresh copy of the same kit, use that command, for example
 ```
 
 Valid checks are `pages`, `redo`, `restarts`, `transactions`, `records`,
-`faults`, `kills` and `ledger`. A seed repeats the generated workload.
+`faults`, `teams`, `kills` and `ledger`. A seed repeats the generated workload.
 Thread scheduling, clock readings, random file identities, and log nonces
 can vary. Each check has a five-minute timeout. Check host contention if it
 expires. This is randomized correctness testing with explicit oracles.
