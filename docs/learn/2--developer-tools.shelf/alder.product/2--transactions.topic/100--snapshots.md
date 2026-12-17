@@ -24,6 +24,11 @@ Alder puts ready transactions in order and checks them against changes that
 committed after their snapshots. One caller can publish several successful
 transactions together. Readers see the entire group at once.
 
+For a large persistent group, threads waiting in `commit()` can help build
+separate parts of the tree or encode the log. One caller still checks
+conflicts in order, writes the log, and publishes the group. Each writer
+keeps its own result. Alder starts no background threads for this work.
+
 A small writer can fetch pages before joining the queue. The publisher checks
 the current tree again. Another writer can still have to wait for a cache
 miss, a large value, a checkpoint, or a flush. If the history budget is

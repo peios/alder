@@ -178,12 +178,14 @@ impl<F: FnMut(Block) -> Result<()>> Check<'_, F> {
         let mut height = 1;
         let mut key = Vec::new();
         for i in 0..page.len() {
-            page.key_into(i, &mut key);
-            if key.len() > SEGMENT || offset + key.len() > INTERNAL_KEY {
+            let (head, tail) = page.key_parts(i);
+            let len = head.len() + tail.len();
+            if len > SEGMENT || offset + len > INTERNAL_KEY {
                 return Err(Error::Corrupt("key exceeds format limit"));
             }
             let value = page.value(i);
             if page.kind() == Kind::Branch {
+                page.key_into(i, &mut key);
                 let edge = (i + 1 < page.len()).then(|| page.key(i + 1));
                 let child = Block::decode(value)?;
                 height = height.max(usize::from(child.height) + 1);
@@ -197,7 +199,7 @@ impl<F: FnMut(Block) -> Result<()>> Check<'_, F> {
                 if child_depth.replace(level).is_some_and(|d| d != level) {
                     return Err(Error::Corrupt("unequal subtree heights"));
                 }
-            } else if key.len() == SEGMENT {
+            } else if len == SEGMENT {
                 if page.overflow(i) {
                     return Err(Error::Corrupt("invalid suffix flags"));
                 }
@@ -206,7 +208,7 @@ impl<F: FnMut(Block) -> Result<()>> Check<'_, F> {
                 self.node(child, depth + 1, offset + SEGMENT, None, None)?;
             } else if page.overflow(i) {
                 Blob::decode(value)?.visit(self.src, &mut self.visit)?;
-            } else if key.len() + value.len() > INLINE_LIMIT {
+            } else if len + value.len() > INLINE_LIMIT {
                 return Err(Error::Corrupt("oversized inline value"));
             }
         }

@@ -104,6 +104,7 @@ impl Published {
 }
 
 impl Inner {
+    #[inline]
     pub(crate) fn check(&self) -> Result<()> {
         if self.stopped.load(Acquire) || self.writer.is_poisoned() {
             Err(Error::Stopped)
@@ -191,6 +192,11 @@ impl Inner {
             ))
         });
         ReadTransaction {
+            disk: view
+                .tree
+                .clean_root()
+                .filter(|_| seq == view.seq)
+                .map(|root| (root, view.bank, self.pager.generation())),
             lease,
             seq,
             catalog,

@@ -40,6 +40,83 @@ fn pack_ref(kind: Kind, owned: &[Owned]) -> Option<Page> {
 }
 
 #[test]
+fn batch_matches_pack_and_reports_the_original_slots() {
+    use std::collections::BTreeMap;
+    let mut rng = Rng(0x1244_beef_5467_abcd);
+    let mut accepted = 0;
+    let alphabet = &[0, 1, 2, 3, 255];
+    for n in 0..2000 {
+        let prefix = vec![255; rng.below(601)];
+        let key = |r: &mut Rng| {
+            let mut k = prefix.clone();
+            k.extend(r.bytes(18, alphabet));
+            k
+        };
+        let mut rows = BTreeMap::new();
+        for _ in 0..rng.below(45) + 2 {
+            rows.insert(key(&mut rng), rng.bytes(88, alphabet));
+        }
+        let old: Vec<_> = rows
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone(), false))
+            .collect();
+        let Some(source) = pack_ref(Kind::Leaf, &old) else {
+            continue;
+        };
+        let mut ops = BTreeMap::new();
+        for _ in 0..2 + rng.below(63) {
+            let (k, v, _) = &old[rng.below(old.len())];
+            let replace = n % 5 == 0;
+            let k = if replace || rng.below(2) == 0 {
+                k.clone()
+            } else {
+                key(&mut rng)
+            };
+            let v = if replace {
+                Some(vec![n as u8; v.len()])
+            } else if rng.below(4) == 0 {
+                None
+            } else {
+                Some(rng.bytes(140, alphabet))
+            };
+            ops.insert(k, v);
+        }
+        let mut slots = vec![Err(usize::MAX); ops.len()];
+        let result = source.batch(
+            ops.iter().map(|(k, v)| (k.as_slice(), v.as_deref())),
+            &mut slots,
+        );
+        let within = ops.keys().all(|k| k.starts_with(source.prefix()));
+        for ((k, v), pos) in ops.into_iter().zip(slots) {
+            if result.is_some() {
+                assert_eq!(pos, old.binary_search_by(|(probe, _, _)| probe.cmp(&k)));
+            }
+            match v {
+                Some(v) => {
+                    rows.insert(k, v);
+                }
+                None => {
+                    rows.remove(&k);
+                }
+            }
+        }
+        let new: Vec<_> = rows.into_iter().map(|(k, v)| (k, v, false)).collect();
+        let expected = pack_ref(Kind::Leaf, &new)
+            .filter(|p| within && p.len() >= 2 && p.prefix() == source.prefix());
+        assert_eq!(result.is_some(), expected.is_some(), "round {n}");
+        if let Some(page) = result {
+            assert_eq!(page.bytes(), expected.unwrap().bytes());
+            assert!(Page::parse(*page.bytes()).is_some());
+            accepted += 1;
+        }
+    }
+    assert!(
+        (500..1950).contains(&accepted),
+        "unexpected coverage {accepted}"
+    );
+}
+
+#[test]
 fn replace_value_matches_pack_across_boundaries_and_random_cases() {
     let mut rng = Rng(0x1111_2222_3333_4444);
 

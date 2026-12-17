@@ -10,6 +10,37 @@ enum Update<'a> {
     Contents(Option<&'a [u8]>),
 }
 
+/// Only the publisher may install this frame. Encoding performs no
+/// database I/O. The helper gets the same immutable edits as the tree.
+pub(super) struct Encoded {
+    base: Tip,
+    last: u64,
+    frame: (Vec<u8>, crate::format::Id),
+}
+
+impl Encoded {
+    pub(super) fn start(
+        input: &crate::pager::Input<'_>,
+        changes: &Changes,
+        base: Tip,
+        last: u64,
+        bytes: u64,
+    ) -> Option<std::sync::mpsc::Receiver<Result<Self>>> {
+        let help = input.help.as_ref()?;
+        if help.count() <= help.tree_helpers() || bytes > 4 << 20 {
+            return None;
+        }
+        assert!(std::ptr::eq(help.changes(), changes));
+        Some(help.submit(help.count() - 1, move |_, edits| {
+            Ok(Self {
+                base,
+                last,
+                frame: redo::encode(base.seq + 1, last, base.previous, edits)?,
+            })
+        }))
+    }
+}
+
 pub(super) struct Log {
     pub proof: Witness,
     slot: usize,
@@ -164,8 +195,12 @@ impl Log {
         last: u64,
         changes: &Changes,
         durable: bool,
+        encoded: Option<Encoded>,
     ) -> Result<()> {
-        let (raw, previous) = redo::encode(self.tip.seq + 1, last, self.tip.previous, changes)?;
+        let (raw, previous) = match encoded {
+            Some(ready) if ready.base == self.tip && ready.last == last => ready.frame,
+            _ => redo::encode(self.tip.seq + 1, last, self.tip.previous, changes)?,
+        };
         let offset = self.tip.offset + raw.len() as u64;
         if offset > self.proof.log_len {
             return Err(Error::Corrupt("log append exceeds reservation"));

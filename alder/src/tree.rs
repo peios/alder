@@ -10,11 +10,13 @@ mod branch;
 #[cfg(test)]
 mod costs;
 mod edit;
+mod recycling;
 mod seal;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use edit::Plan;
+pub(crate) use recycling::Buffers;
 
 use crate::format::{Block, Bytes};
 use crate::page::{Kind, Page};
@@ -221,15 +223,15 @@ impl LeafView<'_> {
             Ok(i) => i + usize::from(skip),
             Err(i) => i,
         };
-        let start = match low {
+        let start = match low.map(|k| &k[..k.len().min(SEGMENT)]) {
             Bound::Unbounded => 0,
             Bound::Included(k) => search(k, false),
-            Bound::Excluded(k) => search(k, true),
+            Bound::Excluded(k) => search(k, k.len() < SEGMENT),
         };
-        let end = match high {
+        let end = match high.map(|k| &k[..k.len().min(SEGMENT)]) {
             Bound::Unbounded => self.page.len(),
             Bound::Included(k) => search(k, true),
-            Bound::Excluded(k) => search(k, false),
+            Bound::Excluded(k) => search(k, k.len() == SEGMENT),
         };
         start..end
     }
@@ -247,6 +249,14 @@ pub(crate) struct Chunk {
 }
 
 impl Tree {
+    pub(crate) fn clean_root(&self) -> Option<Block> {
+        if let Some(Link::Disk(b)) = &self.root {
+            Some(*b)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn from_disk(root: Option<Block>) -> Self {
         Self {
             root: root.map(Link::Disk),
@@ -391,7 +401,9 @@ impl Walk<'_> {
         }
         let frame = link.frame(self.src)?;
         if let Some(leaf) = frame.leaf() {
-            let span = leaf.span(&local_range(range));
+            let span = leaf.span(range);
+            self.output
+                .reserve(span.len().min(self.chunk.rows - self.output.len()).min(32));
             for j in 0..span.len() {
                 let i = if self.chunk.reverse {
                     span.end - 1 - j
@@ -444,19 +456,6 @@ impl Walk<'_> {
             }
         }
         Ok(false)
-    }
-}
-
-fn local_range(range: &Interval) -> Interval {
-    let clip = |bound: &Bound<Bytes>| match bound {
-        Bound::Included(k) | Bound::Excluded(k) if k.len() >= SEGMENT => {
-            Bound::Included(Bytes::from(&k[..SEGMENT]))
-        }
-        _ => bound.clone(),
-    };
-    Interval {
-        low: clip(&range.low),
-        high: clip(&range.high),
     }
 }
 

@@ -45,6 +45,12 @@ clean pages for a small commit, with a maximum of 64 pages per database.
 These references can share cached pages or outlive an eviction, even when the
 cache limit becomes zero.
 
+While persistent writes are queued, Alder can reuse allocations for pages
+that no reader needs. Allow up to one eighth of the dirty budget, capped at
+8 MiB, for these spare pages. The next publisher checks the limit again if
+the budget changes. Alder releases the pool when the queue empties.
+Writing adjacent pages together can also use a 64 KiB temporary buffer.
+
 `apply` and `drop_store` reserve staging as they build a batch. Allow for the
 whole batch alongside the transaction's existing edits until the call
 succeeds. A rejected batch releases the rows before returning its staging
@@ -58,6 +64,17 @@ you need and pass the result to `db.set_memory_budget()`. A smaller dirty
 budget can trigger a checkpoint. A smaller history budget can advance
 durability. These changes can happen even if the request returns `Pressure`
 and the old limits stay in force.
+
+For a read-only phase you can move part of the dirty budget to the cache.
+Restore enough dirty memory before resuming writes. A small dirty budget
+can force frequent checkpoints or prevent a large transaction from fitting.
+Leave room for recovery when you choose the limits for the next open.
+
+For a burst of writes, compare `dirty_bytes` and `checkpoint_sequence` in
+`db.stats()` before and during the burst. If dirty memory fills, moving
+some cache space to dirty pages can delay a checkpoint. Include the time
+to finish the checkpoint in your measurement. Check how the smaller cache
+affects concurrent reads.
 
 If writers keep the staging pool busy, call `db.shrink_staging_to(target)`
 with a positive byte count. The call takes unclaimed capacity out of the pool
@@ -112,6 +129,12 @@ one more 4 KiB block in each file. Alder reuses space within files. A
 checkpoint doesn't shrink them. You can't lower a file limit below the
 existing length when reopening. Use a [compact
 backup](~alder/operations/backups) to move live data into smaller files.
+
+Choose the log limit for the busiest period you expect. A smaller limit
+can save space, but filling the log more often can make writers wait for
+checkpoints. Test the slowest requests as well as the average rate. Leave
+room for the largest individual transaction, the headers, and any log space
+you reserve for administrative work.
 
 Even a deletion can require new space. Alder must write replacement pages
 before it can reuse old ones. Updating indexes and appending to a journal

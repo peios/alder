@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 
 const ITEM: usize = 96;
 
+#[cfg(test)]
+mod independent;
+
 #[derive(Default)]
 struct Observations {
     points: BTreeSet<Bytes>,
@@ -190,11 +193,25 @@ impl Pending {
 
     /// Check against both released groups and earlier accepted proposals
     /// from the same publication. Never compare values to detect conflicts.
+    #[cfg(test)]
     pub(crate) fn conflict(&self, base: u64, h: &History, earlier: &Changes) -> bool {
-        let hit = |k: &Bytes| earlier.contains_key(k) || h.before(base, k).is_some();
-        if self.changes.keys().any(hit) {
-            return true;
+        self.filtered(base, h, earlier, |_| true)
+    }
+
+    pub(crate) fn filtered(
+        &self,
+        base: u64,
+        h: &History,
+        earlier: &Changes,
+        maybe: impl Fn(&[u8]) -> bool,
+    ) -> bool {
+        let history = h.changed_since(base);
+        if earlier.is_empty() && !history {
+            return false;
         }
+        let hit = |k: &Bytes| {
+            maybe(k) && (earlier.contains_key(k) || (history && h.before(base, k).is_some()))
+        };
         let overlaps = |span: &Interval| {
             !span.empty()
                 && (h.touched(base, span)
@@ -202,11 +219,33 @@ impl Pending {
         };
         if let Some(reads) = &self.reads {
             let r = reads.lock().unwrap();
-            r.points.iter().any(hit) || r.ranges.iter().any(overlaps)
+            // Both sets are ordered. A point also written has the same
+            // conflict predicate, so visit the sorted union exactly once.
+            let mut writes = self.changes.keys().peekable();
+            for point in &r.points {
+                while let Some(&key) = writes.peek() {
+                    if key > point {
+                        break;
+                    }
+                    writes.next();
+                    if key == point {
+                        break;
+                    }
+                    if hit(key) {
+                        return true;
+                    }
+                }
+                if hit(point) {
+                    return true;
+                }
+            }
+            writes.any(hit) || r.ranges.iter().any(overlaps)
         } else {
-            self.dropped
-                .iter()
-                .any(|id| overlaps(&Interval::prefix(id)))
+            self.changes.keys().any(hit)
+                || self
+                    .dropped
+                    .iter()
+                    .any(|id| overlaps(&Interval::prefix(id)))
         }
     }
 

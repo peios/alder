@@ -1,4 +1,6 @@
-use crate::format::{Bytes, Changes};
+#[cfg(test)]
+use crate::format::Changes;
+use crate::format::{Bytes, Originals};
 use crate::range::Interval;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -42,7 +44,92 @@ pub(crate) struct History {
     pruned_for: Vec<u64>,
 }
 
-type Versions = VecDeque<(u64, Option<Bytes>)>;
+type Version = (u64, Option<Bytes>);
+#[derive(Debug, Default)]
+enum Versions {
+    #[default]
+    Empty,
+    One(Version),
+    Many(VecDeque<Version>),
+}
+
+impl Versions {
+    fn after(&self, seq: u64) -> Option<&Option<Bytes>> {
+        match self {
+            Self::Empty => None,
+            Self::One((end, val)) => (*end > seq).then_some(val),
+            Self::Many(v) => v.get(v.partition_point(|v| v.0 <= seq)).map(|v| &v.1),
+        }
+    }
+    fn back(&self) -> Option<&Version> {
+        match self {
+            Self::Empty => None,
+            Self::One(v) => Some(v),
+            Self::Many(v) => v.back(),
+        }
+    }
+    fn push_back(&mut self, v: Version) {
+        match self {
+            Self::Empty => *self = Self::One(v),
+            Self::Many(t) => t.push_back(v),
+            Self::One(_) => {
+                let Self::One(first) = std::mem::take(self) else {
+                    unreachable!()
+                };
+                *self = Self::Many([first, v].into());
+            }
+        }
+    }
+    fn compact(&mut self) {
+        if let Self::Many(t) = self {
+            match t.len() {
+                0 => *self = Self::Empty,
+                1 => *self = Self::One(t.pop_front().unwrap()),
+                n if t.capacity() > 2 * n => t.shrink_to_fit(),
+                _ => {}
+            }
+        }
+    }
+    fn retain(&mut self, mut keep: impl FnMut(&Version) -> bool) {
+        match self {
+            Self::Many(t) => t.retain(keep),
+            Self::One(v) if !keep(v) => *self = Self::Empty,
+            _ => {}
+        }
+        self.compact();
+    }
+    fn pop(&mut self) -> Version {
+        if let Self::Many(t) = self {
+            let v = t.pop_front().unwrap();
+            self.compact();
+            return v;
+        }
+        let Self::One(v) = std::mem::take(self) else {
+            unreachable!()
+        };
+        v
+    }
+    fn iter(&self) -> impl Iterator<Item = &Version> {
+        let (a, b): (&[_], &[_]) = match self {
+            Self::Empty => (&[], &[]),
+            Self::One(v) => (std::slice::from_ref(v), &[]),
+            Self::Many(v) => v.as_slices(),
+        };
+        a.iter().chain(b)
+    }
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
+/// Sufficient even when all keys are new. The exact check is still
+/// obligatory if this deliberately high estimate exceeds free capacity.
+pub(crate) fn upper_bound(rows: &Originals) -> usize {
+    rows.iter().fold(GROUP_COST, |sum, (k, v)| {
+        sum.saturating_add(key_cost(k))
+            .saturating_add(version_cost(v))
+    })
+}
 
 fn key_cost(key: &[u8]) -> usize {
     KEY_COST + key.len()
@@ -67,6 +154,16 @@ fn hits(keys: &[Bytes], range: &Interval) -> bool {
 }
 
 impl History {
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &[u8]> {
+        self.keys.keys().map(AsRef::as_ref)
+    }
+
+    pub(crate) fn changed_since(&self, seq: u64) -> bool {
+        self.groups
+            .last_key_value()
+            .is_some_and(|(end, _)| *end > seq)
+    }
+
     /// Include obsolete keys in the scan work budget. A second, older
     /// snapshot may still need them even when this reader sees no rows.
     pub(crate) fn horizon(&self, s: u64, range: &Interval, reverse: bool) -> Option<Bytes> {
@@ -100,9 +197,7 @@ impl History {
     }
 
     pub(crate) fn prior(&self, s: u64, key: &[u8]) -> Option<&Option<Bytes>> {
-        let versions = self.keys.get(key)?;
-        let i = versions.partition_point(|v| v.0 <= s);
-        versions.get(i).map(|v| &v.1)
+        self.keys.get(key)?.after(s)
     }
 
     /// Whether any group after snapshot `s` wrote a key inside `range`,
@@ -144,15 +239,20 @@ impl History {
         live.then(|| self.keys.range::<[u8], _>(range.bounds()))
             .into_iter()
             .flatten()
-            .filter_map(move |(key, versions)| {
-                let i = versions.partition_point(|v| v.0 <= s);
-                versions.get(i).map(|v| (key, v.1.as_ref()))
-            })
+            .filter_map(move |(key, versions)| versions.after(s).map(|v| (key, v.as_ref())))
     }
 
     /// The exact increase in `bytes` that `publish` with these arguments
     /// would cause.
+    #[cfg(test)]
     pub(crate) fn additional(&self, newest: Option<u64>, before: &Changes) -> usize {
+        let rows: Originals = before.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let n = self.extra(newest, &rows);
+        assert!(n <= upper_bound(&rows));
+        n
+    }
+
+    pub(crate) fn extra(&self, newest: Option<u64>, before: &Originals) -> usize {
         let Some(newest) = newest else {
             return 0;
         };
@@ -169,28 +269,52 @@ impl History {
     /// Record the group ending at `end`. `before` maps every key the group
     /// wrote to its prior value, and `newest` is the latest protected view
     /// older than `end`. Without one, nothing needs recording.
-    pub(crate) fn publish(&mut self, newest: Option<u64>, end: u64, before: Changes) {
+    pub(crate) fn publish(
+        &mut self,
+        newest: Option<u64>,
+        end: u64,
+        before: impl IntoIterator<Item = (Bytes, Option<Bytes>)>,
+    ) {
         debug_assert!(self.last.is_none_or(|last| end > last));
         debug_assert!(newest.is_none_or(|n| n < end));
         self.last = Some(end);
         let Some(newest) = newest else {
             return;
         };
+        let before = before.into_iter();
+        if self.keys.is_empty() && before.size_hint().0 >= 128 {
+            let mut group = Vec::with_capacity(before.size_hint().0);
+            let mut bytes = GROUP_COST;
+            self.keys = before
+                .map(|(key, value)| {
+                    bytes += key_cost(&key) + version_cost(&value);
+                    group.push(key.clone());
+                    (key, Versions::One((end, value)))
+                })
+                .collect();
+            self.versions = group.len();
+            self.bytes = bytes;
+            self.groups.insert(end, group);
+            self.pruned_for.clear();
+            return;
+        }
         let mut group = Vec::new();
         for (key, value) in before {
-            if !wanted(self.keys.get(&key), newest) {
-                continue;
-            }
+            let versions = match self.keys.entry(key.clone()) {
+                std::collections::btree_map::Entry::Occupied(e) => {
+                    if !wanted(Some(e.get()), newest) {
+                        continue;
+                    }
+                    e.into_mut()
+                }
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    self.bytes += key_cost(&key);
+                    e.insert(Versions::default())
+                }
+            };
             self.bytes += version_cost(&value);
             self.versions += 1;
-            let cost = key_cost(&key);
-            self.keys
-                .entry(key.clone())
-                .or_insert_with(|| {
-                    self.bytes += cost;
-                    Versions::with_capacity(1)
-                })
-                .push_back((end, value));
+            versions.push_back((end, value));
             group.push(key);
         }
         if !group.is_empty() {
@@ -220,15 +344,13 @@ impl History {
                 else {
                     unreachable!("history group missing key")
                 };
-                let (written, value) = entry.get_mut().pop_front().unwrap();
+                let (written, value) = entry.get_mut().pop();
                 debug_assert_eq!(written, end);
                 self.bytes -= version_cost(&value);
                 self.versions -= 1;
                 if entry.get().is_empty() {
                     self.bytes -= key_cost(entry.key());
                     entry.remove();
-                } else if entry.get().capacity() > 2 * entry.get().len().max(4) {
-                    entry.get_mut().shrink_to_fit();
                 }
             }
             if keys.is_empty() {
@@ -266,9 +388,6 @@ impl History {
             });
             if versions.is_empty() {
                 return false;
-            }
-            if versions.capacity() > 2 * versions.len() {
-                versions.shrink_to_fit();
             }
             bytes += key_cost(key);
             for (end, value) in versions.iter() {
@@ -423,7 +542,7 @@ mod tests {
             assert!(!versions.is_empty());
             assert!(versions.iter().map(|v| v.0).is_sorted_by(|a, b| a < b));
             b += key_cost(key);
-            for (end, value) in versions {
+            for (end, value) in versions.iter() {
                 b += version_cost(value);
                 n += 1;
                 index.entry(*end).or_default().push(key.clone());

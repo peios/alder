@@ -29,6 +29,7 @@ pub struct BatchLimits {
 /// with their pending edits layered on top. Cursors borrow their transaction.
 #[must_use = "a read transaction protects its snapshot until dropped or expired"]
 pub struct ReadTransaction {
+    pub(crate) disk: Option<(crate::format::Block, usize, u64)>,
     pub(crate) lease: Lease,
     pub(crate) seq: u64,
     pub(crate) stable: bool,
@@ -70,6 +71,7 @@ impl ReadTransaction {
         })
     }
 
+    #[inline]
     pub(crate) fn check(&self) -> Result<()> {
         if self.closed {
             return Err(Error::Invalid("closed transaction"));
@@ -180,7 +182,22 @@ impl ReadTransaction {
 
     /// Collect the selected pairs. Use [Self::cursor] for a large result.
     pub fn scan(&self, store: &Store, scan: Scan) -> Result<Vec<Row>> {
-        self.cursor(store, scan)?.collect()
+        let mut cursor = self.cursor(store, scan)?;
+        if cursor.remaining == 0 || self.pending.is_some() {
+            return cursor.collect();
+        }
+        let mut rows = cursor.fetch()?;
+        cursor.remaining -= rows.len();
+        for (k, _) in &mut rows {
+            k.drain(..16);
+        }
+        if cursor.remaining != 0 && !cursor.exhausted {
+            for row in cursor {
+                rows.push(row?);
+            }
+        }
+        self.check()?;
+        Ok(rows)
     }
 
     /// Collect only the keys. Use [Self::key_cursor] for a large result.
@@ -222,6 +239,15 @@ impl ReadTransaction {
         if let Some(tree) = &self.private {
             self.check()?;
             return read(tree, &db.pager, prepare(None)).inspect_err(on_error);
+        }
+        // A fully checkpointed snapshot needs no history until its pages
+        // can be reused. Drop a stale pin before taking publication access.
+        if let Some((root, bank, generation)) = self.disk
+            && let Some(_pin) = db.pager.pin_if_current(bank, generation)
+        {
+            self.check()?;
+            return read(&Tree::from_disk(Some(root)), &db.pager, prepare(None))
+                .inspect_err(on_error);
         }
         let current = db.visible.read().unwrap();
         self.check()?;
@@ -277,7 +303,11 @@ impl<'a> Cursor<'a> {
         let range = scan.internal(&store.id())?;
         Ok(Self {
             txn,
-            original: range.clone(),
+            original: if txn.pending.as_ref().is_some_and(|p| p.tracks()) {
+                range.clone()
+            } else {
+                Interval::default()
+            },
             range,
             reverse: scan.reversed,
             keys_only,
@@ -288,6 +318,7 @@ impl<'a> Cursor<'a> {
         })
     }
 
+    #[inline]
     fn take_next(&mut self) -> Result<Option<Row>> {
         self.txn.check()?;
         let tracker = self.txn.pending.as_ref().filter(|p| p.tracks());
@@ -309,25 +340,30 @@ impl<'a> Cursor<'a> {
                 }
                 return Ok(None);
             }
-            let chunk = Chunk {
-                reverse: self.reverse,
-                keys_only: self.keys_only,
-                rows: self.remaining.min(128),
-                bytes: 128 << 10,
-            };
-            let batch = self.txn.chunk(&self.range, chunk)?;
-            self.buffer = batch.rows.into_iter();
-            if let Some(last) = batch.resume {
-                self.range.advance(last, self.reverse);
-            } else {
-                self.exhausted = true
-            }
+            self.buffer = self.fetch()?.into_iter();
         }
+    }
+
+    fn fetch(&mut self) -> Result<Vec<Row>> {
+        let chunk = Chunk {
+            reverse: self.reverse,
+            keys_only: self.keys_only,
+            rows: self.remaining.min(128),
+            bytes: 128 << 10,
+        };
+        let batch = self.txn.chunk(&self.range, chunk)?;
+        if let Some(last) = batch.resume {
+            self.range.advance(last, self.reverse);
+        } else {
+            self.exhausted = true
+        }
+        Ok(batch.rows)
     }
 }
 
 impl Iterator for Cursor<'_> {
     type Item = Result<Row>;
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
             return None;
@@ -352,6 +388,7 @@ impl std::iter::FusedIterator for Cursor<'_> {}
 pub struct KeyCursor<'a>(Cursor<'a>);
 impl Iterator for KeyCursor<'_> {
     type Item = Result<Vec<u8>>;
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.0.next().map(|r| r.map(|(k, _)| k))
     }

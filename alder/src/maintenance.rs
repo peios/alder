@@ -107,6 +107,7 @@ impl Database {
         mode.work = Some(work);
         let view = db.visible.read().unwrap();
         let read = ReadTransaction {
+            disk: None,
             lease: Lease::private(db.clone()),
             seq: view.seq,
             stable: false,

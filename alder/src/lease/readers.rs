@@ -141,6 +141,7 @@ impl Readers {
         true
     }
 
+    #[inline]
     pub(super) fn revoked(&self, seq: u64) -> bool {
         seq < self.floor.load(Acquire)
     }

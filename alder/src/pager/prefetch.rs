@@ -63,6 +63,7 @@ impl Drop for Prefetch {
 /// Group input. A single writer lends its array directly. Even with many
 /// writers the combined list has at most MAX_FRAMES entries.
 pub(crate) struct Input<'a> {
+    pub(crate) help: Option<crate::commit::Assistance<'a>>,
     pub(crate) pager: &'a Pager,
     frames: Cow<'a, [Frame]>,
 }
@@ -72,6 +73,7 @@ impl<'a> From<&'a Pager> for Input<'a> {
         Self {
             pager,
             frames: Cow::Borrowed(&[]),
+            help: None,
         }
     }
 }
@@ -93,7 +95,15 @@ impl<'a> Input<'a> {
                 frames.to_mut().extend_from_slice(&set.frames);
             }
         }
-        Self { pager, frames }
+        Self {
+            pager,
+            frames,
+            help: None,
+        }
+    }
+
+    pub(crate) fn prefetched(&self) -> bool {
+        !self.frames.is_empty()
     }
 
     pub(crate) fn fetch(&self, at: Block) -> Result<Arc<Cached>> {

@@ -54,10 +54,14 @@ old space. A checkpoint holds up other writers. Readers can continue, but a
 disk read already in progress can delay the reuse of older pages and extend
 the wait for writers.
 
-Alder can run a checkpoint when a write needs space. `db.checkpoint()` lets
-the host choose a convenient time to do the work. Calling it after every
-commit increases the amount of data written. The log is private to recovery.
-Applications that need a change feed use a journal.
+Alder can run a checkpoint when a write needs space. In a small database,
+repeated changes to a few pages can fill the log. A durable write can then
+trigger a checkpoint to reuse the log before it grows. Allow for the extra
+latency on that write.
+
+Use `db.checkpoint()` to choose a convenient time to do the work. Calling it
+after every commit increases the amount of data written. The log is private
+to recovery. Applications that need a change feed use a journal.
 
 ## Choosing a log layout
 

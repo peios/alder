@@ -1,5 +1,6 @@
 //! Cache only immutable blocks identified by the complete on-disk reference.
 //! A stale reader cannot put the former contents of a reused slot into a new view.
+mod epoch;
 mod prefetch;
 pub(crate) use prefetch::{Input, Prefetch};
 #[cfg(test)]
@@ -16,7 +17,7 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
 
 /// Covers a frame, its Arc, clock entry and hash table allocation estimate.
 const FRAME_COST: usize = SIZE + 256;
-const SHARDS: usize = 16;
+const SHARDS: usize = 32;
 
 pub(crate) trait Sink {
     fn put(&mut self, bytes: &[u8; SIZE]) -> Result<Block>;
@@ -64,7 +65,8 @@ impl Cached {
 // independent readers. Try the last four upper levels first. Hints may
 // miss, be evicted, collide, or refer to another open database.
 struct Hint(Block, Weak<Cached>);
-const LEVELS: usize = 4;
+const LOW_HINTS: usize = 32;
+const LEVELS: usize = LOW_HINTS + 4;
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     static HINTS: RefCell<[Option<Hint>; LEVELS]> = const { RefCell::new([const {None}; LEVELS]) };
@@ -208,6 +210,7 @@ impl Clock {
 }
 
 pub(crate) struct Pager {
+    epoch: epoch::Epoch,
     file: Option<Arc<dyn Device>>,
     shards: Box<[Shard]>,
     owner: Arc<()>,
@@ -217,33 +220,48 @@ pub(crate) struct Pager {
 }
 
 impl Pager {
-    /// Pin a physical root while holding publication read access. Stripe
-    /// pins by thread so unrelated readers need not write one cache line.
-    /// A pin spans a single operation. Never reacquire publication access
-    /// while pinned. Only file-backed databases have physical slots.
+    pub(crate) fn generation(&self) -> u64 {
+        self.epoch.current()
+    }
+
+    fn stripe(&self, bank: usize) -> &RwLock<()> {
+        &self.shards[STRIPE.with(|i| *i)].pins[bank]
+    }
+
+    /// Pin the current physical root under publication read access. A
+    /// pin spans one operation. Never reacquire publication access while
+    /// pinned. Only file-backed databases have physical slots.
     pub(crate) fn pin(&self, bank: usize) -> RwLockReadGuard<'_, ()> {
-        let stripe = STRIPE.with(|i| *i);
-        self.shards[stripe].pins[bank].read().unwrap()
+        self.stripe(bank).read().unwrap()
     }
 
-    /// The publisher has switched banks under exclusive publication
-    /// access, so the old bank cannot gain readers. Wait only for those
-    /// already working on these pages before allowing any slot reuse.
+    /// A previously observed clean root needs a checked pin instead.
+    pub(crate) fn pin_if_current(
+        &self,
+        bank: usize,
+        epoch: u64,
+    ) -> Option<RwLockReadGuard<'_, ()>> {
+        self.epoch.pin(self.stripe(bank), epoch)
+    }
+
+    /// The publisher switched banks under exclusive publication access.
+    /// Invalidate cached roots and wait out prior operations before reuse.
     pub(crate) fn drain(&self, bank: usize) {
-        for shard in &self.shards {
-            drop(shard.pins[bank].write().unwrap());
-        }
+        self.epoch
+            .drain(self.shards.iter().map(|s| &s.pins[bank]), true);
     }
 
-    /// Called only with maintenance admission closed and publication
-    /// excluded. A read can still be in flight after its lease expired.
+    /// Maintenance has closed admission and holds publication access.
+    /// A read may still be in flight even after its lease has expired.
     pub(crate) fn drained(&self, bank: usize) -> bool {
-        self.shards.iter().all(|s| s.pins[bank].try_write().is_ok())
+        self.epoch
+            .drain(self.shards.iter().map(|s| &s.pins[bank]), false)
     }
 
     pub(crate) fn new(file: Option<Arc<dyn Device>>, capacity: usize) -> Self {
         let n = if file.is_some() { SHARDS } else { 0 };
         let pager = Self {
+            epoch: epoch::Epoch::default(),
             file,
             shards: (0..n).map(|_| Shard::default()).collect(),
             owner: Arc::new(()),
@@ -301,7 +319,11 @@ impl Pager {
         let Some(shard) = self.shards.get(at.slot as usize % SHARDS) else {
             return Err(Error::Corrupt("persistent reference in a memory database"));
         };
-        let level = at.height as usize % LEVELS;
+        let level = if at.height == 2 {
+            at.slot as usize % LOW_HINTS
+        } else {
+            LOW_HINTS + (at.height as usize % 4)
+        };
         let hint = at.height > 1;
         if hint
             && let Ok(Some(hit)) = HINTS.try_with(|hints| {
@@ -318,19 +340,21 @@ impl Pager {
             STRIPE.with(|i| self.shards[*i].hits.fetch_add(1, Relaxed));
             return Ok(hit);
         }
-        if let Some(cached) = shard.clock.lock().unwrap().get(at) {
+        let candidate = shard.clock.lock().unwrap().get(at);
+        if let Some(cached) = candidate {
             if hint {
                 let _ = HINTS.try_with(|hints| {
                     hints.borrow_mut()[level] = Some(Hint(at, Arc::downgrade(&cached)));
                 });
             }
-            shard.hits.fetch_add(1, Relaxed);
+            STRIPE.with(|i| self.shards[*i].hits.fetch_add(1, Relaxed));
             return Ok(cached);
         }
         // Never hold a shard lock while reading. Simultaneous misses for the
         // same block may make redundant reads, but can never publish a stale fill.
-        let bytes = self.load(at)?;
-        let page = self.frame(Page::parse(bytes).ok_or(Error::Corrupt("invalid tree page"))?);
+        let page = self.frame(
+            Page::load(|b| self.load_into(at, b))?.ok_or(Error::Corrupt("invalid tree page"))?,
+        );
         shard
             .clock
             .lock()
@@ -339,9 +363,9 @@ impl Pager {
         Ok(page)
     }
 
-    fn frame(&self, page: Page) -> Arc<Cached> {
+    fn frame(&self, page: Box<Page>) -> Arc<Cached> {
         Arc::new(Cached {
-            page: Box::new(page),
+            page,
             owner: self.owner.clone(),
             recent: AtomicBool::new(false),
             resident: AtomicBool::new(false),
@@ -373,7 +397,7 @@ impl Pager {
                 .clock
                 .lock()
                 .unwrap()
-                .offer(at, || self.frame(page.clone()));
+                .offer(at, || self.frame(Box::new(page.clone())));
         }
     }
 
@@ -402,16 +426,21 @@ impl Pager {
     }
 
     pub(crate) fn load(&self, at: Block) -> Result<[u8; SIZE]> {
+        let mut bytes = [0; SIZE];
+        self.load_into(at, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn load_into(&self, at: Block, bytes: &mut [u8; SIZE]) -> Result<()> {
         let device = self
             .file
             .as_deref()
             .ok_or(Error::Corrupt("missing device"))?;
-        let mut bytes = [0; SIZE];
-        device.read(FileId::Data, at.slot * SIZE as u64, &mut bytes)?;
+        device.read(FileId::Data, at.slot * SIZE as u64, bytes)?;
         self.reads.fetch_add(1, Relaxed);
-        if hash(&bytes) != at.digest {
+        if hash(bytes) != at.digest {
             return Err(Error::Corrupt("block checksum mismatch"));
         }
-        Ok(bytes)
+        Ok(())
     }
 }

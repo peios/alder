@@ -2,7 +2,7 @@
 //! Every ready writer is checked against the same public prefix and against
 //! the *accepted* predecessors in its group. Only complete groups are visible.
 use crate::engine::{Inner, Published};
-use crate::format::{Changes, MAX_EDITS};
+use crate::format::{Changes, MAX_EDITS, Originals};
 use crate::lease::{Gate, Registry};
 use crate::pager::{Input, Prefetch};
 use crate::pending::Pending;
@@ -10,7 +10,7 @@ use crate::pending::Pending;
 use crate::storage::COPY_BODY;
 use crate::storage::Storage;
 use crate::store::{Catalog, join};
-use crate::tree::Tree;
+use crate::tree::{Buffers, Tree};
 use crate::{Durability, Error, Pressure, ReadTransaction, Receipt, Result, Stamp};
 use std::collections::VecDeque;
 use std::io;
@@ -136,8 +136,48 @@ fn one_barrier_prefix(
 }
 
 enum Reply {
-    Lead(Box<Request>),
+    Work(Box<dyn FnOnce(&crate::pager::Pager) + Send>),
+    Lead(Box<Request>, Buffers),
     Done(Result<Receipt>),
+}
+
+/// Selected submitters have already transferred ownership of their
+/// requests. They receive only independent read-only jobs and wait for
+/// the leader to validate, log, install and deliver their actual result.
+pub(crate) struct Assistance<'a> {
+    changes: &'a Arc<Changes>,
+    waiting: &'a [SyncSender<Reply>],
+}
+
+impl Assistance<'_> {
+    /// Reserve the first few submitters for disjoint subtrees. A spare
+    /// submitter can then prepare the log without queuing behind a page.
+    pub(crate) fn tree_helpers(&self) -> usize {
+        (self.changes.len() / 384).min(5).min(self.count())
+    }
+    pub(crate) fn count(&self) -> usize {
+        self.waiting.len()
+    }
+    pub(crate) fn changes(&self) -> &Changes {
+        self.changes
+    }
+    pub(crate) fn submit<T: Send + 'static>(
+        &self,
+        lane: usize,
+        f: impl FnOnce(&crate::pager::Pager, &Changes) -> T + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<T> {
+        let peer = &self.waiting[lane];
+        let (tx, rx) = sync_channel(1);
+        let edits = self.changes.clone();
+        // On disconnect, dropping the work drops its reply channel. Join
+        // handles this in exactly the same way as a panicking helper.
+        let _ = peer.send(Reply::Work(Box::new(move |pager| {
+            let result = f(pager, &edits);
+            drop(edits);
+            let _ = tx.send(result);
+        })));
+        rx
+    }
 }
 
 struct Request {
@@ -157,7 +197,7 @@ impl Request {
 
 /// A panic in the publisher must not leave waiters sleeping in a queue
 /// whose leader no longer exists. Disconnect them and stop this instance.
-struct Turn<'a>(&'a Inner);
+struct Turn<'a>(&'a Inner, Buffers);
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
@@ -168,7 +208,10 @@ impl Drop for Turn<'_> {
             q.views.clear();
         }
         while let Some((next, reply)) = q.ready.pop_front() {
-            if reply.send(Reply::Lead(Box::new(next))).is_ok() {
+            if reply
+                .send(Reply::Lead(Box::new(next), std::mem::take(&mut self.1)))
+                .is_ok()
+            {
                 return;
             }
         }
@@ -188,13 +231,73 @@ struct Group {
 }
 
 pub(crate) fn extend(changes: &mut Changes, p: &Pending, sequence: u64) {
-    changes.extend(p.changes.iter().map(|(k, v)| (k.clone(), v.clone())));
+    extend_filtered(changes, p, sequence, None);
+}
+
+fn extend_filtered(changes: &mut Changes, p: &Pending, sequence: u64, mut seen: Option<&mut Seen>) {
+    if let Some(f) = &mut seen {
+        for k in p.changes.keys() {
+            f.note(k);
+        }
+    }
+    if changes.is_empty() && p.changes.len() > 8 {
+        *changes = p.changes.clone();
+    } else {
+        changes.extend(p.changes.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
     for (i, (store, value)) in p.appends.iter().enumerate() {
         let stamp = Stamp {
             sequence,
             ordinal: p.first_ordinal + i as u32,
         };
-        changes.insert(join(*store, &stamp.encode()), Some(value.clone()));
+        let key = join(*store, &stamp.encode());
+        if let Some(f) = &mut seen {
+            f.note(&key)
+        }
+        changes.insert(key, Some(value.clone()));
+    }
+}
+
+// A negative test only. Equal keys must select the same bit. A collision
+// simply sends the key through the usual ordered lookups.
+struct Seen([u64; 1024]);
+impl Seen {
+    // When probing a long history, ordered lookups cost less than building
+    // a filter. If all writers began at the latest boundary, only proposals
+    // earlier in this group can conflict.
+    fn build(
+        history: &crate::history::History,
+        oldest: u64,
+        count: usize,
+        multiple: bool,
+    ) -> Option<Box<Self>> {
+        let past = history.changed_since(oldest);
+        if (!past && !multiple) || (past && history.versions() > (count * 4).min(8192)) {
+            return None;
+        }
+        let mut seen = Box::new(Self([0; 1024]));
+        if past {
+            for key in history.keys() {
+                seen.note(key);
+            }
+        }
+        Some(seen)
+    }
+
+    fn bit(key: &[u8]) -> (usize, u64) {
+        let x = u64::from_be_bytes(*key.last_chunk().unwrap()).rotate_left(13)
+            ^ u64::from_le_bytes(*key.first_chunk().unwrap())
+            ^ (key.len() as u64);
+        let n = (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize;
+        (n >> 6, 1 << (n & 63))
+    }
+    fn note(&mut self, key: &[u8]) {
+        let (i, b) = Self::bit(key);
+        self.0[i] |= b;
+    }
+    fn maybe(&self, key: &[u8]) -> bool {
+        let (i, b) = Self::bit(key);
+        self.0[i] & b != 0
     }
 }
 
@@ -207,7 +310,15 @@ impl Group {
             catalog: None,
             accepted: 0,
         };
-        for job in jobs {
+        let total = jobs.iter().map(|j| j.pending().count()).sum::<usize>();
+        let mut seen = if total >= 256 {
+            let oldest = jobs.iter().map(|j| j.tx.seq).min().unwrap();
+            Seen::build(&view.history, oldest, total, jobs.len() > 1)
+        } else {
+            None
+        };
+        let last = jobs.len() - 1;
+        for (i, job) in jobs.iter_mut().enumerate() {
             job.result = None;
             if let Err(e) = job.tx.check() {
                 job.result = Some(Err(e));
@@ -217,7 +328,9 @@ impl Group {
             // Store lifetime is a global barrier for this rare operation.
             if job.tx.catalog_epoch != view.catalog_epoch
                 || g.catalog.is_some()
-                || p.conflict(job.tx.seq, &view.history, &g.changes)
+                || p.filtered(job.tx.seq, &view.history, &g.changes, |k| {
+                    seen.as_ref().is_none_or(|s| s.maybe(k))
+                })
             {
                 job.result = Some(Err(Error::Conflict));
                 continue;
@@ -226,7 +339,8 @@ impl Group {
                 return Err(Error::Limit("commit sequence"));
             }
             g.end += 1;
-            extend(&mut g.changes, p, g.end);
+            let record = if i == last { None } else { seen.as_deref_mut() };
+            extend_filtered(&mut g.changes, p, g.end, record);
             if p.catalog_changed {
                 g.catalog = Some(job.tx.catalog.clone())
             }
@@ -247,11 +361,11 @@ struct Publication<'a> {
     view: std::sync::RwLockWriteGuard<'a, Published>,
     tree: Tree,
     built: usize,
-    before: Changes,
+    before: Originals,
 }
 
 struct HistoryRequest {
-    rows: Changes,
+    rows: Originals,
     // None when all values were already captured. Otherwise the budget
     // left for values after charging keys and version metadata.
     load_bytes: Option<usize>,
@@ -259,7 +373,7 @@ struct HistoryRequest {
 }
 
 impl HistoryRequest {
-    fn load(mut self, tree: &Tree, pager: &Input<'_>) -> Result<Changes> {
+    fn load(mut self, tree: &Tree, pager: &Input<'_>) -> Result<Originals> {
         if let Some(mut left) = self.load_bytes {
             for (k, value) in &mut self.rows {
                 let old = tree.get_from(pager, k)?;
@@ -284,8 +398,9 @@ impl Published {
             .saturating_sub(self.history.bytes())
     }
 
-    fn fits_latest(&self, old: &Changes) -> bool {
-        self.history.additional(Some(self.seq), old) <= self.history_room()
+    fn fits_latest(&self, old: &Originals) -> bool {
+        let room = self.history_room();
+        crate::history::upper_bound(old) <= room || self.history.extra(Some(self.seq), old) <= room
     }
 
     /// Resolve which keys require history under the publication lock.
@@ -294,11 +409,11 @@ impl Published {
         &self,
         newest: Option<u64>,
         edits: &Changes,
-        captured: Option<Changes>,
+        captured: Option<Originals>,
     ) -> Result<HistoryRequest> {
         let Some(seq) = newest else {
             return Ok(HistoryRequest {
-                rows: Changes::new(),
+                rows: Originals::new(),
                 load_bytes: None,
                 limit: self.budget.history_bytes,
             });
@@ -314,7 +429,7 @@ impl Published {
         let rows = if let Some(rows) = captured {
             rows
         } else {
-            let mut rows = Changes::new();
+            let mut rows = Originals::new();
             for k in edits.keys() {
                 if seq != self.seq && self.history.before(seq, k).is_some() {
                     continue;
@@ -324,11 +439,11 @@ impl Published {
                         (rows.len() + 1) * crate::history::VERSION_COST,
                     ));
                 }
-                rows.insert(k.clone(), None);
+                rows.push((k.clone(), None));
             }
             rows
         };
-        let extra = self.history.additional(newest, &rows);
+        let extra = self.history.extra(newest, &rows);
         let left = room
             .checked_sub(extra)
             .ok_or_else(|| history_pressure(extra))?;
@@ -415,6 +530,7 @@ impl Inner {
             spend,
             result: None,
         };
+        let mut buffers = Buffers::default();
         let mut q = self.queue.0.lock().map_err(|_| Error::Stopped)?;
         self.check()?;
         if q.active {
@@ -422,20 +538,27 @@ impl Inner {
             request.queued = Some(Instant::now());
             q.ready.push_back((request, send));
             drop(q);
-            match recv.recv() {
-                Ok(Reply::Done(result)) => return result,
-                Ok(Reply::Lead(next)) => request = *next,
-                Err(_) => {
-                    return Err(Error::Indeterminate(io::Error::other(
-                        "publisher interrupted",
-                    )));
+            loop {
+                match recv.recv() {
+                    Ok(Reply::Done(result)) => return result,
+                    Ok(Reply::Lead(next, spare)) => {
+                        request = *next;
+                        buffers = spare;
+                        break;
+                    }
+                    Ok(Reply::Work(job)) => job(&self.pager),
+                    Err(_) => {
+                        return Err(Error::Indeterminate(io::Error::other(
+                            "publisher interrupted",
+                        )));
+                    }
                 }
             }
         } else {
             q.active = true;
             drop(q);
         }
-        let _turn = Turn(self);
+        let mut turn = Turn(self, buffers);
         let mut bytes = request.pending().bytes();
         let mut count = request.pending().count();
         let mut jobs = vec![request];
@@ -468,7 +591,7 @@ impl Inner {
         }
         match self.lock_writer() {
             Ok(mut writer) => {
-                self.process(&mut jobs, &mut writer);
+                self.process(&mut jobs, &mut writer, &mut turn.1, &waiting);
                 // Admission has reopened. Serve the finite set of callers
                 // paused by this turn before the next publisher takes over.
                 // Never hold the queue or require a receiver to be scheduled
@@ -494,8 +617,14 @@ impl Inner {
         own
     }
 
-    fn process(&self, jobs: &mut [Request], disk: &mut Option<Storage>) {
-        let mut result = self.publish(jobs, disk);
+    fn process(
+        &self,
+        jobs: &mut [Request],
+        disk: &mut Option<Storage>,
+        buffers: &mut Buffers,
+        waiting: &[SyncSender<Reply>],
+    ) {
+        let mut result = self.publish(jobs, disk, buffers, waiting);
         if matches!(result, Err(Error::Pressure(reason)) if reason.checkpoint_can_help())
             && let Some(storage) = disk.as_mut().filter(|d| d.pending() && !d.stopped())
         {
@@ -503,7 +632,7 @@ impl Inner {
             // can free capacity. Rebuild the entire decision on its new root.
             result = self
                 .checkpoint(storage)
-                .and_then(|_| self.publish(jobs, disk));
+                .and_then(|_| self.publish(jobs, disk, buffers, waiting));
         }
         if matches!(result, Err(Error::Pressure(_) | Error::Limit(_)))
             && jobs.len() > 1
@@ -512,8 +641,8 @@ impl Inner {
             // Do not let a neighbour's size force an otherwise valid caller
             // to fail. Revalidate after publishing the first sub-group.
             let (a, b) = jobs.split_at_mut(jobs.len() / 2);
-            self.process(a, disk);
-            self.process(b, disk);
+            self.process(a, disk, buffers, waiting);
+            self.process(b, disk, buffers, waiting);
             return;
         }
         if let Err(e) = result {
@@ -549,33 +678,67 @@ impl Inner {
         }
     }
 
-    fn publish(&self, jobs: &mut [Request], disk: &mut Option<Storage>) -> Result<()> {
-        self.check()?;
-        let view = self.visible.read().unwrap();
-        let mut group = Group::decide(&view, jobs)?;
-        if group.accepted == 0 {
-            return Ok(());
-        }
-        if self.registry.lock().unwrap().gate() != Gate::Open {
-            return Err(Error::Busy);
-        }
+    fn publish(
+        &self,
+        jobs: &mut [Request],
+        disk: &mut Option<Storage>,
+        buffers: &mut Buffers,
+        waiting: &[SyncSender<Reply>],
+    ) -> Result<()> {
+        let (view, mut group) = loop {
+            self.check()?;
+            let view = self.visible.read().unwrap();
+            let group = Group::decide(&view, jobs)?;
+            if group.accepted == 0 {
+                return Ok(());
+            }
+            if self.registry.lock().unwrap().gate() != Gate::Open {
+                return Err(Error::Busy);
+            }
+            if group.level == Durability::Durable
+                && !jobs[0].spend
+                && let Some(storage) = disk.as_mut().filter(|s| s.recycle())
+            {
+                drop(view);
+                drop(group);
+                self.checkpoint(storage)?;
+                // A checkpoint clears pending() and may outlast a lease.
+                continue;
+            }
+            break (view, group);
+        };
         let tree = view.tree.clone();
         let dirty_budget = view.budget.dirty_bytes;
+        buffers.limit(dirty_budget);
         let remaining = view.history_room();
         let needs_sync = view.durable < view.seq;
         drop(view);
 
         let publication = if let Some(storage) = disk {
-            let input = Input::group(
+            let mut input = Input::group(
                 &self.pager,
                 jobs.iter()
                     .filter(|j| matches!(j.result, Some(Ok(_))))
                     .map(|j| &j.prefetched),
             );
+            // A helper operates on the same immutable edits as the leader.
+            // Keep groups borrowing prefetched frames on the local path.
+            let shared = (group.changes.len() >= 512 && !waiting.is_empty() && !input.prefetched())
+                .then(|| Arc::new(std::mem::take(&mut group.changes)));
+            let changes = shared.as_deref().unwrap_or(&group.changes);
+            input.help = shared
+                .as_ref()
+                .map(|changes| Assistance { changes, waiting });
             // A reader can register at the current release point during
             // I/O. Allow for that reader in the same pass as the edits.
-            let (plan, captured) =
-                storage.prepare(&input, &group.changes, group.end, jobs[0].spend, remaining)?;
+            let (plan, captured) = storage.prepare(
+                &input,
+                changes,
+                group.end,
+                jobs[0].spend,
+                remaining,
+                buffers,
+            )?;
             match captured {
                 Some(before) if self.visible.read().unwrap().fits_latest(&before) => {
                     let (tree, built) = plan.commit(group.level == Durability::Durable)?;
@@ -591,7 +754,7 @@ impl Inner {
                     // only if the currently open views fit. A durable commit
                     // also releases history held solely for weak durability.
                     group.level = Durability::Durable;
-                    self.publish_tight(plan, needs_sync, captured, &group.changes, jobs, &input)?
+                    self.publish_tight(plan, needs_sync, captured, changes, jobs, &input)?
                 }
             }
         } else {
@@ -644,6 +807,9 @@ impl Inner {
         drop(registry);
         drop(view);
         drop(obsolete);
+        if built >= 32 * 4096 && !self.queue.0.lock().unwrap().ready.is_empty() {
+            buffers.collect(tree, dirty_budget);
+        }
         if let Some(bank) = prior {
             self.pager.drain(bank);
         }
@@ -660,7 +826,7 @@ impl Inner {
         &self,
         mut plan: crate::storage::Prepared<'_>,
         needs_sync: bool,
-        captured: Option<Changes>,
+        captured: Option<Originals>,
         edits: &Changes,
         jobs: &[Request],
         input: &Input<'_>,
@@ -706,7 +872,7 @@ impl Inner {
         reg: &Registry,
         g: Group,
         tree: Tree,
-        before: Changes,
+        before: Originals,
     ) -> Option<crate::history::History> {
         let durable = g.level == Durability::Durable;
         let mut newest = reg.newest();
@@ -716,6 +882,7 @@ impl Inner {
         let obsolete = if newest.is_none() {
             Some(std::mem::take(&mut state.history))
         } else {
+            let mut obsolete = None;
             // Steady traffic can keep a few snapshots open forever,
             // without any single snapshot actually being old. Retire
             // obsolete groups as we go, avoiding a full prune at the cap.
@@ -724,12 +891,21 @@ impl Inner {
                 if self.persistent && !durable {
                     oldest = oldest.min(state.durable);
                 }
-                state
-                    .history
-                    .reclaim(oldest, before.len().saturating_mul(2).clamp(16, 256));
+                // Detach only a fully obsolete table of comparable size to
+                // this edit. A small write after a long read should not have
+                // to destroy a whole budget of old versions before returning.
+                let limit = before.len().saturating_mul(2).clamp(16, 8192);
+                if state.history.versions() <= limit && !state.history.changed_since(oldest) {
+                    obsolete = Some(std::mem::take(&mut state.history));
+                } else {
+                    // Overlapping readers can keep part of the table live
+                    // indefinitely. Keep up with wide groups here too, with
+                    // the same cap on work under the publication lock.
+                    state.history.reclaim(oldest, limit);
+                }
             }
             state.history.publish(newest, g.end, before);
-            None
+            obsolete
         };
         state.tree = tree;
         state.seq = g.end;
@@ -745,6 +921,9 @@ impl Inner {
         obsolete
     }
 }
+
+#[cfg(test)]
+pub(crate) mod teams;
 
 #[cfg(test)]
 mod tests {

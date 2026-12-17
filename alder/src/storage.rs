@@ -309,6 +309,20 @@ impl Storage {
     pub(crate) fn pending(&self) -> bool {
         self.seq() != self.checkpoint_seq()
     }
+
+    /// When a small hot set has filled the log, checkpoint it at the
+    /// growth boundary. Bound the cost of seeding, retiring pages and
+    /// emitting a checkpoint map even on a sparsely populated database.
+    pub(crate) fn recycle(&self) -> bool {
+        let pages = self.current.dirty_count();
+        self.log.tip.offset == self.log.proof.log_len
+            && self.log_used() >= BLOCK * 64
+            && self.log.slots() <= 4096
+            && pages <= 64
+            && self.log_used() / BLOCK >= 8 * pages
+            && self.pending()
+    }
+
     pub(crate) fn stopped(&self) -> bool {
         self.stopped
     }
@@ -409,9 +423,16 @@ impl Storage {
         durable: bool,
         spend: bool,
     ) -> Result<(Tree, usize)> {
-        self.prepare(&pager.into(), changes, last, spend, 0)?
-            .0
-            .commit(durable)
+        self.prepare(
+            &pager.into(),
+            changes,
+            last,
+            spend,
+            0,
+            &mut crate::tree::Buffers::default(),
+        )?
+        .0
+        .commit(durable)
     }
 
     /// Bind the plan to this root and to exactly the changes that will
@@ -424,7 +445,8 @@ impl Storage {
         last: u64,
         spend: bool,
         before_bytes: usize,
-    ) -> Result<(Prepared<'a>, Option<Changes>)> {
+        buffers: &mut crate::tree::Buffers,
+    ) -> Result<(Prepared<'a>, Option<crate::format::Originals>)> {
         if self.stopped {
             return Err(Error::Stopped);
         }
@@ -443,9 +465,10 @@ impl Storage {
         }
         // One plan, from the exact current physical root, in exactly the
         // grouping the replay engine will see. Never accept a caller's plan.
-        let (plan, before) = self
+        let frame = log::Encoded::start(pager, changes, self.log.tip, last, bytes);
+        let work = self
             .current
-            .edit_from(pager, changes, self.limits.dirty, before_bytes)
+            .edit_from(pager, changes, self.limits.dirty, before_bytes, buffers)
             .map_err(|e| match e {
                 Error::Pressure(crate::Pressure::Planning { .. }) if !self.pending() => {
                     Error::Limit("dirty memory budget")
@@ -462,7 +485,16 @@ impl Storage {
                     limit: self.limits.dirty,
                 }),
                 other => other,
-            })?;
+            });
+        // Even a refused group must be completely joined before retrying.
+        let encoded = match frame {
+            None => None,
+            Some(rx) => Some(
+                rx.recv()
+                    .map_err(|_| std::io::Error::other("log preparation interrupted"))??,
+            ),
+        };
+        let (plan, before) = work?;
         if self.dirty_cost(&plan) > self.limits.dirty {
             return Err(if self.pending() {
                 Error::Pressure(crate::Pressure::Dirty {
@@ -476,6 +508,7 @@ impl Storage {
         Ok((
             Prepared {
                 storage: self,
+                encoded,
                 changes,
                 last,
                 spend,
@@ -566,6 +599,7 @@ impl Storage {
 
 pub(crate) struct Prepared<'a> {
     storage: &'a mut Storage,
+    encoded: Option<log::Encoded>,
     changes: &'a Changes,
     last: u64,
     spend: bool,
@@ -581,6 +615,7 @@ impl Prepared<'_> {
     pub(crate) fn commit(self, durable: bool) -> Result<(Tree, usize)> {
         let Self {
             storage,
+            encoded,
             changes,
             last,
             spend,
@@ -619,7 +654,7 @@ impl Prepared<'_> {
         }
         if let Err(e) = storage
             .log
-            .append(storage.device.as_ref(), last, changes, durable)
+            .append(storage.device.as_ref(), last, changes, durable, encoded)
         {
             storage.stopped = true;
             return Err(e);

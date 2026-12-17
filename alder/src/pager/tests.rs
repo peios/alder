@@ -7,7 +7,7 @@ use std::thread;
 #[test]
 fn slot_recycling_and_resizing_preserve_the_clock_index_and_hint_lifetime() {
     let pager = Pager::new(None, 0);
-    let page = Page::pack(Kind::Leaf, &[]).unwrap();
+    let page = Box::new(Page::pack(Kind::Leaf, &[]).unwrap());
     let mut clock = Clock::default();
     let mut seed = 0x587c_f56f_a121_6dcbu64;
     let mut last = None::<(Block, Arc<Cached>)>;

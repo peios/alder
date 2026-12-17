@@ -245,6 +245,7 @@ impl Registry {
     }
 }
 
+#[inline]
 fn expired(at: Option<Instant>) -> bool {
     at.is_some_and(|t| Instant::now() >= t)
 }
@@ -300,6 +301,7 @@ impl Lease {
             until: None,
         }
     }
+    #[inline]
     pub(crate) fn check(&self, seq: u64) -> Result<()> {
         self.db.check()?;
         if expired(self.until) || self.db.registration.0.revoked(seq) {

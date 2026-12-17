@@ -1,4 +1,4 @@
-//! Single-entry updates which preserve the existing shared prefix.
+//! Updates which preserve the existing shared prefix.
 use super::*;
 
 fn shift_slot(
@@ -23,6 +23,95 @@ fn shift_slot(
 }
 
 impl Page {
+    /// Keep unchanged records in contiguous runs. The caller supplies strictly
+    /// sorted, short inline edits and gets each previous slot or insertion
+    /// point back for snapshot history. Ignore positions on a refusal.
+    pub(crate) fn batch<'a>(
+        &self,
+        edits: impl ExactSizeIterator<Item = (&'a [u8], Option<&'a [u8]>)> + Clone,
+        positions: &mut [Result<usize, usize>],
+    ) -> Option<Page> {
+        assert_eq!(edits.len(), positions.len());
+        let mut len = self.len();
+        let mut used = self.used();
+        let prefix = self.prefix();
+        let mut replace = true;
+        for ((key, value), pos) in edits.clone().zip(positions.iter_mut()) {
+            let tail = key.strip_prefix(prefix)?;
+            *pos = self.search(key);
+            if let Ok(i) = *pos {
+                let old = self.value(i).len();
+                len -= 1;
+                used -= SLOT + tail.len() + old;
+                replace &= value.is_some_and(|v| v.len() == old);
+            } else {
+                replace &= value.is_none();
+            }
+            if let Some(v) = value {
+                len += 1;
+                used += SLOT + tail.len() + v.len();
+            }
+        }
+        if len < 2 || used > SIZE {
+            return None;
+        }
+        if replace {
+            let mut page = self.clone();
+            for ((_, val), &pos) in edits.zip(positions.iter()) {
+                if let (Ok(i), Some(v)) = (pos, val) {
+                    page.bytes[self.key_end(i)..self.val_end(i)].copy_from_slice(v);
+                }
+            }
+            return Some(page);
+        }
+        let mut bytes = [0; SIZE];
+        bytes[..HEADER].copy_from_slice(&self.bytes[..HEADER]);
+        write_u16(&mut bytes, 6, len as u16);
+        let mut end = HEADER + SLOT * len + prefix.len();
+        bytes[end - prefix.len()..end].copy_from_slice(prefix);
+        let (mut src, mut dst) = (0, 0);
+        for ((key, val), &pos) in edits.zip(positions.iter()) {
+            let slot = pos.unwrap_or_else(|i| i);
+            self.copy_range(&mut bytes, &mut end, &mut dst, src..slot);
+            src = slot + usize::from(pos.is_ok());
+            if let Some(v) = val {
+                let tail = &key[prefix.len()..];
+                let k = end + tail.len();
+                bytes[end..k].copy_from_slice(tail);
+                end = k + v.len();
+                bytes[k..end].copy_from_slice(v);
+                write_u16(&mut bytes, HEADER + dst * SLOT, k as u16);
+                write_u16(&mut bytes, HEADER + dst * SLOT + 2, end as u16);
+                dst += 1;
+            }
+        }
+        self.copy_range(&mut bytes, &mut end, &mut dst, src..self.len());
+        debug_assert_eq!((dst, end), (len, used));
+        let page = Page { bytes };
+        (page.suffix(0).first() != page.suffix(len - 1).first()).then_some(page)
+    }
+
+    fn copy_range(
+        &self,
+        bytes: &mut [u8; SIZE],
+        end: &mut usize,
+        dst: &mut usize,
+        slots: std::ops::Range<usize>,
+    ) {
+        if slots.is_empty() {
+            return;
+        }
+        let start = self.entry_start(slots.start);
+        let records = &self.bytes[start..self.entry_start(slots.end)];
+        let shift = *end as isize - start as isize;
+        bytes[*end..*end + records.len()].copy_from_slice(records);
+        *end += records.len();
+        for i in slots {
+            shift_slot(bytes, &self.bytes, *dst, i, shift);
+            *dst += 1;
+        }
+    }
+
     /// Whether every entry has a non-overflow value and a key strictly shorter
     /// than `key_limit`.
     pub(crate) fn all_short_inline(&self, key_limit: usize) -> bool {

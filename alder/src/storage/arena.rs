@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 const WORDS: usize = 64;
 const BITS: u64 = WORDS as u64 * 64;
 const START: u64 = DATA_START / BLOCK;
+const RUN_PAGES: usize = 16;
 
 #[derive(Default, Clone)]
 pub(super) struct Arena {
@@ -175,13 +176,21 @@ impl Arena {
         if expected > slots {
             return Err(Error::Corrupt("insufficient checkpoint space"));
         }
-        let root = tree.seal(&mut Writer {
+        let mut writer = Writer {
             arena: self,
             device,
             slots,
             protected,
             seed,
-        })?;
+            start: 0,
+            run: Vec::with_capacity(if tree.dirty_count() >= RUN_PAGES as u64 {
+                RUN_PAGES * BLOCK_SIZE
+            } else {
+                0
+            }),
+        };
+        let root = tree.seal(&mut writer)?;
+        writer.write_run()?;
         if self.live != expected {
             return Err(Error::Corrupt("incorrect dirty page count"));
         }
@@ -199,12 +208,40 @@ struct Writer<'a> {
     slots: u64,
     protected: Option<&'a Arena>,
     seed: Option<&'a Pager>,
+    start: u64,
+    run: Vec<u8>,
+}
+
+impl Writer<'_> {
+    // Coalesce only consecutive free slots. A hole can contain another
+    // generation's live data. The caller checks the last write before
+    // syncing the data file and installing either anchor.
+    fn write_run(&mut self) -> Result<()> {
+        if !self.run.is_empty() {
+            self.device.write(FileId::Data, self.start, &self.run)?;
+            self.run.clear();
+        }
+        Ok(())
+    }
 }
 
 impl Sink for Writer<'_> {
     fn put(&mut self, bytes: &[u8; BLOCK_SIZE]) -> Result<Block> {
         let slot = self.arena.allocate(self.slots, self.protected)?;
-        self.device.write(FileId::Data, slot * BLOCK, bytes)?;
+        let offset = slot * BLOCK;
+        if self.run.capacity() == 0 {
+            self.device.write(FileId::Data, offset, bytes)?;
+        } else {
+            if self.run.len() == RUN_PAGES * BLOCK_SIZE
+                || self.start + self.run.len() as u64 != offset
+            {
+                self.write_run()?;
+            }
+            if self.run.is_empty() {
+                self.start = offset;
+            }
+            self.run.extend_from_slice(bytes);
+        }
         Ok(Block {
             slot,
             height: 0,

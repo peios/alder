@@ -115,6 +115,13 @@ impl Branch {
         self.runs.iter().flat_map(|r| r.edges.iter())
     }
 
+    pub(super) fn unshared(&self) -> impl Iterator<Item = &Child> {
+        self.runs
+            .iter()
+            .filter(|r| Arc::strong_count(&r.edges) == 1)
+            .flat_map(|r| r.edges.iter())
+    }
+
     // Route to the greatest lower bound, clamping a new minimum to
     // child zero. Trailing zeros in a short key may be padding or data.
     pub(super) fn route(&self, key: &[u8]) -> usize {

@@ -317,7 +317,21 @@ impl Page {
     }
 
     /// Validates `bytes` as a canonical page. Never panics.
+    #[cfg(test)]
     pub(crate) fn parse(bytes: [u8; SIZE]) -> Option<Page> {
+        Self::validate(&bytes)?;
+        Some(Self { bytes })
+    }
+
+    pub(crate) fn load<E>(
+        read: impl FnOnce(&mut [u8; SIZE]) -> Result<(), E>,
+    ) -> Result<Option<Box<Self>>, E> {
+        let mut frame = Box::new(Self { bytes: [0; SIZE] });
+        read(&mut frame.bytes)?;
+        Ok(Self::validate(&frame.bytes).map(|_| frame))
+    }
+
+    fn validate(bytes: &[u8; SIZE]) -> Option<()> {
         if bytes[..4] != MAGIC || bytes[4] != VERSION {
             return None;
         }
@@ -326,8 +340,8 @@ impl Page {
             KIND_BRANCH => Kind::Branch,
             _ => return None,
         };
-        let count = usize::from(read_u16(&bytes, 6));
-        let prefix_len = usize::from(read_u16(&bytes, 8));
+        let count = usize::from(read_u16(bytes, 6));
+        let prefix_len = usize::from(read_u16(bytes, 8));
         let slots_end = HEADER + SLOT * count;
         let records = slots_end + prefix_len;
         if records > SIZE {
@@ -343,8 +357,8 @@ impl Page {
         let mut first_suffix = (records, records);
         for i in 0..count {
             let slot = HEADER + SLOT * i;
-            let key_end = read_u16(&bytes, slot);
-            let val_end = read_u16(&bytes, slot + 2);
+            let key_end = read_u16(bytes, slot);
+            let val_end = read_u16(bytes, slot + 2);
             if key_end & !OFFSET_MASK != 0 || val_end & !(OFFSET_MASK | OVERFLOW) != 0 {
                 return None;
             }
@@ -368,7 +382,7 @@ impl Page {
             previous = Some(suffix);
             start = val_end;
         }
-        if bytes[start..].iter().any(|&b| b != 0) {
+        if bytes[start..] != [0; SIZE][start..] {
             return None;
         }
         // The prefix must be the longest common prefix of all keys.
@@ -383,7 +397,7 @@ impl Page {
             }
             _ => {}
         }
-        Some(Page { bytes })
+        Some(())
     }
 
     /// The canonical page image.

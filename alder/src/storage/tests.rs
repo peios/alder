@@ -89,6 +89,121 @@ impl Trial {
 }
 
 #[test]
+fn interrupted_checkpoint_runs_never_publish_partial_pages() -> Result<()> {
+    let value: Bytes = vec![0x86; 39 * 4072].into();
+    let changes = Changes::from([(key(1), Some(value.clone()))]);
+    let before = || -> Result<Trial> {
+        let mut t = open(empty())?;
+        t.append(&changes, 1, true)?;
+        Ok(t)
+    };
+    let check = |image| -> Result<()> {
+        let db = open(image)?;
+        assert_eq!(db.disk.seq(), 1);
+        assert_eq!(
+            db.tree.get(&db.pager, &key(1))?.as_deref(),
+            Some(value.as_ref())
+        );
+        db.disk.verify()
+    };
+    let mut t = before()?;
+    let begin = t.dev.position();
+    let calls = t.dev.calls().len();
+    t.seal()?;
+    // Forty contiguous pages form two full runs and one tail, followed
+    // by the two separate anchors. Require this path to actually run.
+    let writes = t.dev.calls()[calls..]
+        .iter()
+        .filter(|&&pair| pair == (Call::Write, Data))
+        .count();
+    assert_eq!(writes, 5);
+    for cut in t
+        .dev
+        .trace()
+        .crashes(cuts())
+        .filter(|c| c.point.cut >= begin)
+    {
+        check(cut.image)?;
+    }
+    for skip in 0..3 {
+        let mut t = before()?;
+        t.dev.inject(
+            Fault::on(Call::Write)
+                .file(Data)
+                .after(skip)
+                .partial(13_777),
+        );
+        assert!(matches!(t.seal(), Err(Error::Io(_))));
+        assert!(t.disk.stopped());
+        check(t.dev.image().after_power_loss(Survivors::Nothing))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn encoder_is_bound_to_the_whole_group_and_never_publishes() -> Result<()> {
+    use crate::commit::teams::with_helpers;
+    use crate::tree::Buffers;
+    let edits = Arc::new(
+        (0..512u128)
+            .map(|i| {
+                (
+                    Bytes::from(i.to_be_bytes()),
+                    Some(Bytes::from([i as u8; 36])),
+                )
+            })
+            .collect::<Changes>(),
+    );
+    for layout in [LogLayout::Compact, LogLayout::Extended] {
+        let limits = Limits {
+            layout: Some(layout),
+            ..LIMITS
+        };
+        let dev = FaultDevice::new(Image::empty());
+        Storage::create(Arc::new(dev.clone()), limits)?;
+        let mut t = start(dev, limits)?;
+        let initial = t.dev.position();
+        // A vanished encoder cannot append anything, even with a valid plan.
+        let (failure, n) = with_helpers(&t.pager, &edits, 3, Some(2), |input| {
+            t.disk
+                .prepare(input, &edits, 3, false, usize::MAX, &mut Buffers::default())
+                .map(|_| ())
+        });
+        assert_eq!(n, 1);
+        assert!(matches!(failure, Err(Error::Io(_))));
+        assert_eq!(initial, t.dev.position());
+        t.append(&batch(1), 1, false)?;
+        let previous = t.dev.position();
+        let (result, n) = with_helpers(&t.pager, &edits, 3, None, |input| -> Result<()> {
+            let (mut prepared, _) =
+                t.disk
+                    .prepare(input, &edits, 4, false, usize::MAX, &mut Buffers::default())?;
+            assert!(prepared.encoded.is_some());
+            assert_eq!(previous, t.dev.position());
+            // The tight history path may need to confirm a prior weak group.
+            prepared.sync()?;
+            t.tree = prepared.commit(true)?.0;
+            Ok(())
+        });
+        result?;
+        assert_eq!(n, 1);
+        let recovered = start(
+            FaultDevice::new(t.dev.image().after_power_loss(Survivors::Nothing)),
+            limits,
+        )?;
+        assert_eq!(recovered.disk.seq(), 4);
+        for (k, v) in edits.iter() {
+            assert_eq!(
+                recovered.tree.get(&recovered.pager, k)?.as_deref(),
+                v.as_deref()
+            );
+        }
+        recovered.disk.verify()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn reject_an_old_split_policy_before_repair_or_replay() {
     for file in [Data, Wal] {
         for slot in [0, BLOCK] {

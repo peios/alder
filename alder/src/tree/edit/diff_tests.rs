@@ -1,4 +1,5 @@
 mod capture;
+mod team;
 use super::*;
 use crate::device::{Device, FileId, Files};
 use crate::format::{Block, Bytes, Changes, INTERNAL_KEY, MAX_VALUE, hash};

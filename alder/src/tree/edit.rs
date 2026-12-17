@@ -1,5 +1,6 @@
 //! Bottom-up copy-on-write preparation. Disjoint edits are sorted once by the
 //! transaction map. Each affected leaf is merged with its whole sub-batch.
+use super::Buffers;
 use super::blob::{self, Blob, DESCRIPTOR};
 use super::{
     Branch, Child, Frame, INLINE_LIMIT, Leaf, LeafView, Link, MAX_DEPTH, Node, NodeKind, SEGMENT,
@@ -15,6 +16,7 @@ use std::sync::Arc;
 mod capture;
 #[cfg(test)]
 mod diff_tests;
+mod team;
 
 type Edit<'a> = (&'a [u8], Option<&'a Bytes>);
 
@@ -27,7 +29,8 @@ pub(crate) struct Plan {
     pub(crate) built: usize,
 }
 
-struct Patch<'a> {
+struct Patch<'a, 'b> {
+    buffers: &'b mut Buffers,
     src: &'a Input<'a>,
     retired: Vec<u64>,
     remaining: usize,
@@ -122,13 +125,14 @@ impl Tree {
     /// touch a page per key. Counting only after construction can transiently
     /// materialise orders of magnitude more data than the host permits.
     pub(crate) fn edit_bounded(&self, src: &Pager, edits: &Changes, bytes: usize) -> Result<Plan> {
-        self.edit_recording(src, edits, bytes, 0)
+        self.edit_from(&src.into(), edits, bytes, 0, &mut Buffers::default())
             .map(|(plan, _)| plan)
     }
 
     /// While each leaf is open, collect the old values in edit order.
     /// Exhausting the capture allowance discards only the optional result.
     /// The physical plan and its accounting are independent of that budget.
+    #[cfg(test)]
     pub(crate) fn edit_recording(
         &self,
         src: &Pager,
@@ -136,7 +140,17 @@ impl Tree {
         bytes: usize,
         before_bytes: usize,
     ) -> Result<(Plan, Option<Changes>)> {
-        self.edit_from(&src.into(), edits, bytes, before_bytes)
+        let (plan, rows) = self.edit_from(
+            &src.into(),
+            edits,
+            bytes,
+            before_bytes,
+            &mut Buffers::default(),
+        )?;
+        if let Some(rows) = &rows {
+            assert!(rows.iter().map(|(key, _)| key).eq(edits.keys()));
+        }
+        Ok((plan, rows.map(|values| values.into_iter().collect())))
     }
 
     pub(crate) fn edit_from(
@@ -145,7 +159,11 @@ impl Tree {
         edits: &Changes,
         bytes: usize,
         before_bytes: usize,
-    ) -> Result<(Plan, Option<Changes>)> {
+        buffers: &mut Buffers,
+    ) -> Result<(Plan, Option<crate::format::Originals>)> {
+        if let Some(help) = &src.help {
+            assert!(std::ptr::eq(help.changes(), edits));
+        }
         if edits.is_empty() {
             return Ok((
                 Plan {
@@ -153,10 +171,11 @@ impl Tree {
                     retired: Vec::new(),
                     built: 0,
                 },
-                Some(Changes::new()),
+                Some(Vec::new()),
             ));
         }
         let mut patch = Patch {
+            buffers,
             src,
             retired: Vec::new(),
             remaining: bytes,
@@ -198,7 +217,7 @@ impl Tree {
     }
 }
 
-impl Patch<'_> {
+impl Patch<'_, '_> {
     fn root(
         &mut self,
         old: Option<&Link>,
@@ -282,6 +301,14 @@ impl Patch<'_> {
                 return self.merge_source(SourceLeaf::Fetched(page), known_min, edits, depth);
             }
             Frame::Fetched(_) => {}
+        }
+        if depth == 0
+            && edits.len() >= 512
+            && self.capture.live()
+            && matches!(frame, Frame::Resident(_))
+            && let Some(plan) = self.parallel(frame.branch(), edits)?
+        {
+            return Ok(plan);
         }
         self.rewrite_branch(&frame, edits, depth)
     }
@@ -367,6 +394,10 @@ impl Patch<'_> {
             {
                 return Ok(rewritten);
             }
+        } else if edits.len() <= 64
+            && let Some(rewritten) = self.try_batch(src.view().page, known_min, edits)?
+        {
+            return Ok(rewritten);
         }
         if let SourceLeaf::Resident(old_node, old_leaf) = src
             && let Some(rewritten) =
@@ -379,6 +410,46 @@ impl Patch<'_> {
 
     // Keep 4 KiB page temporaries out of the recursive traversal. Long
     // keys may recurse through more than twenty suffix trees.
+    #[inline(never)]
+    fn try_batch(
+        &mut self,
+        page: &Page,
+        known_min: Option<&Bytes>,
+        edits: &[Edit<'_>],
+    ) -> Result<Option<Rewritten>> {
+        if !edits.iter().all(|(k, v)| {
+            k.len() < SEGMENT && v.is_none_or(|val| k.len() + val.len() <= INLINE_LIMIT)
+        }) || !page.all_short_inline(SEGMENT)
+        {
+            return Ok(None);
+        }
+        let mut positions = [Err(0); 64];
+        let pos = &mut positions[..edits.len()];
+        let Some(next) = page.batch(edits.iter().map(|&(k, v)| (k, v.map(|v| v.as_ref()))), pos)
+        else {
+            return Ok(None);
+        };
+        charge(
+            &mut self.remaining,
+            size_of::<Leaf>() + size_of::<Node>() + 16,
+        )?;
+        for (&(k, _), &slot) in edits.iter().zip(pos.iter()) {
+            self.capture.inline(k, slot.ok().map(|i| page.value(i)));
+        }
+        let minimum = if let Some(min) = known_min
+            && next.compare(0, min).is_eq()
+        {
+            min.clone()
+        } else {
+            let (head, tail) = next.key_parts(0);
+            key_bytes(head, tail)
+        };
+        Ok(Some(Rewritten::One(Child {
+            minimum,
+            target: self.buffers.inline(next),
+        })))
+    }
+
     #[inline(never)]
     fn try_fast_inline(
         &mut self,
@@ -453,6 +524,12 @@ impl Patch<'_> {
             let (h, t) = new_page.key_parts(0);
             key_bytes(h, t)
         };
+        if pending.is_empty() && suffixes.is_empty() {
+            return Ok(Some(Rewritten::One(Child {
+                minimum,
+                target: self.buffers.inline(new_page),
+            })));
+        }
         let node = Node {
             height,
             kind: NodeKind::Leaf(Box::new(Leaf {
@@ -524,7 +601,7 @@ impl Patch<'_> {
                     out.push(view.existing(i)?);
                 }
             }
-            return leaves(out, &mut self.remaining).map(Some);
+            return leaves(out, &mut self.remaining, self.buffers).map(Some);
         };
         self.replace_suffix(old_node, old_leaf, known_min, s_idx, child)
             .map(Some)
@@ -671,7 +748,7 @@ impl Patch<'_> {
                 edits = &edits[1..];
             }
         }
-        leaves(out, &mut self.remaining)
+        leaves(out, &mut self.remaining, self.buffers)
     }
 }
 
@@ -820,7 +897,7 @@ fn parents(edges: Vec<Child>, remaining: &mut usize) -> Result<Rewritten> {
 }
 
 #[inline(never)]
-fn leaves(items: Vec<Item<'_>>, remaining: &mut usize) -> Result<Rewritten> {
+fn leaves(items: Vec<Item<'_>>, remaining: &mut usize, buffers: &mut Buffers) -> Result<Rewritten> {
     if items.is_empty() {
         return Ok(Rewritten::Empty);
     }
@@ -887,24 +964,28 @@ fn leaves(items: Vec<Item<'_>>, remaining: &mut usize) -> Result<Rewritten> {
             Page::pack_split(Kind::Leaf, &group)
         }
         .ok_or(Error::Corrupt("invalid prepared leaf"))?;
-        let node = Node {
-            height: suffixes
-                .iter()
-                .map(Link::height)
-                .max()
-                .unwrap_or_default()
-                .saturating_add(1),
-            kind: NodeKind::Leaf(Box::new(Leaf {
-                page,
-                pending: pending.into(),
-                suffixes: suffixes.into(),
-            })),
-            memory,
-            dirty,
+        let target = if pending.is_empty() && suffixes.is_empty() {
+            buffers.inline(page)
+        } else {
+            Link::Dirty(Arc::new(Node {
+                height: suffixes
+                    .iter()
+                    .map(Link::height)
+                    .max()
+                    .unwrap_or_default()
+                    .saturating_add(1),
+                kind: NodeKind::Leaf(Box::new(Leaf {
+                    page,
+                    pending: pending.into(),
+                    suffixes: suffixes.into(),
+                })),
+                memory,
+                dirty,
+            }))
         };
         let child = Child {
             minimum: key_bytes(items[start].key_head, items[start].key_tail),
-            target: Link::Dirty(Arc::new(node)),
+            target,
         };
         if first_child.is_none() && result.is_empty() {
             first_child = Some(child);

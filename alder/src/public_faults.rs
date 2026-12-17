@@ -893,6 +893,75 @@ fn ordinary_failures_tell_the_truth_about_the_commit() {
 
 /// The extended layout resets its tip to the end of its copy areas.
 #[test]
+fn a_small_hot_set_recycles_the_log_without_losing_its_prefix() -> Result<()> {
+    for layout in [Compact, Extended] {
+        let options = sized(layout);
+        let (image, _) = base(&options);
+        let dev = FaultDevice::new(image);
+        let db = start(&dev, &options)?;
+        let rows = db.store("rows")?;
+        let journal = db.store("journal")?;
+        let reader = db.read()?;
+        let mut found = false;
+        for i in 0..256u32 {
+            let before = db.stats();
+            let first = dev.position();
+            let mut w = db.write()?;
+            w.put(&rows, b"n", i.to_le_bytes())?;
+            w.append(&journal, i.to_le_bytes())?;
+            let receipt = w.commit()?;
+            let after = db.stats();
+            if after.checkpoint_sequence == before.checkpoint_sequence {
+                continue;
+            }
+            found = true;
+            assert!(before.log_used >= 64 * PAGE);
+            assert!(before.log_file_bytes < options.log_file_bytes);
+            assert_eq!(before.log_file_bytes, after.log_file_bytes);
+            assert_eq!(after.checkpoint_sequence, Some(before.sequence));
+            assert_eq!(after.log_used, PAGE);
+            assert_eq!(reader.get(&rows, b"n")?, None);
+            let trace = dev.trace();
+            for cut in first..=trace.len() {
+                for survivors in [
+                    Survivors::Nothing,
+                    Survivors::Everything,
+                    Survivors::Sectors(413),
+                    Survivors::Torn(23),
+                ] {
+                    let point = CrashPoint {
+                        cut,
+                        interruption: Interruption::Power(survivors),
+                    };
+                    let recovered = start(&FaultDevice::new(trace.replay(point)), &options)?;
+                    let r = recovered.read_durable()?;
+                    assert!((before.sequence..=receipt.sequence()).contains(&r.sequence()));
+                    if cut == trace.len() {
+                        assert_eq!(r.sequence(), receipt.sequence());
+                    }
+                    let value = (r.sequence() - 2) as u32;
+                    assert_eq!(
+                        r.get(&r.store("rows")?, b"n")?.unwrap(),
+                        value.to_le_bytes()
+                    );
+                    let journal = r.store("journal")?;
+                    let events = r.scan(&journal, Scan::all())?;
+                    assert_eq!(events.len(), value as usize + 1);
+                    for (n, (k, v)) in events.iter().enumerate() {
+                        assert_eq!(*k, stamp(n as u64 + 2, 0));
+                        assert_eq!(*v, (n as u32).to_le_bytes());
+                    }
+                    recovered.verify()?;
+                }
+            }
+            break;
+        }
+        assert!(found, "no early checkpoint in {layout:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn failures_inside_an_automatic_checkpoint_never_publish_the_waiting_commit() {
     for layout in [Compact, Extended] {
         automatic_checkpoint_failures(&tight(layout));

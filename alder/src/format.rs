@@ -6,6 +6,8 @@ use std::sync::Arc;
 pub(crate) type Id = [u8; 16];
 pub(crate) type Bytes = Arc<[u8]>;
 pub(crate) type Changes = BTreeMap<Bytes, Option<Bytes>>;
+/// Previous values in the same strict order as the distinct edit keys.
+pub(crate) type Originals = Vec<(Bytes, Option<Bytes>)>;
 pub(crate) const INTERNAL_KEY: usize = 16 * 1024 + 16;
 pub(crate) const MAX_VALUE: usize = 16 << 20;
 pub(crate) const MAX_GROUP: usize = 64 << 20;

@@ -106,16 +106,25 @@ impl Scan {
                 return Err(Error::Limit("key size"));
             }
         }
-        let add = |s: Bytes| Arc::from([store, &s].concat());
-        let outer = Interval::prefix(store);
+        let add = |s: &[u8]| {
+            let mut buf = [0; 128];
+            if let Some(k) = buf.get_mut(..store.len() + s.len()) {
+                k[..store.len()].copy_from_slice(store);
+                k[store.len()..].copy_from_slice(s);
+                Arc::from(&*k)
+            } else {
+                Arc::from([store, s].concat())
+            }
+        };
+        let (low, high) = self.bounds();
         Ok(Interval {
-            low: match &self.interval.low {
-                Bound::Unbounded => outer.low,
-                b => b.clone().map(add),
+            low: match low {
+                Bound::Unbounded => Bound::Included(Arc::from(store)),
+                b => b.map(add),
             },
-            high: match &self.interval.high {
-                Bound::Unbounded => outer.high,
-                b => b.clone().map(add),
+            high: match high {
+                Bound::Unbounded => Interval::prefix_end(store),
+                b => b.map(add),
             },
         })
     }
@@ -137,16 +146,20 @@ impl Default for Interval {
 }
 
 impl Interval {
-    pub(crate) fn prefix(prefix: &[u8]) -> Self {
+    fn prefix_end(prefix: &[u8]) -> Bound<Bytes> {
         let mut high = Bound::Unbounded;
         if let Some(i) = prefix.iter().rposition(|&c| c != 255) {
             let mut end = prefix[..=i].to_vec();
             end[i] += 1;
             high = Bound::Excluded(end.into());
         }
+        high
+    }
+
+    pub(crate) fn prefix(prefix: &[u8]) -> Self {
         Self {
             low: Bound::Included(Arc::from(prefix)),
-            high,
+            high: Self::prefix_end(prefix),
         }
     }
 
