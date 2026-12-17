@@ -144,7 +144,7 @@ Choose the log limit for the busiest period you expect. A dense tree can
 hold more changes in dirty memory between checkpoints, letting the log
 grow further. A smaller limit can save space, but filling the log more
 often can make writers wait for checkpoints. Compare `log_used`,
-`log_file_bytes` and `live_pages` in `db.stats()` during a sustained load.
+`log_file_bytes`, and `live_pages` in `db.stats()` during a sustained load.
 Test the slowest requests as well as the average rate. Leave
 room for the largest individual transaction, the headers, and any log space
 you reserve for administrative work.

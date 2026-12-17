@@ -17,6 +17,18 @@ const BITS: u64 = WORDS as u64 * 64;
 const START: u64 = DATA_START / BLOCK;
 const RUN_PAGES: usize = 16;
 
+fn write_buffer(pages: u64) -> Vec<u8> {
+    // On Linux a 64 KiB write can populate the file cache with large
+    // folios. Later scattered 4 KiB updates can then dirty much more
+    // than one block. For 1–16 MiB checkpoints the smaller writes won
+    // back much of that traffic. Keep batching for bulk transfers.
+    if pages < RUN_PAGES as u64 || cfg!(target_os = "linux") && (256..=4096).contains(&pages) {
+        Vec::new()
+    } else {
+        Vec::with_capacity(RUN_PAGES * BLOCK_SIZE)
+    }
+}
+
 pub(super) enum Seal<'a> {
     /// Both anchors will switch to a new log chain.
     Checkpoint(&'a Pager),
@@ -194,11 +206,7 @@ impl Arena {
             protected,
             seed,
             start: 0,
-            run: Vec::with_capacity(if tree.dirty_count() >= RUN_PAGES as u64 {
-                RUN_PAGES * BLOCK_SIZE
-            } else {
-                0
-            }),
+            run: write_buffer(tree.dirty_count()),
         };
         // Private changes install a complete root without a redo frame.
         // Only replay has later frames admitted against the exact splits.

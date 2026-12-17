@@ -6,6 +6,42 @@ fn rows() -> Changes {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn individual_block_writes_and_a_partial_last_block_recover_the_same_rows() -> Result<()> {
+    let rows = Changes::from([(key(8), Some(vec![17; 256 * 4072].into()))]);
+    for cut in [false, true] {
+        let mut t = open(empty())?;
+        t.append(&rows, 1, true)?;
+        let pages = t.tree.dirty_count() as usize;
+        let start = t.dev.calls().len();
+        if cut {
+            t.dev.inject(
+                Fault::on(Call::Write)
+                    .file(Data)
+                    .after(pages - 1)
+                    .partial(2017),
+            );
+            assert!(matches!(t.seal(), Err(Error::Io(_))));
+        } else {
+            t.seal()?;
+        }
+        let writes = t.dev.calls()[start..]
+            .iter()
+            .filter(|&&call| call == (Call::Write, Data))
+            .count();
+        assert_eq!(writes, pages + if cut { 0 } else { 2 });
+        let db = open(t.dev.image().after_power_loss(Survivors::Torn(27)))?;
+        assert_eq!(db.disk.seq(), 1);
+        db.disk.verify()?;
+        assert_eq!(
+            db.tree.get(&db.pager, &key(8))?.as_deref(),
+            rows[&key(8)].as_deref()
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn only_a_reset_can_change_the_reserved_shape() -> Result<()> {
     let mut t = open(empty())?;
