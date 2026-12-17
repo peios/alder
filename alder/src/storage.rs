@@ -485,6 +485,16 @@ impl Storage {
         if bytes > self.limits.log - self.layout().start() {
             return Err(Error::Limit("frame exceeds log capacity"));
         }
+        // A full log requires a new root and a fresh chain. Do not read
+        // cold paths, collect old values or encode a frame against a root
+        // we already know the caller will have to replace.
+        let end = self.log.tip.offset + bytes;
+        if end > self.limits.log {
+            return Err(Error::Pressure(crate::Pressure::LogFile {
+                required: end,
+                limit: self.limits.log,
+            }));
+        }
         // One plan, from the exact current physical root, in exactly the
         // grouping the replay engine will see. Never accept a caller's plan.
         let frame = log::Encoded::start(pager, changes, self.log.tip, last, bytes);

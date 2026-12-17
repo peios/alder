@@ -91,6 +91,46 @@ impl Trial {
 }
 
 #[test]
+fn a_full_log_rejects_before_reading_the_old_value() -> Result<()> {
+    for layout in [LogLayout::Compact, LogLayout::Extended] {
+        let limits = Limits {
+            layout: Some(layout),
+            log: layout.start() + 2 * BLOCK,
+            ..LIMITS
+        };
+        let dev = FaultDevice::new(Image::empty());
+        Storage::create(Arc::new(dev.clone()), limits)?;
+        let mut t = start(dev, limits)?;
+        t.append(&batch(1), 1, true)?;
+        t.seal()?;
+        // Fill the log but leave the first value's overflow chain on disk.
+        let other = Changes::from([(key(4), Some(vec![4; 4500].into()))]);
+        t.append(&other, 2, true)?;
+        assert_eq!(t.disk.log.tip.offset, limits.log);
+        let calls = t.dev.calls().len();
+        assert!(matches!(
+            t.append(&batch(3), 3, true),
+            Err(Error::Pressure(crate::Pressure::LogFile { required, limit }))
+                if limit == limits.log && required == limit + 2 * BLOCK
+        ));
+        assert_eq!(t.dev.calls().len(), calls);
+        assert_eq!(t.disk.seq(), 2);
+        t.seal()?;
+        t.append(&batch(3), 3, true)?;
+        let db = start(
+            FaultDevice::new(t.dev.image().after_power_loss(Survivors::Nothing)),
+            limits,
+        )?;
+        db.check(3);
+        assert_eq!(
+            db.tree.get(&db.pager, &key(4))?.as_deref(),
+            other[&key(4)].as_deref()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn interrupted_checkpoint_runs_never_publish_partial_pages() -> Result<()> {
     let value: Bytes = vec![0x86; 39 * 4072].into();
     let changes = Changes::from([(key(1), Some(value.clone()))]);
