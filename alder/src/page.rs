@@ -483,7 +483,7 @@ impl View {
     }
 
     /// Bytes used by the header, slots, prefix and records.
-    fn used(&self) -> usize {
+    pub(crate) fn used(&self) -> usize {
         match self.len() {
             0 => HEADER,
             n => self.val_end(n - 1),

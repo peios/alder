@@ -818,10 +818,20 @@ fn key_bytes(head: &[u8], tail: &[u8]) -> Bytes {
     Arc::from(buf)
 }
 
-// Test logical size using the exact same compression rule as the encoder.
-// The longest fitting prefix is monotone in the number of ordered entries.
-// Leave room for future inserts on nonterminal pages.
+// Leave room for future inserts on nonterminal pages. This split rule is
+// part of replay. A completed checkpoint may pack leaves more densely.
 fn group_len(entries: &[SplitEntry<'_>]) -> usize {
+    let n = fitting_prefix(entries);
+    if n == entries.len() {
+        n
+    } else {
+        (n * 4 / 5).max(2).min(n)
+    }
+}
+
+// Each entry must fit on its own. The size of a sorted prefix is
+// monotone, including when its shared key prefix gets shorter.
+pub(super) fn fitting_prefix(entries: &[SplitEntry<'_>]) -> usize {
     if Page::fits_split(entries) {
         return entries.len();
     }
@@ -835,7 +845,7 @@ fn group_len(entries: &[SplitEntry<'_>]) -> usize {
             hi = mid
         }
     }
-    (lo * 4 / 5).max(2).min(lo)
+    lo
 }
 
 fn charge(remaining: &mut usize, n: usize) -> Result<()> {

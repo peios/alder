@@ -376,6 +376,7 @@ impl Database {
     }
 
     /// Flush the log, seal dirty pages and make superseded blocks reusable.
+    /// Adjacent dirty leaves may share fewer pages after the checkpoint.
     /// An ordinary durable commit does not need this extra work.
     pub fn checkpoint(&self) -> Result<()> {
         let db = &self.inner;

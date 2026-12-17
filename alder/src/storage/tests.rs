@@ -6,6 +6,7 @@ use crate::format::Bytes;
 mod campaign;
 mod extended;
 mod index;
+mod packing;
 #[cfg(target_os = "linux")]
 mod restore;
 mod trim;

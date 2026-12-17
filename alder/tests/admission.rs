@@ -168,7 +168,9 @@ fn a_late_space_refusal_preserves_the_private_tree() {
     let db = options.create(&path).unwrap();
     let store = db.create_store("data").unwrap();
     let mut tx = db.maintenance(MaintenanceOptions::default()).unwrap();
-    for i in 0..12u32 {
+    // Thirteen rows still require a fourth leaf even if staging packs
+    // four values per page. Staging fits, the final path reserve does not.
+    for i in 0..13u32 {
         tx.put(&store, i.to_be_bytes(), [1; 900]).unwrap();
     }
     tx.stage().unwrap();

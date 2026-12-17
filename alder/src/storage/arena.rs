@@ -17,6 +17,15 @@ const BITS: u64 = WORDS as u64 * 64;
 const START: u64 = DATA_START / BLOCK;
 const RUN_PAGES: usize = 16;
 
+pub(super) enum Seal<'a> {
+    /// Both anchors will switch to a new log chain.
+    Checkpoint(&'a Pager),
+    /// Keep the exact shape used for admission.
+    Replay,
+    /// No allocation may overlap the original tree.
+    Private(&'a Arena),
+}
+
 #[derive(Default, Clone)]
 pub(super) struct Arena {
     map: BTreeMap<u64, Box<[u64; WORDS]>>,
@@ -166,30 +175,18 @@ impl Arena {
         device: &dyn Device,
         slots: u64,
         tree: &Tree,
-        seed: Option<&Pager>,
-    ) -> Result<Option<Block>> {
-        self.seal_except(
-            device,
-            slots,
-            tree,
-            None,
-            // Never stream a bulk checkpoint through a smaller cache.
-            seed.filter(|p| tree.dirty_count() <= p.frames() as u64),
-        )
-    }
-
-    pub(super) fn seal_except(
-        &mut self,
-        device: &dyn Device,
-        slots: u64,
-        tree: &Tree,
-        protected: Option<&Self>,
-        seed: Option<&Pager>,
+        mode: Seal<'_>,
     ) -> Result<Option<Block>> {
         let expected = self.live + tree.dirty_count();
         if expected > slots {
             return Err(Error::Corrupt("insufficient checkpoint space"));
         }
+        // Never stream a bulk checkpoint through a smaller cache.
+        let (protected, seed) = match mode {
+            Seal::Checkpoint(p) => (None, (tree.dirty_count() <= p.frames() as u64).then_some(p)),
+            Seal::Private(arena) => (Some(arena), None),
+            Seal::Replay => (None, None),
+        };
         let mut writer = Writer {
             arena: self,
             device,
@@ -203,9 +200,15 @@ impl Arena {
                 0
             }),
         };
-        let root = tree.seal(&mut writer)?;
+        // Private changes install a complete root without a redo frame.
+        // Only replay has later frames admitted against the exact splits.
+        let (root, saved) = if !matches!(mode, Seal::Replay) {
+            tree.seal_packed(&mut writer)?
+        } else {
+            (tree.seal(&mut writer)?, 0)
+        };
         writer.write_run()?;
-        if self.live != expected {
+        if self.live + saved != expected {
             return Err(Error::Corrupt("incorrect dirty page count"));
         }
         Ok(root)

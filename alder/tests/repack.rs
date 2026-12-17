@@ -23,8 +23,8 @@ struct Fixture {
 }
 
 /// Random-order inserts in one store, wide keys and overflow values in
-/// another, and a journal. Then delete 96% of the data rows.
-fn sparse(path: &std::path::Path) -> Fixture {
+/// another, and a journal.
+fn populated(path: &std::path::Path) -> Fixture {
     let db = Database::create(path).unwrap();
     let mut tx = db.write().unwrap();
     let data = tx.create_store("data").unwrap();
@@ -41,19 +41,65 @@ fn sparse(path: &std::path::Path) -> Fixture {
         tx.append(&feed, format!("event {batch}")).unwrap();
         tx.commit().unwrap();
     }
-    for batch in 0..ROWS / 1000 {
-        let mut tx = db.write().unwrap();
-        for i in (batch * 1000..(batch + 1) * 1000).filter(|i| i % 25 != 0) {
-            tx.remove(&data, key(i)).unwrap();
-        }
-        tx.commit().unwrap();
-    }
-    db.checkpoint().unwrap();
     Fixture {
         db,
         data,
         wide,
         feed,
+    }
+}
+
+// Remove 96% in scattered batches. Each batch leaves clean neighbours,
+// so packing only the dirty leaves cannot reclaim most of these holes.
+fn sparse(path: &std::path::Path) -> Fixture {
+    let f = populated(path);
+    let mut m = f.db.maintenance(Default::default()).unwrap();
+    for i in (0..ROWS).filter(|i| i % 25 != 0) {
+        m.remove(&f.data, key(i)).unwrap();
+        if i % 256 == 255 {
+            m.stage().unwrap();
+        }
+    }
+    m.try_publish().unwrap();
+    f
+}
+
+#[test]
+fn checkpoint_packs_dirty_neighbours_without_expiring_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let f = populated(&path);
+    let held = f.db.read().unwrap();
+    let initial = contents(&held, &f);
+    for batch in 0..ROWS / 1000 {
+        let mut tx = f.db.write().unwrap();
+        for i in (batch * 1000..(batch + 1) * 1000).filter(|i| i % 25 != 0) {
+            tx.remove(&f.data, key(i)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let expected = contents(&f.db.read().unwrap(), &f);
+    assert_eq!(expected[0].len(), (ROWS / 25) as usize);
+    let before = f.db.stats();
+    f.db.checkpoint().unwrap();
+    let after = f.db.stats();
+    assert!(after.live_pages * 2 < before.live_pages);
+    assert_eq!(after.sequence, before.sequence);
+    assert_eq!(before.page_reads, after.page_reads);
+    f.db.trim(0).unwrap();
+    f.db.verify().unwrap();
+    assert_eq!(contents(&held, &f), initial);
+    assert_eq!(contents(&f.db.read().unwrap(), &f), expected);
+    drop(held);
+    drop(f);
+    let db = Database::open(&path).unwrap();
+    db.verify().unwrap();
+    let view = db.read_durable().unwrap();
+    for (i, name) in ["data", "wide", "feed"].iter().enumerate() {
+        assert_eq!(
+            view.scan(&view.store(name).unwrap(), Scan::all()).unwrap(),
+            expected[i]
+        );
     }
 }
 

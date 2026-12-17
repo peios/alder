@@ -140,9 +140,12 @@ one more 4 KiB block in each file. Alder reuses space within files. A
 checkpoint doesn't shrink them. You can't lower a file limit below the
 existing length when reopening.
 
-Choose the log limit for the busiest period you expect. A smaller limit
-can save space, but filling the log more often can make writers wait for
-checkpoints. Test the slowest requests as well as the average rate. Leave
+Choose the log limit for the busiest period you expect. A dense tree can
+hold more changes in dirty memory between checkpoints, letting the log
+grow further. A smaller limit can save space, but filling the log more
+often can make writers wait for checkpoints. Compare `log_used`,
+`log_file_bytes` and `live_pages` in `db.stats()` during a sustained load.
+Test the slowest requests as well as the average rate. Leave
 room for the largest individual transaction, the headers, and any log space
 you reserve for administrative work.
 

@@ -9,9 +9,22 @@ use crate::{Error, Result};
 
 impl Tree {
     pub(crate) fn seal(&self, sink: &mut impl Sink) -> Result<Option<Block>> {
+        self.emit(sink, None)
+    }
+
+    /// Only when starting a new redo chain or staging a private tree.
+    /// Replaying another frame against different splits can exceed the
+    /// reservation made when that frame was admitted.
+    pub(crate) fn seal_packed(&self, sink: &mut impl Sink) -> Result<(Option<Block>, u64)> {
+        let mut saved = 0;
+        let root = self.emit(sink, Some(&mut saved))?;
+        Ok((root, saved))
+    }
+
+    fn emit(&self, sink: &mut impl Sink, packed: Option<&mut u64>) -> Result<Option<Block>> {
         self.root
             .as_ref()
-            .map(|root| root.seal(sink, 0))
+            .map(|root| root.seal(sink, 0, packed))
             .transpose()
     }
 
@@ -36,7 +49,12 @@ impl Tree {
 }
 
 impl Link {
-    fn seal(&self, sink: &mut impl Sink, depth: usize) -> Result<Block> {
+    fn seal(
+        &self,
+        sink: &mut impl Sink,
+        depth: usize,
+        mut packed: Option<&mut u64>,
+    ) -> Result<Block> {
         if depth >= MAX_DEPTH {
             return Err(Error::Limit("tree depth"));
         }
@@ -49,14 +67,107 @@ impl Link {
         match &node.kind {
             NodeKind::Leaf(leaf) => leaf.seal(sink, depth, node.height),
             NodeKind::Branch(edges) => {
+                // Each eligible leaf contributes exactly one dirty block.
+                // Reject lightly touched branches before allocating scratch.
+                if node.height == 2
+                    && node.dirty == 1 + edges.len() as u64
+                    && let Some(saved) = packed.as_deref_mut()
+                    && let Some(at) = pack_leaves(sink, edges, saved)?
+                {
+                    return Ok(at);
+                }
                 let mut addresses = Vec::with_capacity(edges.len());
                 for edge in edges.iter() {
-                    addresses.push(edge.target.seal(sink, depth + 1)?.encode());
+                    addresses.push(
+                        edge.target
+                            .seal(sink, depth + 1, packed.as_deref_mut())?
+                            .encode(),
+                    );
                 }
                 emit_branch(sink, edges, &addresses, node.height)
             }
         }
     }
+}
+
+// Repartition a single branch only when all its leaves are already being
+// rewritten. Never read a clean page or move the minimum under its parent.
+// Bound scratch for tiny records and skip branches with little free space.
+#[inline(never)]
+fn pack_leaves(sink: &mut impl Sink, edges: &Branch, saved: &mut u64) -> Result<Option<Block>> {
+    if edges.len() < 4 {
+        return Ok(None);
+    }
+    let mut pages = Vec::with_capacity(edges.len());
+    let mut rows = 0;
+    let mut used = 0;
+    for edge in edges.iter() {
+        let Link::Dirty(node) = &edge.target else {
+            return Ok(None);
+        };
+        let NodeKind::Leaf(leaf) = &node.kind else {
+            return Ok(None);
+        };
+        if !leaf.pending.is_empty() || !leaf.suffixes.is_empty() {
+            return Ok(None);
+        }
+        rows += leaf.page.len();
+        if rows > 1024 {
+            return Ok(None);
+        }
+        used += leaf.page.used();
+        pages.push(&leaf.page);
+    }
+    if used > pages.len() * 7 * crate::format::BLOCK_SIZE / 8 {
+        return Ok(None);
+    }
+    let mut entries = Vec::with_capacity(rows);
+    for page in pages {
+        for i in 0..page.len() {
+            let (key_head, key_tail) = page.key_parts(i);
+            entries.push(SplitEntry {
+                key_head,
+                key_tail,
+                value: page.value(i),
+                overflow: page.overflow(i),
+            });
+        }
+    }
+    let mut groups = Vec::new();
+    let mut parent = Vec::new();
+    let mut rest = entries.as_slice();
+    while let Some(first) = rest.first() {
+        let n = super::edit::fitting_prefix(rest);
+        // On pages with at least six rows, leave space for one more
+        // typical insert. Filling every page makes random additions split
+        // most of the new tree. Keep the final page together if it fits.
+        let n = if n >= 6 && n < rest.len() { n - 1 } else { n };
+        let (group, tail) = rest.split_at(n);
+        groups.push(group);
+        if groups.len() >= edges.len() {
+            return Ok(None);
+        }
+        parent.push(SplitEntry {
+            value: &[0; Block::WIDTH],
+            overflow: false,
+            ..*first
+        });
+        rest = tail;
+    }
+    // New separator keys can be longer. Check every boundary before the
+    // first write so a failed attempt can fall back without wasting slots.
+    if !Page::fits_split(&parent) {
+        return Ok(None);
+    }
+    let mut pointers = Vec::with_capacity(groups.len());
+    for group in groups {
+        pointers.push(put_page(sink, Kind::Leaf, group, 1)?.encode());
+    }
+    for (entry, ptr) in parent.iter_mut().zip(&pointers) {
+        entry.value = ptr;
+    }
+    *saved += (edges.len() - parent.len()) as u64;
+    put_page(sink, Kind::Branch, &parent, 2).map(Some)
 }
 
 #[inline(never)]
@@ -98,7 +209,7 @@ impl Leaf {
         }
         let mut children = Vec::with_capacity(self.suffixes.len());
         for child in &self.suffixes {
-            children.push(child.seal(sink, depth + 1)?.encode());
+            children.push(child.seal(sink, depth + 1, None)?.encode());
         }
         let mut values = Vec::with_capacity(self.pending.len());
         for v in &self.pending {

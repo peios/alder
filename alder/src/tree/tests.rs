@@ -62,12 +62,18 @@ impl Trial {
     }
 
     fn seal(&mut self) {
+        self.emit(false);
+    }
+
+    fn emit(&mut self, pack: bool) -> u64 {
         let before = self.at;
-        let root = self
-            .tree
-            .seal(&mut Writer(&mut self.at, &self.device))
-            .unwrap();
-        assert_eq!(self.tree.dirty_count(), self.at - before);
+        let sink = &mut Writer(&mut self.at, &self.device);
+        let (root, saved) = if pack {
+            self.tree.seal_packed(sink).unwrap()
+        } else {
+            (self.tree.seal(sink).unwrap(), 0)
+        };
+        assert_eq!(self.tree.dirty_count(), self.at - before + saved);
         self.live.extend(before..self.at);
         self.tree = Tree::from_disk(root);
         self.pager.resize(0);
@@ -81,6 +87,7 @@ impl Trial {
             .unwrap();
         assert_eq!(all, self.live);
         assert_eq!(self.tree.memory(), 0);
+        saved
     }
 
     fn compare(&self, r: &Interval) {
@@ -138,6 +145,70 @@ impl Trial {
             );
         }
     }
+}
+
+#[test]
+fn longer_separators_cannot_overflow_a_packed_parent() {
+    // The old separators all start an even row. Taking three rows
+    // per leaf would promote odd keys, which can be much longer.
+    for long in [true, false] {
+        let mut db = Trial::new();
+        db.change(
+            (0..72u8)
+                .map(|i| {
+                    let mut k = vec![i; 16];
+                    if i % 2 == 1 && long {
+                        k.resize(690, i);
+                    }
+                    let value = vec![i; if long { 870 } else { 1040 }];
+                    (k.into(), Some(value.into()))
+                })
+                .collect(),
+        );
+        assert_eq!(db.tree.height(), 2);
+        let saved = db.emit(true);
+        assert_eq!(saved == 0, long);
+        db.compare(&Interval::default());
+    }
+}
+
+#[test]
+fn packed_leaf_ranges_survive_overwrites_reloads_and_blob_retirement() {
+    let mut db = Trial::new();
+    let mut seed = 17;
+    let mut saved = 0;
+    for round in 0..14 {
+        let mut edits = Changes::new();
+        for i in 0..2000u32 {
+            let k: Bytes = i.to_be_bytes().into();
+            let dice = roll(&mut seed);
+            if round > 0 && dice % 7 == 2 {
+                continue;
+            }
+            let len = match (round, dice % 500) {
+                (0, _) => 522,
+                (_, 0) => 7000,
+                (_, 1..=41) => {
+                    edits.insert(k, None);
+                    continue;
+                }
+                _ => (dice % 950) as usize,
+            };
+            edits.insert(k, Some(vec![round; len].into()));
+        }
+        db.change(edits);
+        saved += db.emit(true);
+        db.compare(&Interval::default());
+    }
+    assert!(saved > 60);
+    db.change(
+        db.oracle
+            .keys()
+            .map(|k| (k.as_slice().into(), None))
+            .collect(),
+    );
+    db.emit(true);
+    assert!(db.live.is_empty());
 }
 
 #[test]

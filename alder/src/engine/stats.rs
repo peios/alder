@@ -167,7 +167,8 @@ pub struct Stats {
     pub staging_bytes: usize,
     /// Estimated current resident tree size excluding clean cache.
     pub dirty_bytes: usize,
-    /// Number of blocks needed to seal the current tree, including already-clean pages.
+    /// Blocks in the current tree, including clean pages. A checkpoint
+    /// can combine neighbouring dirty leaves and reduce this count.
     pub live_pages: u64,
     /// Approximate slot bitmap and retirement memory.
     pub allocator_bytes: usize,

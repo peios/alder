@@ -177,14 +177,19 @@ impl Storage {
         // Up to here any budget rejection leaves the private view unchanged.
         // A failed emission invalidates the private allocation map and stops
         // the instance. No durable publication has yet been attempted.
-        let base = Some(frozen.unwrap_or(&self.arena));
+        let base = frozen.unwrap_or(&self.arena);
         work.root = work
             .arena
-            .seal_except(d, self.log.slots(), &plan.tree, base, None)
+            .seal(
+                d,
+                self.log.slots(),
+                &plan.tree,
+                super::arena::Seal::Private(base),
+            )
             .inspect_err(|_| self.stopped = true)?;
         work.removed += work
             .arena
-            .release_except(&plan.retired, base)
+            .release_except(&plan.retired, Some(base))
             .inspect_err(|_| self.stopped = true)?;
         Ok(())
     }

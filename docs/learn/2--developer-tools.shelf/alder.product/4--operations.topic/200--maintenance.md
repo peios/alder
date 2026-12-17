@@ -86,17 +86,24 @@ Verified the original database and an independent backup
 
 ## Reclaim space after scattered deletions
 
-Deleting most rows from a page can leave that page in use. If scans stay
-expensive after a large deletion, compare `db.stats().live_pages` before and
-after removing the rows. Use `db.repack(limits)` to stage a dense copy in the
-same database. Allow scratch space for the entire replacement tree. Every
-row, including catalog entries, counts against the edit limit. The copy needs
-one reader slot and must finish within its view lifetime.
+Deleting most rows from a page can leave that page in use. At a checkpoint
+or during maintenance, Alder can fit neighbouring rows onto fewer pages
+when it is already rewriting all the leaves under their parent. It leaves
+clean neighbours alone.
+
+After a large deletion, run `db.checkpoint()` and check
+`db.stats().live_pages`. If the tree still has many sparsely populated
+pages, use `db.repack(limits)` to stage a dense copy in the same database.
+Allow scratch space for the entire replacement tree. Every row, including
+catalog entries, counts against the edit limit. The copy needs one reader
+slot and must finish within its view lifetime.
 
 Call `try_publish()` on the returned transaction to install it. The switch
 advances the sequence and frees old pages for reuse. The database keeps its
 identity, store handles, and journal keys. Repacking adds no journal entry of
-its own. The files can grow during the copy. After publication, you can
+its own. The original pages stay protected during the copy. The replacement
+can occupy higher blocks and leave a larger file even if it uses fewer pages.
+After publication, you can
 [trim unused space](~alder/operations/memory#returning-space-to-the-filesystem)
 at the ends of the files. To make a smaller independent database, use a
 [backup](~alder/operations/backups).

@@ -569,7 +569,6 @@ impl Storage {
     }
 
     fn seal(&mut self, tree: &Tree, reset: bool, seed: Option<&Pager>) -> Result<Tree> {
-        let live = self.anchor.live - self.retired.len() as u64 + tree.dirty_count();
         let tip = if reset {
             Tip {
                 seq: self.seq(),
@@ -586,7 +585,15 @@ impl Storage {
             .checked_add(1)
             .ok_or(Error::Limit("checkpoint generations exhausted"))?;
         let d = self.device.as_ref();
-        let root = self.arena.seal(d, self.log.slots(), tree, seed)?;
+        let mode = match seed {
+            Some(pager) if reset => arena::Seal::Checkpoint(pager),
+            _ => arena::Seal::Replay,
+        };
+        let root = self.arena.seal(d, self.log.slots(), tree, mode)?;
+        // All allocations are complete. Both old anchors stay protected
+        // on disk until the switch. A failed switch stops the publisher.
+        self.arena.release(&self.retired)?;
+        let live = self.arena.live;
         let mut next = Anchor {
             db: self.anchor.db,
             generation,
@@ -594,10 +601,6 @@ impl Storage {
             live,
             root,
         };
-        // All allocations are complete. Retirements remain protected on
-        // disk until both anchors stick. Any failure stops this publisher,
-        // so no allocator can consume a released slot in the meantime.
-        self.arena.release(&self.retired)?;
         let index = if reset {
             arena::index::Index::prepare(self.limits.checks, &self.log, &mut next, &self.arena)?
         } else {
