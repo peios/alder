@@ -223,6 +223,11 @@ struct Run {
     id: DatabaseId,
     /// Expected contents at each sequence that may be recovered.
     states: BTreeMap<u64, State>,
+    // Until open returns, interruption of a witness repair can complete a
+    // previously torn commit. Keep those original contents separate because
+    // a later writer can reuse the same sequence for different contents.
+    opened: usize,
+    prior_tail: BTreeMap<u64, State>,
     last: u64,
     durable: Vec<(usize, u64)>,
     /// Must survive a process crash. Excludes volatile commits until something stronger follows.
@@ -259,6 +264,8 @@ impl Run {
             db,
             options: options.clone(),
             states: BTreeMap::from([(1, state.clone())]),
+            opened: 0,
+            prior_tail: BTreeMap::new(),
             last: 1,
             durable: vec![(0, 1)],
             accepted: vec![(0, 1)],
@@ -448,6 +455,15 @@ impl Run {
             _ => latest(&self.accepted, point.cut).unwrap(),
         };
         let high = latest(&self.begun, point.cut).unwrap();
+        let mut possible: BTreeMap<_, _> = self
+            .states
+            .range(..=high)
+            .map(|(n, state)| (*n, state.clone()))
+            .collect();
+        if point.cut < self.opened {
+            possible.extend(self.prior_tail.clone());
+        }
+        let high = *possible.last_key_value().unwrap().0;
         assert!(
             (low..=high).contains(&sequence),
             "{point:?}: recovered {sequence}, wanted {low}..={high}"
@@ -456,7 +472,7 @@ impl Run {
 
         let view = db.read_durable().unwrap();
         let state = capture(&view).unwrap_or_else(|e| panic!("{point:?}: {e}"));
-        assert_eq!(state, self.states[&sequence], "{point:?}: at {sequence}");
+        assert_eq!(state, possible[&sequence], "{point:?}: at {sequence}");
         assert_eq!(view.durable_position().unwrap().sequence(), sequence);
         let journal = view.store("journal").unwrap();
         let exported = self.exported.iter().filter(|(at, _)| *at <= point.cut);
@@ -479,11 +495,9 @@ impl Run {
             device,
             db,
             options: self.options.clone(),
-            states: self
-                .states
-                .range(..=sequence)
-                .map(|(n, state)| (*n, state.clone()))
-                .collect(),
+            prior_tail: possible.split_off(&(sequence + 1)),
+            opened,
+            states: possible,
             last: sequence,
             durable: vec![(0, durable), (opened, sequence)],
             accepted: vec![(0, sequence)],
@@ -727,6 +741,59 @@ fn fail_each_call(options: &Options, ops: &[Op]) -> Outcomes {
     seen
 }
 
+// Reduced from endurance seed 4162375. The new inline witness has a zero
+// sector where the losing slot previously held data. A second power loss
+// during repair can supply those zeros and complete the interrupted commit.
+#[test]
+fn interrupted_open_can_complete_an_unacknowledged_commit() {
+    for layout in [Compact, Extended] {
+        let mut run = Run::new(&sized(layout));
+        run.apply(Op::Put(2)).unwrap();
+        run.apply(Op::Commit(1, Process)).unwrap();
+        run.apply(Op::Sync).unwrap();
+        let old = witnesses(&run.device);
+        run.apply(Op::Commit(2, Durable)).unwrap();
+        let new = witnesses(&run.device);
+        let slot = usize::from(new[0] == old[0]);
+        let offset = slot as u64 * PAGE;
+        let point = CrashPoint {
+            cut: run.device.position() - 1,
+            interruption: Interruption::Power(Survivors::Nothing),
+        };
+        // Take only the new witness, except for sector 2. Lose the primary.
+        let mut first = run.device.trace().replay(point);
+        assert_ne!(old[slot][1024..1536], new[slot][1024..1536]);
+        first.overwrite(Log, offset, &new[slot]);
+        first.overwrite(Log, offset + 1024, &old[slot][1024..1536]);
+        let mut next = run.recover(point, first);
+        assert_eq!(next.last, run.last - 1);
+        let mut completed = false;
+        let mut reused = false;
+        let plan = Plan {
+            samples: 32,
+            ..Plan::default()
+        };
+        // Reuse the same sequence. Before open returns only the original
+        // contents are possible. After it returns only this new write is.
+        next.apply(Op::Commit(5, Durable)).unwrap();
+        assert_ne!(next.state(), run.state());
+        next.sweep(plan, |crash, recovered| {
+            if recovered.last != run.last {
+                return;
+            }
+            if crash.cut < next.opened {
+                assert_eq!(recovered.state(), run.state());
+                completed = true;
+            } else {
+                assert_eq!(recovered.state(), next.state());
+                reused = true;
+            }
+        });
+        assert!(completed, "missed interrupted repair in {layout:?}");
+        assert!(reused, "missed sequence reuse in {layout:?}");
+    }
+}
+
 /// Wider than needed on each change. Every seed and option set is reproducible from its message.
 #[test]
 #[ignore = "about 40 seconds and 360 MiB in a debug build"]
@@ -951,6 +1018,8 @@ fn repeat_failed_recovery(layout: LogLayout) {
                 options: run.options.clone(),
                 id: run.id,
                 states: run.states.clone(),
+                opened: 0,
+                prior_tail: BTreeMap::new(),
                 last: run.last,
                 durable: vec![(0, latest(&run.durable, cut).unwrap())],
                 accepted: vec![],
