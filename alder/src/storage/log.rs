@@ -162,6 +162,39 @@ impl Log {
         Ok(())
     }
 
+    /// Both anchors name this exact reset tip. Replace the losing witness
+    /// first, then its peer. Either length is safe until the first barrier.
+    /// Never truncate a file while a crash could still require its old end.
+    pub(super) fn trim(&mut self, d: &dyn Device, data_len: u64, log_len: u64) -> Result<u64> {
+        // A failed paired growth can leave extra, unclaimed space in
+        // just one file. Release it even if the proof need not change.
+        let data = d.len(FileId::Data)?;
+        let log = d.len(FileId::Log)?;
+        if data < self.proof.data_len || log < self.proof.log_len {
+            return Err(Error::Corrupt("database file was truncated"));
+        }
+        if data_len > self.proof.data_len || log_len > self.proof.log_len {
+            return Err(Error::Corrupt("trim would increase a reservation"));
+        }
+        let next = Witness {
+            tip: self.tip,
+            data_len,
+            log_len,
+            ..self.proof
+        };
+        if data_len != self.proof.data_len || log_len != self.proof.log_len {
+            self.install(d, next, Update::Reservation)?;
+            self.proof.write(d, 1 - self.slot)?;
+        }
+        for (file, old, end) in [(FileId::Log, log, log_len), (FileId::Data, data, data_len)] {
+            if old != end {
+                d.recover_length(file, end)?;
+                d.sync(file)?;
+            }
+        }
+        Ok((data - data_len) + (log - log_len))
+    }
+
     fn install(&mut self, d: &dyn Device, mut next: Witness, update: Update<'_>) -> Result<()> {
         next.generation = self
             .proof

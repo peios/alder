@@ -8,6 +8,7 @@ mod extended;
 mod index;
 #[cfg(target_os = "linux")]
 mod restore;
+mod trim;
 mod witness;
 
 const LIMITS: Limits = Limits {

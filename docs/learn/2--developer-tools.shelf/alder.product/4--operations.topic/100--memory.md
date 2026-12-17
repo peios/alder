@@ -138,8 +138,7 @@ includes two 4 KiB headers. The [extended
 log](~alder/transactions/durability) also reserves 128 KiB. Allow at least
 one more 4 KiB block in each file. Alder reuses space within files. A
 checkpoint doesn't shrink them. You can't lower a file limit below the
-existing length when reopening. Use a [compact
-backup](~alder/operations/backups) to move live data into smaller files.
+existing length when reopening.
 
 Choose the log limit for the busiest period you expect. A smaller limit
 can save space, but filling the log more often can make writers wait for
@@ -162,3 +161,22 @@ statistics afterward and replenish the allowance before relying on it again.
 The policy lasts for this opening and is shared across callers. It provides
 no exclusive reservation for a particular request. [Conflict and resource
 checks](~alder/transactions/outcomes) still apply.
+
+## Returning space to the filesystem
+
+After a large import or deletion, call `db.trim_files()` during a quiet
+period. It runs a checkpoint, shortens the log, and releases unused blocks
+at the end of the data file. It returns the total reduction in file length
+in bytes. The database keeps its identity, open views, and journal
+positions. The call waits for earlier disk reads and holds up writers.
+It returns `Busy` during maintenance.
+
+Trimming preserves the remaining space in your reserve. Later writes may
+need to grow the files again. The next open may need to
+[check every page](~alder/operations/backups) if the log no longer holds
+the allocation map.
+
+A live page near the end can keep the data file large. Trimming leaves
+those pages where they are. You can [repack sparse
+pages](~alder/operations/maintenance) before trimming or make a
+[compact backup](~alder/operations/backups) with a new identity.

@@ -96,6 +96,7 @@ one reader slot and must finish within its view lifetime.
 Call `try_publish()` on the returned transaction to install it. The switch
 advances the sequence and frees old pages for reuse. The database keeps its
 identity, store handles, and journal keys. Repacking adds no journal entry of
-its own. The files can grow during the copy and stay at the larger size. To
-make a smaller independent database, use a
+its own. The files can grow during the copy. After publication, you can
+[trim unused space](~alder/operations/memory#returning-space-to-the-filesystem)
+at the ends of the files. To make a smaller independent database, use a
 [backup](~alder/operations/backups).

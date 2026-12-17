@@ -357,6 +357,28 @@ impl Storage {
         }
     }
 
+    /// Called only after switching roots and draining old physical readers.
+    /// Do not spend the host's reserve or grow a file to restore a spent one.
+    pub(crate) fn trim_files(&mut self) -> Result<u64> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        if self.log.tip != self.anchor.tip
+            || self.log_used() != 0
+            || self.private.strong_count() != 0
+        {
+            return Err(Error::Busy);
+        }
+        let (data, log) = self.file_sizes();
+        let margin = self.current.height().max(self.reserve.data_bytes / BLOCK);
+        let slots = self.arena.span().max(self.anchor.live + margin);
+        let data_end = data.min(DATA_START + slots * BLOCK);
+        let log_end = log.min(self.layout().start() + self.reserve.log_bytes.max(BLOCK));
+        self.log
+            .trim(self.device.as_ref(), data_end, log_end)
+            .inspect_err(|_| self.stopped = true)
+    }
+
     pub(crate) fn set_reserve(&mut self, request: SpaceReserve) -> Result<()> {
         if self.stopped {
             return Err(Error::Stopped);

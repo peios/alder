@@ -92,13 +92,12 @@ pub(crate) trait Device: Send + Sync {
     /// reads as zeros. Its length becomes durable only after [`Device::sync`].
     fn grow(&self, file: FileId, minimum: u64) -> io::Result<()>;
 
-    /// Discard any extra bytes left by interrupted provisioning. Only during
-    /// open, after validation of both the committed lengths and the log.
+    /// Discard bytes beyond a durable reservation. Used during recovery
+    /// and after publishing shorter lengths to both witnesses. Operations
+    /// that could still access the discarded range must have drained.
     /// A crash before the next sync may still leave the old length intact.
     /// The simulator models interrupted trims but assumes no sparse holes.
-    fn recover_length(&self, _file: FileId, _through: u64) -> io::Result<()> {
-        Ok(())
-    }
+    fn recover_length(&self, file: FileId, through: u64) -> io::Result<()>;
 
     /// Durability barrier for the data and length of `file`.
     fn sync(&self, file: FileId) -> io::Result<()>;
@@ -126,7 +125,7 @@ pub(crate) struct Files {
 
 struct Handle {
     file: File,
-    /// Provisioned length. Only increased after a successful `grow`.
+    /// Provisioned length, updated after successful growth or truncation.
     len: AtomicU64,
     /// Serialises `grow` defensively even though callers promise to.
     grow: Mutex<()>,

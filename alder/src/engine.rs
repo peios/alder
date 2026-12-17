@@ -387,6 +387,38 @@ impl Database {
         db.checkpoint(writer.as_mut().ok_or(Error::MemoryOnly)?)
     }
 
+    /// Checkpoint, then return unused space at the ends of the data and
+    /// log files to the filesystem. Returns the reduction in total file
+    /// length in bytes. This keeps the database identity, positions and
+    /// open views.
+    ///
+    /// Use after a burst of writes or a large deletion. This waits for
+    /// earlier disk reads and blocks writers. The next writes may need to
+    /// grow the files again. The current [SpaceReserve] is protected up to
+    /// the space still available. A later open may need a full page walk.
+    ///
+    /// A live block near the end can prevent the data file from shrinking.
+    /// This call never moves live blocks to fill holes. See [Self::repack]
+    /// to rebuild sparse pages. Returns [Error::Busy] during maintenance
+    /// and [Error::MemoryOnly] without files.
+    pub fn trim_files(&self) -> Result<u64> {
+        let db = &self.inner;
+        let mut writer = db.lock_writer()?;
+        db.check()?;
+        if db.registry.lock().unwrap().gate() != Gate::Open {
+            return Err(Error::Busy);
+        }
+        let storage = writer.as_mut().ok_or(Error::MemoryOnly)?;
+        db.checkpoint(storage)?;
+        let result = storage.trim_files();
+        if storage.stopped() {
+            db.stop();
+        } else {
+            db.visible.write().unwrap().refresh(storage);
+        }
+        result
+    }
+
     /// Verify the file headers, all live checkpoint pages, the allocation
     /// map and the active redo chain, bypassing Alder's page cache.
     ///
