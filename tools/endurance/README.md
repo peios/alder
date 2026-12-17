@@ -29,9 +29,11 @@ completed cycle for an additional 24 hours, run the following command.
 The runner checks the binaries and locks its directory. Keep this directory
 and its revision together. Each copy holds one run. Start a fresh copy to
 change revisions or seeds. The file `work/next` records the next model seed,
-completed cycles and next disk seed, in that order. A sudden shutdown can
-repeat a cycle. An incomplete cycle does not count. Smoke checks and individual
-replays use `trial` instead.
+completed cycles, next disk seed and source revision, in that order. The
+runner flushes each replacement before switching to it. A sudden shutdown
+can repeat a cycle. An incomplete cycle does not count. If shutdown interrupts
+the first checkpoint and there is no `next` file, start in a fresh copy.
+Smoke checks and individual replays use `trial` instead.
 
 ## Load on the host
 
@@ -44,8 +46,8 @@ The page, log, storage-recovery, transaction, record and simulated fault
 checks run once per model seed. The recovery check covers both log layouts.
 The simulated public API faults and process kills use the compact log for
 even seeds and the extended log for odd seeds. Disk seeds advance separately.
-The two file-backed checks run at the start
-of a timed session and at least ten minutes apart. The ledger uses two
+The two file-backed checks run together in the first cycle of each timed
+session and at least ten minutes apart after that. The ledger uses two
 writers paced at 100 ms per operation, with 24 operations each in three
 rounds. The process test kills only its own helper processes. Success removes
 the temporary databases. A stopped or failed test can leave a small scratch

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -49,7 +49,7 @@ fn tail(mut pipe: io::PipeReader) -> io::Result<Vec<u8>> {
             return Ok(out);
         }
         if out.len() + n > LIMIT {
-            out.drain(..LIMIT / 2);
+            out.drain(..out.len() + n - LIMIT);
         }
         out.extend_from_slice(&buf[..n]);
     }
@@ -138,11 +138,26 @@ struct State {
     disk: u64,
 }
 
+// A killed runner must never leave a half-written checkpoint in place of
+// the last completed cycle. Keep the temporary file beside the destination
+// so the rename is atomic. A stale temporary file can always be overwritten.
+fn replace(work: &Path, name: &str, data: &str) -> io::Result<()> {
+    let tmp = work.join(format!("{name}.new"));
+    let mut file = File::create(&tmp)?;
+    file.write_all(data.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(tmp, work.join(name))?;
+    File::open(work)?.sync_all()
+}
+
 impl State {
-    fn load(work: &Path) -> io::Result<Self> {
+    fn load(work: &Path, revision: &str) -> io::Result<Self> {
         let state = fs::read_to_string(work.join("next"))?;
         match state.split_whitespace().collect::<Vec<_>>().as_slice() {
-            [seed, cycles, disk] => Ok(Self {
+            [_, _, _, saved] if *saved != revision => {
+                Err(invalid("resume with the original kit revision"))
+            }
+            [seed, cycles, disk, _] => Ok(Self {
                 seed: number(seed)?,
                 cycles: number(cycles)?,
                 disk: number(disk)?,
@@ -151,13 +166,12 @@ impl State {
         }
     }
 
-    fn save(self, work: &Path) -> io::Result<()> {
-        let tmp = work.join("next.new");
-        fs::write(
-            &tmp,
-            format!("{} {} {}\n", self.seed, self.cycles, self.disk),
-        )?;
-        fs::rename(tmp, work.join("next"))
+    fn save(self, work: &Path, revision: &str) -> io::Result<()> {
+        replace(
+            work,
+            "next",
+            &format!("{} {} {} {revision}\n", self.seed, self.cycles, self.disk),
+        )
     }
 }
 
@@ -168,9 +182,15 @@ fn main() -> io::Result<()> {
         .map_err(|_| io::Error::other("use one local copy per run"))?;
     let args: Vec<_> = env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let rev = fs::read_to_string("revision")?;
+    let revision = rev.trim();
     let mut work = env::current_dir()?.join("work");
     let (until, only, mut state) = match args.as_slice() {
-        ["resume", duration] => (Some(deadline(duration)?), None, State::load(&work)?),
+        ["resume", duration] => (
+            Some(deadline(duration)?),
+            None,
+            State::load(&work, revision)?,
+        ),
         ["start", duration, seed] => {
             let until = deadline(duration)?;
             let seed = number(seed)?;
@@ -179,7 +199,7 @@ fn main() -> io::Result<()> {
                 cycles: 0,
                 disk: seed,
             };
-            if work.join("next").exists() {
+            if work.try_exists()? {
                 return Err(invalid(
                     "existing run, use ./run resume HOURS or a fresh copy",
                 ));
@@ -209,20 +229,20 @@ fn main() -> io::Result<()> {
         }
         _ => return Err(invalid(USAGE)),
     };
-    if work.join("FAILED").exists() {
+    if work.join("FAILED").try_exists()? {
         return Err(invalid(
             "preserve the failed directory and use a fresh copy",
         ));
     }
     fs::create_dir_all(&work)?;
+    File::open(".")?.sync_all()?;
     if until.is_some() {
-        state.save(&work)?;
+        state.save(&work, revision)?;
     }
     let mut disk_at = Instant::now();
     let mut report_at = Instant::now();
     println!(
-        "Alder {} at seed {}. Scratch {}",
-        fs::read_to_string("revision")?.trim(),
+        "Alder {revision} at seed {}. Scratch {}",
         state.seed,
         work.display()
     );
@@ -243,7 +263,7 @@ fn main() -> io::Result<()> {
                 Ok(_) => (),
                 Err(e) => {
                     let msg = format!("Reproduce with ./run replay {check} {seed}");
-                    fs::write(work.join("FAILED"), format!("{msg}\n{e}\n"))?;
+                    replace(&work, "FAILED", &format!("{msg}\n{e}\n"))?;
                     return Err(io::Error::other(format!(
                         "{msg}. See {}/FAILED",
                         work.display()
@@ -267,7 +287,7 @@ fn main() -> io::Result<()> {
         }
         state.seed = state.seed.wrapping_add(1);
         state.cycles = state.cycles.saturating_add(1);
-        state.save(&work)?;
+        state.save(&work, revision)?;
         if Instant::now() >= report_at {
             println!("{} complete cycles. Next seed {}", state.cycles, state.seed);
             report_at = Instant::now() + Duration::from_secs(900);
