@@ -81,7 +81,7 @@ enum Frame<'a> {
 
 #[derive(Clone, Copy)]
 struct LeafView<'a> {
-    page: &'a Page,
+    page: &'a crate::page::View,
     pending: &'a [Bytes],
     suffixes: &'a [Link],
 }

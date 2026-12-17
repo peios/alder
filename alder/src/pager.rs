@@ -7,17 +7,22 @@ pub(crate) use prefetch::{Input, Prefetch};
 mod tests;
 use crate::device::{Device, FileId};
 use crate::format::{Block, hash};
-use crate::page::{Page, SIZE};
+use crate::page::{Page, SIZE, View};
 use crate::{Error, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
 
-/// Covers a frame, its Arc, clock entry and hash table allocation estimate.
-const FRAME_COST: usize = SIZE + 256;
+/// Charge for the Arc, clock entry and hash table allocation estimate.
+const OVERHEAD: usize = 256;
+const FRAME_COST: usize = SIZE + OVERHEAD;
 const SHARDS: usize = 32;
+// Age on misses in this shard. Do not write to a hot shared cache line
+// on every traversal of the root.
+const CREDIT: u8 = 7;
+const SAMPLE: usize = 8;
 
 pub(crate) trait Sink {
     fn put(&mut self, bytes: &[u8; SIZE]) -> Result<Block>;
@@ -39,24 +44,24 @@ pub(crate) trait Sink {
 /// Separate the allocation containing the bytes from its weak control
 /// block. Hints on parked threads cannot keep a page or a file alive.
 pub(crate) struct Cached {
-    page: Box<Page>,
+    page: Box<View>,
     owner: Arc<()>,
-    recent: AtomicBool,
+    credit: AtomicU8,
     resident: AtomicBool,
 }
 
 impl Deref for Cached {
-    type Target = Page;
+    type Target = View;
 
-    fn deref(&self) -> &Page {
+    fn deref(&self) -> &View {
         &self.page
     }
 }
 
 impl Cached {
     fn touch(&self) {
-        if !self.recent.load(Relaxed) {
-            self.recent.store(true, Relaxed);
+        if self.credit.load(Relaxed) != CREDIT {
+            self.credit.store(CREDIT, Relaxed);
         }
     }
 }
@@ -76,9 +81,40 @@ thread_local! {
 #[repr(align(64))]
 #[derive(Default)]
 struct Shard {
-    clock: Mutex<Clock>,
+    cache: Mutex<Cache>,
     hits: AtomicU64,
     pins: [RwLock<()>; 2],
+}
+
+/// A small database may only ever use a handful of shards. Keep their
+/// replacement state out of the idle cost, including after a full trim.
+#[derive(Default)]
+struct Cache {
+    capacity: usize,
+    active: Option<Box<Clock>>,
+}
+
+impl Cache {
+    fn resize(&mut self, frames: usize) {
+        self.capacity = frames;
+        if frames == 0 {
+            self.active = None;
+        } else if let Some(clock) = &mut self.active {
+            clock.resize(frames);
+        }
+    }
+
+    fn for_fill(&mut self) -> Option<&mut Clock> {
+        if self.capacity == 0 {
+            return None;
+        }
+        Some(self.active.get_or_insert_with(|| {
+            Box::new(Clock {
+                capacity: self.capacity,
+                ..Clock::default()
+            })
+        }))
+    }
 }
 
 #[derive(Default)]
@@ -89,14 +125,38 @@ struct Clock {
     pages: Vec<(Block, Entry)>,
     hand: usize,
     capacity: usize,
+    used: usize,
+    // A tag only influences eviction. No tag can satisfy a lookup.
+    deferred: [u16; 16],
 }
 
 enum Entry {
     Page(Arc<Cached>),
-    Value {
-        bytes: Arc<[u8; SIZE]>,
-        recent: bool,
-    },
+    Value { bytes: Arc<[u8; SIZE]>, credit: u8 },
+}
+
+impl Entry {
+    fn cost(&self) -> usize {
+        match self {
+            Self::Page(cached) => size_of_val(&*cached.page) + OVERHEAD,
+            Self::Value { .. } => FRAME_COST,
+        }
+    }
+
+    fn age(&mut self) -> u8 {
+        match self {
+            Self::Page(page) => {
+                // A racing hint can refresh this estimate. Only the shard
+                // lock controls membership, charges and eviction.
+                let left = page.credit.load(Relaxed);
+                if left > 0 {
+                    page.credit.store(left - 1, Relaxed)
+                }
+                left
+            }
+            Self::Value { credit, .. } => std::mem::replace(credit, credit.saturating_sub(1)),
+        }
+    }
 }
 
 impl Drop for Entry {
@@ -120,68 +180,104 @@ impl Clock {
     }
 
     fn value(&mut self, at: Block) -> Option<Arc<[u8; SIZE]>> {
-        let (id, Entry::Value { bytes, recent }) = &mut self.pages[*self.index.get(&at.slot)?]
+        let (id, Entry::Value { bytes, credit }) = &mut self.pages[*self.index.get(&at.slot)?]
         else {
             return None;
         };
         if *id != at {
             return None;
         }
-        *recent = true;
+        *credit = CREDIT;
         Some(bytes.clone())
     }
 
-    fn install(&mut self, at: Block, entry: Entry) {
+    fn available(&self) -> usize {
+        self.capacity * FRAME_COST - self.used
+    }
+
+    fn install(&mut self, at: Block, entry: Entry) -> bool {
         if self.capacity == 0 {
-            return;
+            return false;
+        }
+        if let Some(&i) = self.index.get(&at.slot) {
+            if self.pages[i].0 == at {
+                return true;
+            }
+            self.retire(at.slot);
+        }
+        let cost = entry.cost();
+        if cost > self.available() {
+            // A single pass through cold pages should not sweep out the
+            // entire working set. Give a returning miss a bounded way in
+            // even when the old working set is still marked hot.
+            let i = (at.slot as usize / SHARDS) % self.deferred.len();
+            let tag = u16::from_le_bytes([at.digest[0], at.digest[1]]) | 1;
+            let repeat = self.deferred[i] == tag;
+            while cost > self.available() {
+                let next = if repeat {
+                    self.victim()
+                } else {
+                    let next = self.step();
+                    if self.pages[next].1.age() != 0 {
+                        self.deferred[i] = tag;
+                        return false;
+                    }
+                    next
+                };
+                self.retire(self.pages[next].0.slot);
+            }
+            self.deferred[i] = 0;
         }
         if let Entry::Page(page) = &entry {
             page.resident.store(true, Relaxed);
         }
-        if let Some(&i) = self.index.get(&at.slot) {
-            if self.pages[i].0 != at {
-                self.pages[i] = (at, entry);
-            }
-        } else if self.pages.len() < self.capacity {
-            self.index.insert(at.slot, self.pages.len());
-            self.pages.push((at, entry));
-        } else {
-            let i = self.victim();
-            self.index.remove(&self.pages[i].0.slot);
-            self.index.insert(at.slot, i);
-            self.pages[i] = (at, entry);
-        }
+        self.used += cost;
+        self.index.insert(at.slot, self.pages.len());
+        self.pages.push((at, entry));
+        true
     }
 
     /// A checkpoint can take spare capacity or replace a recycled slot.
     /// Never evict an unrelated page for speculative work.
-    fn offer(&mut self, at: Block, make: impl FnOnce() -> Arc<Cached>) {
-        if self.pages.len() < self.capacity || self.index.contains_key(&at.slot) {
+    fn offer(&mut self, at: Block, cost: usize, make: impl FnOnce() -> Arc<Cached>) {
+        let available = self.available();
+        if available >= cost
+            || self
+                .index
+                .get(&at.slot)
+                .is_some_and(|&i| self.pages[i].1.cost() + available >= cost)
+        {
             self.install(at, Entry::Page(make()));
         }
     }
 
-    /// Concurrent hint hits can set recent without the shard lock.
-    /// Give each entry at most one second chance on a miss.
-    fn victim(&mut self) -> usize {
-        for _ in 0..self.pages.len() {
-            let i = self.hand;
-            self.hand = if i + 1 == self.pages.len() { 0 } else { i + 1 };
-            let recent = match &mut self.pages[i].1 {
-                Entry::Page(page) => page.recent.swap(false, Relaxed),
-                Entry::Value { recent, .. } => std::mem::take(recent),
-            };
-            if !recent {
-                return i;
-            }
-        }
+    fn step(&mut self) -> usize {
         let i = self.hand;
         self.hand = if i + 1 == self.pages.len() { 0 } else { i + 1 };
         i
     }
 
+    /// Force progress on a returning miss or an explicit cache shrink.
+    fn victim(&mut self) -> usize {
+        let mut pick = self.hand;
+        let mut lowest = u8::MAX;
+        for _ in 0..SAMPLE.min(self.pages.len()) {
+            let i = self.step();
+            let credit = self.pages[i].1.age();
+            if credit == 0 {
+                return i;
+            }
+            if credit < lowest {
+                pick = i;
+                lowest = credit;
+            }
+        }
+        pick
+    }
+
     fn retire(&mut self, slot: u64) {
         if let Some(i) = self.index.remove(&slot) {
+            self.used -= self.pages[i].1.cost();
             self.pages.swap_remove(i);
             if i != self.pages.len() {
                 *self.index.get_mut(&self.pages[i].0.slot).unwrap() = i;
@@ -194,7 +290,8 @@ impl Clock {
 
     fn resize(&mut self, count: usize) {
         if count < self.capacity {
-            while self.pages.len() > count {
+            self.deferred.fill(0);
+            while self.used > count * FRAME_COST {
                 let i = if count == 0 {
                     self.pages.len() - 1
                 } else {
@@ -278,7 +375,7 @@ impl Pager {
         self.cached.store(n > 0, Relaxed);
         for (i, shard) in self.shards.iter().enumerate() {
             shard
-                .clock
+                .cache
                 .lock()
                 .unwrap()
                 .resize(n / SHARDS + usize::from(i < n % SHARDS));
@@ -298,13 +395,20 @@ impl Pager {
     }
 
     pub(crate) fn stats(&self) -> (usize, u64, u64) {
-        let frames: usize = self
+        let bytes: usize = self
             .shards
             .iter()
-            .map(|s| s.clock.lock().unwrap().pages.len())
+            .map(|s| {
+                s.cache
+                    .lock()
+                    .unwrap()
+                    .active
+                    .as_ref()
+                    .map_or(0, |c| c.used)
+            })
             .sum();
         (
-            frames * FRAME_COST,
+            bytes,
             self.reads.load(Relaxed),
             self.shards
                 .iter()
@@ -340,7 +444,13 @@ impl Pager {
             STRIPE.with(|i| self.shards[*i].hits.fetch_add(1, Relaxed));
             return Ok(hit);
         }
-        let candidate = shard.clock.lock().unwrap().get(at);
+        let candidate = shard
+            .cache
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .and_then(|c| c.get(at));
         if let Some(cached) = candidate {
             if hint {
                 let _ = HINTS.try_with(|hints| {
@@ -355,19 +465,17 @@ impl Pager {
         let page = self.frame(
             Page::load(|b| self.load_into(at, b))?.ok_or(Error::Corrupt("invalid tree page"))?,
         );
-        shard
-            .clock
-            .lock()
-            .unwrap()
-            .install(at, Entry::Page(page.clone()));
+        if let Some(clock) = shard.cache.lock().unwrap().for_fill() {
+            clock.install(at, Entry::Page(page.clone()));
+        }
         Ok(page)
     }
 
-    fn frame(&self, page: Box<Page>) -> Arc<Cached> {
+    fn frame(&self, page: Box<View>) -> Arc<Cached> {
         Arc::new(Cached {
             page,
             owner: self.owner.clone(),
-            recent: AtomicBool::new(false),
+            credit: AtomicU8::new(0),
             resident: AtomicBool::new(false),
         })
     }
@@ -377,14 +485,16 @@ impl Pager {
     pub(crate) fn retire(&self, slots: &[u64]) {
         for &slot in slots {
             let shard = &self.shards[slot as usize % SHARDS];
-            shard.clock.lock().unwrap().retire(slot);
+            if let Some(clock) = &mut shard.cache.lock().unwrap().active {
+                clock.retire(slot);
+            }
         }
     }
 
     pub(crate) fn frames(&self) -> usize {
         self.shards
             .iter()
-            .map(|s| s.clock.lock().unwrap().capacity)
+            .map(|s| s.cache.lock().unwrap().capacity)
             .sum()
     }
 
@@ -392,12 +502,12 @@ impl Pager {
     /// reference includes both the slot and its digest, even on slot reuse.
     pub(crate) fn seed(&self, at: Block, page: &Page) {
         debug_assert_ne!(at.height, 0);
-        if let Some(shard) = self.shards.get(at.slot as usize % SHARDS) {
-            shard
-                .clock
-                .lock()
-                .unwrap()
-                .offer(at, || self.frame(Box::new(page.clone())));
+        if let Some(shard) = self.shards.get(at.slot as usize % SHARDS)
+            && let Some(clock) = shard.cache.lock().unwrap().for_fill()
+        {
+            clock.offer(at, page.allocation() + OVERHEAD, || {
+                self.frame(page.compact())
+            });
         }
     }
 
@@ -410,18 +520,27 @@ impl Pager {
         let Some(shard) = self.shards.get(at.slot as usize % SHARDS) else {
             return Err(Error::Corrupt("persistent reference in a memory database"));
         };
-        if let Some(bytes) = shard.clock.lock().unwrap().value(at) {
+        if let Some(bytes) = shard
+            .cache
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .and_then(|c| c.value(at))
+        {
             shard.hits.fetch_add(1, Relaxed);
             return Ok(bytes);
         }
         let bytes = Arc::new(self.load(at)?);
-        shard.clock.lock().unwrap().install(
-            at,
-            Entry::Value {
-                bytes: bytes.clone(),
-                recent: false,
-            },
-        );
+        if let Some(clock) = shard.cache.lock().unwrap().for_fill() {
+            clock.install(
+                at,
+                Entry::Value {
+                    bytes: bytes.clone(),
+                    credit: 0,
+                },
+            );
+        }
         Ok(bytes)
     }
 

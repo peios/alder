@@ -56,7 +56,7 @@ impl Rewritten {
 #[derive(Clone, Copy)]
 enum SourceLeaf<'a> {
     Resident(&'a Node, &'a Leaf),
-    Fetched(&'a Page),
+    Fetched(&'a crate::page::View),
 }
 
 impl<'a> SourceLeaf<'a> {
@@ -413,7 +413,7 @@ impl Patch<'_, '_> {
     #[inline(never)]
     fn try_batch(
         &mut self,
-        page: &Page,
+        page: &crate::page::View,
         known_min: Option<&Bytes>,
         edits: &[Edit<'_>],
     ) -> Result<Option<Rewritten>> {
@@ -486,7 +486,7 @@ impl Patch<'_, '_> {
                 }
                 let page = match v {
                     Some(bytes) => view.page.insert_with_same_prefix(idx, k, bytes, false),
-                    None => (!view.page.is_empty()).then(|| view.page.clone()),
+                    None => (!view.page.is_empty()).then(|| view.page.expand()),
                 };
                 let Some(page) = page else {
                     return Ok(None);

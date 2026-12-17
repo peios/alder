@@ -32,6 +32,17 @@ application. A cursor lets you consume a large result without collecting
 every row. A smaller budget doesn't force the host allocator to return pages
 to the operating system.
 
+On a cache miss, Alder reads and checks the entire 4 KiB block. It can
+omit unused padding when keeping a tree page in memory. The cache charges
+the size of that allocation and an allowance for bookkeeping. A page
+read once can bypass a busy cache so that a scan leaves frequently read
+pages in place. It can take several reads for a new working set to settle.
+
+`db.stats().page_reads` counts block requests including those served by
+the operating system's cache. Take the difference across a workload and
+divide by the number of requests. Include cold starts separately so that
+the initial checks on open don't hide the cost of ordinary reads.
+
 `db.stats()` reports current charges, the oldest active lease, queue length,
 and time spent waiting to publish. Look at `publishing` and
 `admission_paused` alongside these counts. The call can briefly wait for an

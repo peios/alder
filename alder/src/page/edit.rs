@@ -1,13 +1,7 @@
 //! Updates which preserve the existing shared prefix.
 use super::*;
 
-fn shift_slot(
-    dst: &mut [u8; SIZE],
-    src: &[u8; SIZE],
-    dst_index: usize,
-    src_index: usize,
-    delta: isize,
-) {
+fn shift_slot(dst: &mut [u8; SIZE], src: &[u8], dst_index: usize, src_index: usize, delta: isize) {
     let src_slot = HEADER + SLOT * src_index;
     let dst_slot = HEADER + SLOT * dst_index;
     let key_end = read_u16(src, src_slot);
@@ -22,7 +16,7 @@ fn shift_slot(
     );
 }
 
-impl Page {
+impl View {
     /// Keep unchanged records in contiguous runs. The caller supplies strictly
     /// sorted, short inline edits and gets each previous slot or insertion
     /// point back for snapshot history. Ignore positions on a refusal.
@@ -56,7 +50,7 @@ impl Page {
             return None;
         }
         if replace {
-            let mut page = self.clone();
+            let mut page = self.expand();
             for ((_, val), &pos) in edits.zip(positions.iter()) {
                 if let (Ok(i), Some(v)) = (pos, val) {
                     page.bytes[self.key_end(i)..self.val_end(i)].copy_from_slice(v);
@@ -150,7 +144,7 @@ impl Page {
             return None;
         }
         let flag = if overflow { OVERFLOW } else { 0 };
-        let mut bytes = self.bytes;
+        let mut bytes = self.expand().bytes;
         let new_val_end = val_start + value.len();
         if value.len() != old_len {
             bytes.copy_within(val_end..used, new_val_end);

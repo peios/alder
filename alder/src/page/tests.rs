@@ -118,6 +118,46 @@ fn sample_pages() -> Vec<Page> {
     pages
 }
 
+#[test]
+fn compact_images_recreate_every_byte_and_check_discarded_padding() {
+    let payload = [0xa5; SIZE];
+    for len in 0..=SIZE - HEADER - SLOT - 1 {
+        let page = Page::pack(Kind::Leaf, &[e(b"x", &payload[..len])]).unwrap();
+        let compact = Page::load::<()>(|bytes| {
+            bytes.copy_from_slice(page.bytes());
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(size_of_val(&*compact), page.allocation());
+        assert!(size_of_val(&*compact) - page.used() < 512);
+        assert_eq!(compact.expand().bytes(), page.bytes());
+        assert_eq!(compact.value(0), &payload[..len]);
+        if page.used() < SIZE {
+            let invalid = Page::load::<()>(|bytes| {
+                bytes.copy_from_slice(page.bytes());
+                bytes[SIZE - 1] = 1;
+                Ok(())
+            })
+            .unwrap();
+            assert!(invalid.is_none());
+        }
+    }
+    for page in sample_pages() {
+        let compact = page.compact();
+        assert_eq!(compact.expand().bytes(), page.bytes());
+        for i in 0..page.len() {
+            let key = page.key(i);
+            assert_eq!(compact.search(&key), Ok(i));
+            assert_eq!(compact.key_parts(i), page.key_parts(i));
+            assert_eq!(compact.overflow(i), page.overflow(i));
+            let a = compact.replace_value(i, &payload[..1024], false);
+            let b = page.replace_value(i, &payload[..1024], false);
+            assert_eq!(a.as_ref().map(Page::bytes), b.as_ref().map(Page::bytes));
+        }
+    }
+}
+
 fn e<'a>(key: &'a [u8], value: &'a [u8]) -> Entry<'a> {
     Entry {
         key,

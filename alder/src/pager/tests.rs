@@ -7,7 +7,6 @@ use std::thread;
 #[test]
 fn slot_recycling_and_resizing_preserve_the_clock_index_and_hint_lifetime() {
     let pager = Pager::new(None, 0);
-    let page = Box::new(Page::pack(Kind::Leaf, &[]).unwrap());
     let mut clock = Clock::default();
     let mut seed = 0x587c_f56f_a121_6dcbu64;
     let mut last = None::<(Block, Arc<Cached>)>;
@@ -25,23 +24,46 @@ fn slot_recycling_and_resizing_preserve_the_clock_index_and_hint_lifetime() {
             1 => clock.retire(at.slot),
             2 => {
                 let id = Block { height: 0, ..at };
-                clock.install(
-                    id,
-                    super::Entry::Value {
-                        bytes: Arc::new([i as u8; SIZE]),
-                        recent: true,
-                    },
-                );
+                let make = || super::Entry::Value {
+                    bytes: Arc::new([i as u8; SIZE]),
+                    credit: CREDIT,
+                };
+                let kept = clock.install(id, make());
                 assert!(clock.get(at).is_none());
+                assert_eq!(clock.value(id).is_some(), kept);
+                assert_eq!(clock.install(id, make()), clock.capacity != 0);
                 assert_eq!(clock.value(id).is_some(), clock.capacity != 0);
             }
             _ => {
-                let fits = clock.index.contains_key(&at.slot) || clock.pages.len() < clock.capacity;
+                let value = [i as u8; SIZE - 20];
+                let page = Page::pack(
+                    Kind::Leaf,
+                    &[Entry {
+                        key: b"a",
+                        value: &value[..seed as usize % value.len()],
+                        overflow: false,
+                    }],
+                )
+                .unwrap();
+                let make = || pager.frame(page.compact());
                 if i % 2 == 0 {
-                    clock.offer(at, || pager.frame(page.clone()));
+                    let cost = page.allocation() + OVERHEAD;
+                    let other: usize = clock
+                        .pages
+                        .iter()
+                        .filter(|(id, _)| id.slot != at.slot)
+                        .map(|(_, e)| e.cost())
+                        .sum();
+                    let fits = other + cost <= clock.capacity * FRAME_COST;
+                    clock.offer(at, cost, make);
                     assert_eq!(clock.get(at).is_some(), fits);
                 } else {
-                    clock.install(at, super::Entry::Page(pager.frame(page.clone())));
+                    let kept = clock.install(at, super::Entry::Page(make()));
+                    assert_eq!(clock.get(at).is_some(), kept);
+                    assert_eq!(
+                        clock.install(at, super::Entry::Page(make())),
+                        clock.capacity > 0
+                    );
                     assert_eq!(clock.get(at).is_some(), clock.capacity > 0);
                 }
                 if let Some(frame) = clock.get(at) {
@@ -54,7 +76,11 @@ fn slot_recycling_and_resizing_preserve_the_clock_index_and_hint_lifetime() {
                 assert!(clock.get(stale).is_none());
             }
         }
-        assert!(clock.pages.len() <= clock.capacity);
+        assert_eq!(
+            clock.used,
+            clock.pages.iter().map(|(_, e)| e.cost()).sum::<usize>()
+        );
+        assert!(clock.used <= clock.capacity * FRAME_COST);
         assert_eq!(clock.pages.len(), clock.index.len());
         assert!(clock.hand < clock.pages.len().max(1));
         for (index, (id, _)) in clock.pages.iter().enumerate() {
@@ -70,11 +96,15 @@ fn slot_recycling_and_resizing_preserve_the_clock_index_and_hint_lifetime() {
 }
 
 fn write(device: &FaultDevice, slot: u64, value: u8) -> Block {
+    write_bytes(device, slot, &[value])
+}
+
+fn write_bytes(device: &FaultDevice, slot: u64, value: &[u8]) -> Block {
     let page = Page::pack(
         Kind::Branch,
         &[Entry {
             key: b"prefix",
-            value: &[value],
+            value,
             overflow: false,
         }],
     )
@@ -88,6 +118,39 @@ fn write(device: &FaultDevice, slot: u64, value: u8) -> Block {
         height: 2,
         digest: hash(page.bytes()),
     }
+}
+
+#[test]
+fn shards_allocate_only_on_use_and_release_state_on_trim() {
+    let device = Arc::new(FaultDevice::new(Image::empty()));
+    let budget = SHARDS * FRAME_COST;
+    let pager = Pager::new(Some(device.clone()), budget);
+    let active = || {
+        pager
+            .shards
+            .iter()
+            .filter(|s| s.cache.lock().unwrap().active.is_some())
+            .count()
+    };
+    assert_eq!(active(), 0);
+    let at = write(&device, 1, 12);
+    let held = pager.fetch(at).unwrap();
+    assert_eq!(active(), 1);
+    assert!(pager.stats().0 < FRAME_COST);
+    pager.resize(0);
+    assert_eq!(active(), 0);
+    assert_eq!(pager.stats().0, 0);
+    assert!(!held.resident.load(Relaxed));
+    assert_eq!(held.value(0), [12]);
+    // An old hint must not repopulate a disabled shard.
+    assert!(!Arc::ptr_eq(&held, &pager.fetch(at).unwrap()));
+    assert_eq!(active(), 0);
+    pager.resize(budget);
+    assert_eq!(active(), 0);
+    let fresh = pager.fetch(at).unwrap();
+    assert_eq!(active(), 1);
+    assert!(Arc::ptr_eq(&fresh, &pager.fetch(at).unwrap()));
+    assert_eq!(pager.stats().1, 3);
 }
 
 #[test]
@@ -153,7 +216,7 @@ fn hint_is_scoped_to_full_reference_and_open_device() {
     let _ = pager.fetch(a).unwrap();
     let old = pager.fetch(a).unwrap();
     assert_eq!(pager.fetch(a).unwrap().value(0), [42]);
-    assert_eq!(pager.stats(), (FRAME_COST, 1, 2));
+    assert_eq!(pager.stats(), (512 + OVERHEAD, 1, 2));
     let other = Pager::new(Some(device.clone()), FRAME_COST * SHARDS);
     let b = write(&device, a.slot, 24);
     // A second open must never borrow cached evidence from the first.
@@ -179,7 +242,7 @@ fn one_block_value_shares_budget_but_never_page_type_or_old_slot_bytes() {
     assert!(Arc::ptr_eq(&old, &pager.value(blob).unwrap()));
     assert_eq!(pager.stats(), (FRAME_COST, 1, 1));
     assert_eq!(pager.fetch(a).unwrap().value(0), [10]);
-    assert_eq!(pager.stats(), (FRAME_COST, 2, 1));
+    assert_eq!(pager.stats(), (512 + OVERHEAD, 2, 1));
     let b = write(&device, 2, 11);
     let new = Block { height: 0, ..b };
     assert_ne!(*old, *pager.value(new).unwrap());
@@ -219,7 +282,7 @@ fn parked_thread_does_not_pin_page_bytes() {
 fn second_chance_eviction_obeys_its_capacity() {
     let device = Arc::new(FaultDevice::new(Image::empty()));
     let at: Vec<_> = (0..6u8)
-        .map(|i| write(&device, 2 + u64::from(i) * SHARDS as u64, i))
+        .map(|i| write_bytes(&device, 2 + u64::from(i) * SHARDS as u64, &[i; 4000]))
         .collect();
     let pager = Pager::new(Some(device), FRAME_COST * SHARDS * 4);
     for block in &at[..4] {
@@ -233,4 +296,35 @@ fn second_chance_eviction_obeys_its_capacity() {
         pager.fetch(*block).unwrap();
         assert_eq!(pager.stats().0, FRAME_COST);
     }
+}
+
+#[test]
+fn returning_miss_can_displace_hot_entries_without_bypassing_validation() {
+    let device = Arc::new(FaultDevice::new(Image::empty()));
+    let pager = Pager::new(Some(device.clone()), FRAME_COST * SHARDS);
+    let small: Vec<_> = (0..5u8)
+        .map(|i| write(&device, 2 + u64::from(i) * SHARDS as u64, i))
+        .collect();
+    let big = write_bytes(&device, 2 + 5 * SHARDS as u64, &[99; 4000]);
+    for block in &small {
+        pager.fetch(*block).unwrap();
+        pager.fetch(*block).unwrap();
+    }
+    let before = pager.stats();
+    assert_eq!(before, (5 * (512 + OVERHEAD), 5, 5));
+    let bypass = pager.fetch(big).unwrap();
+    assert!(!bypass.resident.load(Relaxed));
+    assert_eq!(pager.stats(), (before.0, 6, 5));
+    let admitted = pager.fetch(big).unwrap();
+    assert!(admitted.resident.load(Relaxed));
+    assert!(Arc::ptr_eq(&admitted, &pager.fetch(big).unwrap()));
+    assert_eq!(pager.stats(), (FRAME_COST, 7, 6));
+    // A matching hint tag cannot certify either the bytes or the slot.
+    let mut damaged = big;
+    damaged.digest[15] ^= 1;
+    assert!(matches!(pager.fetch(damaged), Err(Error::Corrupt(_))));
+    assert_eq!(pager.stats(), (FRAME_COST, 8, 6));
+    pager.resize(0);
+    assert!(!admitted.resident.load(Relaxed));
+    assert_eq!(pager.stats().0, 0);
 }

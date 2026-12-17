@@ -58,6 +58,8 @@ use std::fmt;
 
 /// Size of every page in bytes.
 pub(crate) const SIZE: usize = 4096;
+/// Smallest allocation for a resident page, including all of its slots.
+pub(crate) const ALLOCATION_UNIT: usize = 512;
 
 const MAGIC: [u8; 4] = *b"ALDP";
 const VERSION: u8 = 1;
@@ -95,10 +97,21 @@ impl SplitEntry<'_> {
     }
 }
 
-/// A validated, canonical, immutable page image.
+/// A validated, canonical page. New pages carry the entire disk image.
+/// Immutable cache entries can omit a suffix of the checked zero padding.
 #[derive(Clone)]
-pub(crate) struct Page {
-    bytes: [u8; SIZE],
+pub(crate) struct Page<B: ?Sized = [u8; SIZE]> {
+    bytes: B,
+}
+
+/// The same slots and records, whether or not the padding is resident.
+pub(crate) type View = Page<[u8]>;
+
+impl std::ops::Deref for Page {
+    type Target = View;
+    fn deref(&self) -> &View {
+        self
+    }
 }
 
 impl fmt::Debug for Page {
@@ -242,7 +255,7 @@ fn encoded_len_split(entries: &[SplitEntry<'_>]) -> Option<usize> {
     Some(total)
 }
 
-fn read_u16(bytes: &[u8; SIZE], at: usize) -> u16 {
+fn read_u16(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
 
@@ -323,12 +336,38 @@ impl Page {
         Some(Self { bytes })
     }
 
+    // Keep the full-page staging buffer out of recursive tree walks.
+    #[inline(never)]
     pub(crate) fn load<E>(
         read: impl FnOnce(&mut [u8; SIZE]) -> Result<(), E>,
-    ) -> Result<Option<Box<Self>>, E> {
-        let mut frame = Box::new(Self { bytes: [0; SIZE] });
+    ) -> Result<Option<Box<View>>, E> {
+        let mut frame = Self { bytes: [0; SIZE] };
         read(&mut frame.bytes)?;
-        Ok(Self::validate(&frame.bytes).map(|_| frame))
+        Ok(Self::validate(&frame.bytes).map(|_| frame.compact()))
+    }
+
+    pub(crate) fn allocation(&self) -> usize {
+        self.used().next_multiple_of(ALLOCATION_UNIT)
+    }
+
+    /// Only the allocation is rounded. Even on a miss, validate the entire
+    /// block (including its padding) before constructing a shorter view.
+    pub(crate) fn compact(&self) -> Box<View> {
+        fn first<const N: usize>(bytes: &[u8; SIZE]) -> Box<View> {
+            Box::new(Page::<[u8; N]> {
+                bytes: *bytes.first_chunk().unwrap(),
+            })
+        }
+        match self.allocation() {
+            ALLOCATION_UNIT => first::<ALLOCATION_UNIT>(&self.bytes),
+            1024 => first::<1024>(&self.bytes),
+            1536 => first::<1536>(&self.bytes),
+            2048 => first::<2048>(&self.bytes),
+            2560 => first::<2560>(&self.bytes),
+            3072 => first::<3072>(&self.bytes),
+            3584 => first::<3584>(&self.bytes),
+            _ => first::<SIZE>(&self.bytes),
+        }
     }
 
     fn validate(bytes: &[u8; SIZE]) -> Option<()> {
@@ -403,6 +442,15 @@ impl Page {
     /// The canonical page image.
     pub(crate) fn bytes(&self) -> &[u8; SIZE] {
         &self.bytes
+    }
+}
+
+impl View {
+    /// Recreate the checked full image before changing any field or slot.
+    pub(crate) fn expand(&self) -> Page {
+        let mut bytes = [0; SIZE];
+        bytes[..self.bytes.len()].copy_from_slice(&self.bytes);
+        Page { bytes }
     }
 
     pub(crate) fn kind(&self) -> Kind {
