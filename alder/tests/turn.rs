@@ -187,6 +187,20 @@ fn expired_turn_releases_admission_even_with_an_older_unlimited_reader() -> alde
 }
 
 #[test]
+fn an_expired_exclusive_writer_cannot_keep_the_last_reader_slot() -> alder::Result<()> {
+    let mut options = Options::default();
+    options.max_views = 1;
+    let db = options.memory()?;
+    let end = Instant::now() + Duration::from_millis(100);
+    let writer = db.write_exclusive_until(end)?;
+    assert!(matches!(db.read(), Err(Error::Pressure(_))));
+    thread::sleep(end.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
+    let _read = db.read()?;
+    assert!(matches!(writer.commit(), Err(Error::Expired)));
+    Ok(())
+}
+
+#[test]
 fn timeout_expiry_unwind_and_budget_refusal_release_reservation() -> alder::Result<()> {
     let mut options = Options::default();
     options.max_views = 1;

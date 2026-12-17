@@ -359,6 +359,44 @@ fn tight_publication_admits_waiters_before_the_next_leader() {
 }
 
 #[test]
+fn expired_drain_admits_reads_while_an_unrelated_sync_is_still_held() {
+    let (db, dev, store, _) = fixture(cached());
+    commit(&db, &store, &vec![put(key(900), b"visible".to_vec())]).unwrap();
+    let db = &db;
+    let end = Instant::now() + Duration::from_millis(400);
+    let mut turn = db.write_exclusive_until(end).unwrap();
+    turn.put(&store, key(900), b"expired").unwrap();
+    scope(|sc| {
+        let (entered, release) = dev.episode();
+        let syncing = bg(sc, || {
+            HOLD_SYNC.set(true);
+            db.sync()
+        });
+        within(&entered, SAFETY, "held sync").unwrap();
+        let publishing = bg(sc, move || turn.commit_after_readers());
+        // Wait for the commit to queue behind sync. Calling stats() or
+        // opening a writer after the deadline would expire the turn for us.
+        while !db.inner.queue.status().0 {
+            assert!(Instant::now() < end, "exclusive commit never queued");
+            std::thread::yield_now();
+        }
+        assert!(matches!(db.read(), Err(Error::Busy)));
+        sleep(end.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
+        let read = within(&bg(sc, || db.read()), SAFETY, "reader after expiry").unwrap();
+        drop(release);
+        within(&syncing, SAFETY, "released sync").unwrap().unwrap();
+        assert!(matches!(
+            within(&publishing, SAFETY, "expired turn").unwrap(),
+            Err(Error::Expired)
+        ));
+        assert_eq!(
+            read.unwrap().get(&store, key(900)).unwrap().unwrap(),
+            b"visible"
+        );
+    });
+}
+
+#[test]
 fn exclusive_turn_waits_for_an_expired_writer_already_past_validation() {
     let (db, dev, s, _) = fixture(cached());
     let (db, s) = (&db, &s);

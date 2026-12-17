@@ -275,12 +275,14 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
-    /// Must be called while holding the publication read guard. Readers
-    /// over the slot capacity fall back to the regular registry.
+    /// Must be called while holding the publication read guard. Only a
+    /// successful reservation is definitive on the fast path. An expired
+    /// exclusive writer may still hold the last credit or the closed bit.
+    /// The registry expires it before retrying the same admission check.
     pub(crate) fn acquire(db: &Arc<Inner>, seq: u64, writer: bool) -> Result<Self> {
         if !writer
             && db.options.view_lifetime.is_none()
-            && let Some(slot) = db.registration.0.register(seq, db.options.max_views)?
+            && let Ok(Some(slot)) = db.registration.0.register(seq, db.options.max_views)
         {
             return Ok(Self {
                 db: db.clone(),
