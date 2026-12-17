@@ -183,8 +183,10 @@ impl<M> Transaction<M> {
     {
         self.check()?;
         self.catalog.check(store)?;
-        let mut patch = Changes::new();
+        // Drops run in reverse order. Aborted batches must release the
+        // rows before their credits become available to other writers.
         let mut claim = Claim::new(&self.lease.db);
+        let mut patch = Changes::new();
         let mut charge = 0usize;
         let budget = &self.lease.db.options;
         for (key, value) in edits {
@@ -203,7 +205,11 @@ impl<M> Transaction<M> {
             }
             // A later edit of the same key returns the earlier one's credits.
             match patch.remove(&k) {
-                Some(old) => claim.shrink(cost(&k, old.as_deref())),
+                Some(old) => {
+                    let prior = cost(&k, old.as_deref());
+                    drop(old);
+                    claim.shrink(prior);
+                }
                 None if patch.len() >= budget.max_edits => {
                     return Err(Error::Limit("edit count"));
                 }

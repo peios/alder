@@ -40,7 +40,7 @@ pub(crate) fn cost(key: &[u8], value: Option<&[u8]>) -> usize {
 
 /// Staging credits for rows not yet merged into a transaction, such as a
 /// batch under construction. The credits return on drop, including during
-/// unwinding, unless [Pending::settle] transfers them.
+/// unwinding, unless [Pending::apply] transfers them.
 pub(crate) struct Claim {
     db: Arc<Inner>,
     bytes: usize,
@@ -144,19 +144,11 @@ impl Pending {
         Ok(())
     }
 
+    /// Reserve growth before a swap. The caller refunds any shrinkage
+    /// after it releases the old value.
     fn reserve(&self, obs: usize, old: usize, new: usize) -> Result<()> {
         self.fits(obs, old, new)?;
-        self.db.staging.replace(old, new)
-    }
-
-    /// Replace `prior` of this transaction's charge with `next`, consuming
-    /// the claim in the same atomic step so its credits are never free.
-    /// On failure the claim and the charge are unchanged.
-    fn settle(&mut self, claim: &mut Claim, prior: usize, next: usize) -> Result<()> {
-        self.db.staging.replace(claim.bytes + prior, next)?;
-        claim.bytes = 0;
-        self.bytes = self.bytes - prior + next;
-        Ok(())
+        self.db.staging.replace(0, new.saturating_sub(old))
     }
 
     pub(crate) fn observe(&self, key: &Bytes) -> Result<()> {
@@ -191,6 +183,7 @@ impl Pending {
                 *token = Some(tracker.ranges.len());
                 tracker.ranges.push(range)
             }
+            self.db.staging.refund(prior.saturating_sub(next));
         }
         Ok(())
     }
@@ -247,14 +240,19 @@ impl Pending {
         let prior = before.map_or(0, |v| cost(&key, v.as_deref()));
         let next = cost(&key, value);
         self.reserve(self.observations(), prior, next)?;
-        self.bytes = self.bytes - prior + next;
+        // Keep the larger charge through the swap. On unwind the pending
+        // transaction still owns all credits acquired up to that point.
+        self.bytes += next.saturating_sub(prior);
         self.changes.insert(key, value.map(Arc::from));
+        let released = prior.saturating_sub(next);
+        self.bytes -= released;
+        self.db.staging.refund(released);
         Ok(())
     }
 
     /// Atomically stage a row and its index entries, or leave all unchanged.
-    /// The claim must already cover the batch. On success it is transferred
-    /// and the credits of replaced rows return. On failure it is untouched.
+    /// The claim must cover the batch exactly. After a successful merge
+    /// it owns the old rows' credits until drop. On failure it is untouched.
     pub(crate) fn apply(&mut self, changes: Changes, claim: &mut Claim) -> Result<()> {
         let (mut prior, mut next, mut count) = (0, 0, self.count());
         for (k, v) in &changes {
@@ -269,8 +267,13 @@ impl Pending {
             return Err(Error::Limit("transaction edits"));
         }
         self.fits(self.observations(), prior, next)?;
-        self.settle(claim, prior, next)?;
+        // The batch has already reserved every new row. Transfer those
+        // credits directly, refunding the old ones only after the map has
+        // released its references. No capacity check can fail in the swap.
+        assert_eq!(claim.bytes, next);
         self.changes.extend(changes);
+        self.bytes = self.bytes - prior + next;
+        claim.bytes = prior;
         Ok(())
     }
 
@@ -293,6 +296,13 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.db.staging.refund(self.bytes());
+        // A large batch may take time to destroy. Other writers may
+        // start allocating the instant the shared credits are returned.
+        let charge = self.bytes();
+        drop(self.reads.take());
+        drop(std::mem::take(&mut self.changes));
+        drop(std::mem::take(&mut self.appends));
+        drop(std::mem::take(&mut self.dropped));
+        self.db.staging.refund(charge);
     }
 }

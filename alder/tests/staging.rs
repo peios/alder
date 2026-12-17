@@ -4,6 +4,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Barrier;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 /// Counts allocations made by the current thread only, so tests running
 /// in parallel do not disturb each other.
@@ -11,7 +12,11 @@ struct Counting;
 
 thread_local! {
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+    static HOLD_FREE: Cell<bool> = const { Cell::new(false) };
 }
+
+const LARGE: usize = 1 << 20;
+static FREE: AtomicUsize = AtomicUsize::new(0);
 
 // SAFETY: every call forwards to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
@@ -22,6 +27,14 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // Only the armed worker can stop here. Don't allocate, lock,
+        // call the database or unwind in an allocator hook.
+        if layout.size() >= LARGE && HOLD_FREE.try_with(|b| b.replace(false)).unwrap_or(false) {
+            FREE.store(1, SeqCst);
+            while FREE.load(SeqCst) == 1 {
+                std::hint::spin_loop();
+            }
+        }
         // SAFETY: the caller upholds the `GlobalAlloc` contract.
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -138,6 +151,52 @@ fn apply_is_refused_before_the_batch_is_built() -> alder::Result<()> {
     pressure(r);
     assert!(bytes < 4096, "{bytes}");
     balanced(&db, &[&tx]);
+    Ok(())
+}
+
+#[test]
+fn a_second_writer_cannot_spend_credits_for_a_value_still_being_freed() -> alder::Result<()> {
+    let limit = LARGE + 1024;
+    let (db, s) = open(limit, limit)?;
+    let big = vec![0; LARGE];
+    let mut early = Vec::new();
+    for case in ["abort", "put", "apply", "repeated", "rejected"] {
+        let mut tx = db.write()?;
+        if matches!(case, "abort" | "put" | "apply") {
+            tx.put(&s, "a", &big)?;
+        }
+        FREE.store(0, SeqCst);
+        let (s, value) = (&s, big.as_slice());
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                HOLD_FREE.set(true);
+                match case {
+                    "abort" => drop(tx),
+                    "put" => tx.put(s, "a", []).unwrap(),
+                    "apply" => tx.apply(s, [("a", None::<&[u8]>)]).unwrap(),
+                    "repeated" => tx.apply(s, [("a", Some(value)), ("a", None)]).unwrap(),
+                    _ => assert!(
+                        tx.apply(s, [("a", Some(value)), ("b", Some(value))])
+                            .is_err()
+                    ),
+                }
+            });
+            // These private edits hold no database locks. Release the worker
+            // before any assertion, even when the expected free never ran.
+            while FREE.load(SeqCst) == 0 && !worker.is_finished() {
+                std::thread::yield_now();
+            }
+            let held = catch_unwind(AssertUnwindSafe(|| db.stats().staging_bytes));
+            let armed = FREE.swap(2, SeqCst);
+            worker.join().unwrap();
+            assert_eq!(armed, 1, "no large value dropped on {case}");
+            if held.unwrap() < LARGE {
+                early.push(case);
+            }
+        });
+        assert_eq!(db.stats().staging_bytes, 0);
+    }
+    assert!(early.is_empty(), "early staging refunds on {early:?}");
     Ok(())
 }
 
