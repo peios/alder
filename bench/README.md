@@ -59,7 +59,20 @@ baselines. Allow space for temporary databases and write traffic.
 python3 bench/sweep.py overlap burst parallel interference \
   --engines alder,redb,redb-group,fjall,fjall-group,alder-extended \
   --rounds 5 --set warmup=400 > comparison.csv 2> commands.log
+python3 bench/compare.py comparison.csv --cases 33 --rounds 5 \
+  --engines alder,redb,redb-group,fjall,fjall-group,alder-extended > summary.csv
 ```
+
+The summary checks that every durable workload has one row per expected
+engine and seed, and that each pair completed the same number of operations
+and renames. Use the same engine list, starting seed and round count in
+both commands. Each workload uses the non-Alder engine with the highest
+median drained throughput as its reference. The ratios divide each seed's
+drained throughput by that reference's result for the same seed. A ratio
+above one means higher throughput. The minimum and maximum show the spread
+of those ratios. Other columns report medians across runs, including the
+median of each run's p99. For scheduled arrivals, look first at latency
+and the counts that exceed the thresholds.
 
 - `alder` uses the compact log and `alder-extended` the larger paired copy
   areas. Both use serializable transactions and durable commits by default.
