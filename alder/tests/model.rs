@@ -1468,15 +1468,18 @@ fn partial_iteration_across_chunks_ignores_prefetched_rows() {
         &["k129\0", "k130", "k200", "k299"],
     );
     exact(&rows, take(128), &["k127"], &["k128"]);
-    // A leaked cursor still protects everything it returned.
-    let leaked = |t: &ReadTransaction, d: &Store| {
+    let reverse_five = |t: &ReadTransaction, d: &Store| {
         let mut c = t.cursor(d, Scan::all().reverse()).unwrap();
         for _ in 0..5 {
             c.next().unwrap().unwrap();
         }
-        std::mem::forget(c);
     };
-    exact(&rows, leaked, &["k295", "k299", "k3"], &["k294", "k000"]);
+    exact(
+        &rows,
+        reverse_five,
+        &["k295", "k299", "k3"],
+        &["k294", "k000"],
+    );
 }
 
 #[test]

@@ -751,6 +751,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cursor_protects_rows_before_drop() -> Result<()> {
+        let db = crate::Database::memory()?;
+        let store = db.create_store("data")?;
+        let mut setup = db.write()?;
+        for key in [b"a", b"c", b"e"] {
+            setup.put(&store, key, b"value")?;
+        }
+        setup.commit()?;
+
+        let tx = db.write()?;
+        let history = crate::history::History::default();
+        let conflicts = |key: &[u8]| {
+            let earlier = Changes::from([(tx.checked_key(&store, key).unwrap(), None)]);
+            let pending = tx.read.pending.as_deref().unwrap();
+            pending.conflict(tx.seq, &history, &earlier)
+        };
+        // Safe callers can forget a cursor. Each next() must register the
+        // observed span immediately, even if the destructor never runs.
+        let mut cursor = tx.key_cursor(&store, crate::Scan::all().reverse())?;
+        assert!(!conflicts(b"z"));
+        assert_eq!(cursor.next().unwrap()?, b"e");
+        assert!(conflicts(b"z") && conflicts(b"e"));
+        assert!(!conflicts(b"d") && !conflicts(b"c"));
+        assert_eq!(cursor.next().unwrap()?, b"c");
+        assert!(conflicts(b"d") && conflicts(b"c"));
+        assert!(!conflicts(b"a"));
+        Ok(())
+    }
+
+    #[test]
     fn estimates_cover_edits_and_stamps_but_ignore_reads() -> Result<()> {
         let db = crate::Database::memory()?;
         let rows = db.create_store("data")?;
