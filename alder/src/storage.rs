@@ -409,7 +409,7 @@ impl Storage {
         durable: bool,
         spend: bool,
     ) -> Result<(Tree, usize)> {
-        self.prepare(pager, changes, last, spend, 0)?
+        self.prepare(&pager.into(), changes, last, spend, 0)?
             .0
             .commit(durable)
     }
@@ -419,7 +419,7 @@ impl Storage {
     /// but cannot checkpoint, replace the tree or substitute another log.
     pub(crate) fn prepare<'a>(
         &'a mut self,
-        pager: &Pager,
+        pager: &crate::pager::Input<'_>,
         changes: &'a Changes,
         last: u64,
         spend: bool,
@@ -445,7 +445,7 @@ impl Storage {
         // grouping the replay engine will see. Never accept a caller's plan.
         let (plan, before) = self
             .current
-            .edit_recording(pager, changes, self.limits.dirty, before_bytes)
+            .edit_from(pager, changes, self.limits.dirty, before_bytes)
             .map_err(|e| match e {
                 Error::Pressure(crate::Pressure::Planning { .. }) if !self.pending() => {
                     Error::Limit("dirty memory budget")

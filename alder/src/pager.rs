@@ -1,5 +1,7 @@
 //! Cache only immutable blocks identified by the complete on-disk reference.
 //! A stale reader cannot put the former contents of a reused slot into a new view.
+mod prefetch;
+pub(crate) use prefetch::{Input, Prefetch};
 #[cfg(test)]
 mod tests;
 use crate::device::{Device, FileId};
@@ -210,6 +212,8 @@ pub(crate) struct Pager {
     shards: Box<[Shard]>,
     owner: Arc<()>,
     reads: AtomicU64,
+    cached: AtomicBool,
+    prefetches: Arc<AtomicUsize>,
 }
 
 impl Pager {
@@ -244,6 +248,8 @@ impl Pager {
             shards: (0..n).map(|_| Shard::default()).collect(),
             owner: Arc::new(()),
             reads: AtomicU64::new(0),
+            cached: AtomicBool::new(false),
+            prefetches: Arc::default(),
         };
         pager.resize(capacity);
         pager
@@ -251,6 +257,7 @@ impl Pager {
 
     pub(crate) fn resize(&self, bytes: usize) {
         let n = bytes / FRAME_COST;
+        self.cached.store(n > 0, Relaxed);
         for (i, shard) in self.shards.iter().enumerate() {
             shard
                 .clock
@@ -258,6 +265,18 @@ impl Pager {
                 .unwrap()
                 .resize(n / SHARDS + usize::from(i < n % SHARDS));
         }
+    }
+
+    pub(crate) fn has_cache(&self) -> bool {
+        self.cached.load(Relaxed)
+    }
+
+    pub(crate) fn prefetch_full(&self) -> bool {
+        self.prefetch_count() >= prefetch::MAX_FRAMES
+    }
+
+    pub(crate) fn prefetch_count(&self) -> usize {
+        self.prefetches.load(Relaxed)
     }
 
     pub(crate) fn stats(&self) -> (usize, u64, u64) {

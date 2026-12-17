@@ -8,6 +8,8 @@
 //! channels while a reader is held, and the hold is released on drop, so a failure ends in a
 //! message rather than a hang. Elapsed time is never asserted.
 
+mod prefetch;
+
 use crate::device::{Device, FileId};
 use crate::fault::{FaultDevice, Image};
 use crate::{
@@ -41,6 +43,7 @@ thread_local! {
     static ARM: Cell<Option<usize>> = const { Cell::new(None) };
     static HOLD_SYNC: Cell<bool> = const { Cell::new(false) };
     static PANIC_SYNC: Cell<bool> = const { Cell::new(false) };
+    static FAIL_READ: Cell<bool> = const { Cell::new(false) };
     /// Data reads made by this thread.
     static SEEN: Cell<usize> = const { Cell::new(0) };
 }
@@ -83,6 +86,9 @@ impl Device for Trap {
     fn read(&self, f: FileId, o: u64, b: &mut [u8]) -> io::Result<()> {
         if f == FileId::Data {
             SEEN.set(SEEN.get() + 1);
+            if FAIL_READ.replace(false) {
+                return Err(io::Error::other("injected read failure"));
+            }
             match ARM.get() {
                 Some(0) => {
                     ARM.set(None);

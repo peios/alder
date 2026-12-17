@@ -91,6 +91,61 @@ fn write(device: &FaultDevice, slot: u64, value: u8) -> Block {
 }
 
 #[test]
+fn prefetched_pages_are_scoped_to_the_pager_and_complete_pointer() {
+    let device = Arc::new(FaultDevice::new(Image::empty()));
+    let pager = Pager::new(Some(device.clone()), 0);
+    let mut pages = Prefetch::default();
+    let original = write(&device, 2, 42);
+    pages.fetch(&pager, original).unwrap().unwrap();
+    let replacement = write(&device, 2, 24);
+    let input = Input::group(&pager, [&pages].into_iter());
+    assert_eq!(input.fetch(original).unwrap().value(0), [42]);
+    assert_eq!(input.fetch(replacement).unwrap().value(0), [24]);
+    let raw = Block {
+        height: 0,
+        ..original
+    };
+    assert!(matches!(input.fetch(raw), Err(Error::Corrupt(_))));
+    drop(input);
+
+    let other = Pager::new(Some(device), 0);
+    assert!(pages.fetch(&other, original).unwrap().is_none());
+    let unrelated = Input::group(&other, [&pages].into_iter());
+    assert!(matches!(unrelated.fetch(original), Err(Error::Corrupt(_))));
+    drop(unrelated);
+    drop(pages);
+    assert_eq!(pager.prefetch_count(), 0);
+    assert_eq!(other.prefetch_count(), 0);
+}
+
+#[test]
+fn bounded_prefetch_resumes_as_soon_as_a_request_leaves() {
+    let device = Arc::new(FaultDevice::new(Image::empty()));
+    let pager = Pager::new(Some(device.clone()), 0);
+    let blocks: Vec<_> = (2..19).map(|i| write(&device, i, i as u8)).collect();
+    let mut writers: [Prefetch; 4] = Default::default();
+    for writer in &mut writers {
+        for &at in &blocks[..16] {
+            assert!(writer.fetch(&pager, at).unwrap().is_some());
+        }
+        assert!(writer.fetch(&pager, blocks[16]).unwrap().is_none());
+    }
+    assert_eq!(pager.prefetch_count(), 64);
+    let mut next = Prefetch::default();
+    assert!(next.fetch(&pager, blocks[16]).unwrap().is_none());
+    writers[0] = Prefetch::default();
+    assert_eq!(pager.prefetch_count(), 48);
+    assert!(next.fetch(&pager, blocks[16]).unwrap().is_some());
+    let wrong = Block {
+        digest: [0; 16],
+        ..blocks[0]
+    };
+    assert!(matches!(next.fetch(&pager, wrong), Err(Error::Corrupt(_))));
+    drop((writers, next));
+    assert_eq!(pager.prefetch_count(), 0);
+}
+
+#[test]
 fn hint_is_scoped_to_full_reference_and_open_device() {
     let device = Arc::new(FaultDevice::new(Image::empty()));
     let pager = Pager::new(Some(device.clone()), FRAME_COST * SHARDS * 2);

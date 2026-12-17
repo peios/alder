@@ -18,7 +18,7 @@ pub(crate) use edit::Plan;
 
 use crate::format::{Block, Bytes};
 use crate::page::{Kind, Page};
-use crate::pager::{Cached, Pager};
+use crate::pager::{Cached, Input, Pager, Prefetch};
 use crate::range::Interval;
 use crate::{Error, Result};
 use blob::Blob;
@@ -93,6 +93,10 @@ impl Link {
     }
 
     fn frame(&self, src: &Pager) -> Result<Frame<'_>> {
+        self.prepared_frame(&src.into())
+    }
+
+    fn prepared_frame(&self, src: &Input<'_>) -> Result<Frame<'_>> {
         match self {
             Self::Dirty(n) => Ok(Frame::Resident(n)),
             Self::Disk(block) => Ok(Frame::Fetched(src.fetch(*block)?)),
@@ -271,20 +275,58 @@ impl Tree {
     pub(crate) fn lookup(
         &self,
         src: &Pager,
-        mut key: &[u8],
+        key: &[u8],
         out: Option<&mut Vec<u8>>,
     ) -> Result<bool> {
+        self.lookup_from(&src.into(), key, out)
+    }
+
+    fn lookup_from(&self, src: &Input<'_>, key: &[u8], out: Option<&mut Vec<u8>>) -> Result<bool> {
+        let mut found = false;
+        self.follow(
+            key,
+            |b| src.fetch(b).map(Some),
+            |leaf, i| {
+                found = true;
+                if let Some(out) = out {
+                    leaf.load(i, src.pager, out)?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(found)
+    }
+
+    /// Omit any value read. Stop as soon as the frame allowance is full.
+    pub(crate) fn prefetch(&self, src: &Pager, key: &[u8], saved: &mut Prefetch) -> Result<bool> {
+        self.follow(key, |b| saved.fetch(src, b), |_, _| Ok(()))
+    }
+
+    /// A miss completes the walk. Only a fetch declined by the caller
+    /// returns false. Keep routing through suffixes identical for both paths.
+    fn follow(
+        &self,
+        mut key: &[u8],
+        mut fetch: impl FnMut(Block) -> Result<Option<Arc<Cached>>>,
+        found: impl FnOnce(LeafView<'_>, usize) -> Result<()>,
+    ) -> Result<bool> {
         let Some(mut link) = self.root.as_ref() else {
-            return Ok(false);
+            return Ok(true);
         };
         // Borrow resident links down to the leaf. Only disk and
         // segmented-key transitions need an owned temporary.
         let mut owned;
         for _ in 0..MAX_DEPTH {
-            let frame = link.frame(src)?;
+            let frame = match link {
+                Link::Dirty(n) => Frame::Resident(n),
+                Link::Disk(at) => match fetch(*at)? {
+                    Some(page) => Frame::Fetched(page),
+                    None => return Ok(false),
+                },
+            };
             if let Some(leaf) = frame.leaf() {
                 let Ok(i) = leaf.page.search(&key[..key.len().min(SEGMENT)]) else {
-                    return Ok(false);
+                    return Ok(true);
                 };
                 if key.len() >= SEGMENT {
                     owned = leaf.subtree(i)?;
@@ -292,9 +334,7 @@ impl Tree {
                     key = &key[SEGMENT..];
                     continue;
                 }
-                if let Some(out) = out {
-                    leaf.load(i, src, out)?;
-                }
+                found(leaf, i)?;
                 return Ok(true);
             }
             let index = frame.route(key);
@@ -309,9 +349,14 @@ impl Tree {
         Err(Error::Corrupt("tree exceeds maximum depth"))
     }
 
+    #[cfg(test)]
     pub(crate) fn get(&self, src: &Pager, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get_from(&src.into(), key)
+    }
+
+    pub(crate) fn get_from(&self, src: &Input<'_>, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut out = Vec::new();
-        Ok(self.get_into(src, key, &mut out)?.then_some(out))
+        Ok(self.lookup_from(src, key, Some(&mut out))?.then_some(out))
     }
 
     pub(crate) fn scan(&self, src: &Pager, range: &Interval, chunk: Chunk) -> Result<Vec<Row>> {

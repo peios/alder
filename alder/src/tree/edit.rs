@@ -7,7 +7,7 @@ use super::{
 };
 use crate::format::{Block, Bytes, Changes, INTERNAL_KEY, MAX_VALUE};
 use crate::page::{Kind, Page, SplitEntry};
-use crate::pager::Pager;
+use crate::pager::{Input, Pager};
 use crate::{Error, Result};
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -28,7 +28,7 @@ pub(crate) struct Plan {
 }
 
 struct Patch<'a> {
-    src: &'a Pager,
+    src: &'a Input<'a>,
     retired: Vec<u64>,
     remaining: usize,
     capture: capture::Capture<'a>,
@@ -136,6 +136,16 @@ impl Tree {
         bytes: usize,
         before_bytes: usize,
     ) -> Result<(Plan, Option<Changes>)> {
+        self.edit_from(&src.into(), edits, bytes, before_bytes)
+    }
+
+    pub(crate) fn edit_from(
+        &self,
+        src: &Input<'_>,
+        edits: &Changes,
+        bytes: usize,
+        before_bytes: usize,
+    ) -> Result<(Plan, Option<Changes>)> {
         if edits.is_empty() {
             return Ok((
                 Plan {
@@ -224,7 +234,7 @@ impl Patch<'_> {
         // An untouched child can be either resident or already checkpointed.
         // The choice must not affect which levels disappear during replay.
         while root.height() > 1 {
-            let frame = root.frame(self.src)?;
+            let frame = root.prepared_frame(self.src)?;
             if frame.leaf().is_some() || frame.count() != 1 {
                 break;
             }
@@ -256,7 +266,7 @@ impl Patch<'_> {
         if let Link::Disk(block) = old {
             self.retire(block.slot)?;
         }
-        let frame = old.frame(self.src)?;
+        let frame = old.prepared_frame(self.src)?;
         match &frame {
             Frame::Resident(node) => {
                 if let NodeKind::Leaf(leaf) = &node.kind {
@@ -637,10 +647,11 @@ impl Patch<'_> {
                         } else {
                             let blob = Blob::decode(raw)?;
                             if self.capture.charge(blob.len()) {
-                                let bytes = blob.visit_read(self.src, |at| self.retire(at.slot))?;
+                                let bytes =
+                                    blob.visit_read(self.src.pager, |at| self.retire(at.slot))?;
                                 self.capture.push(key, Some(bytes));
                             } else {
-                                blob.visit(self.src, |at| self.retire(at.slot))?;
+                                blob.visit(self.src.pager, |at| self.retire(at.slot))?;
                             }
                         }
                     }

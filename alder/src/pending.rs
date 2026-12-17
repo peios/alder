@@ -99,6 +99,27 @@ impl Pending {
         self.changes.len() + self.appends.len()
     }
 
+    /// Point reads already brought their targets into the cache. A scan
+    /// can cover arbitrarily many writes. Skip the hint for a writer with
+    /// many scans rather than walking an unbounded list for each key.
+    pub(crate) fn blind_keys<'a>(&'a self, cached: bool, mut visit: impl FnMut(&'a [u8])) {
+        let observed = self
+            .reads
+            .as_ref()
+            .filter(|_| cached)
+            .map(|r| r.lock().unwrap());
+        if observed.as_ref().is_some_and(|r| r.ranges.len() > 16) {
+            return;
+        }
+        for key in self.changes.keys() {
+            if observed.as_ref().is_none_or(|r| {
+                !r.points.contains(key) && !r.ranges.iter().any(|s| !s.before(key) && !s.after(key))
+            }) {
+                visit(key);
+            }
+        }
+    }
+
     /// Estimated payload if all edits pass validation. Journal keys already
     /// carry their full stamped length in the staging charge.
     pub(crate) fn log_body(&self) -> usize {

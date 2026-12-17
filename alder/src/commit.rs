@@ -4,6 +4,7 @@
 use crate::engine::{Inner, Published};
 use crate::format::{Changes, MAX_EDITS};
 use crate::lease::{Gate, Registry};
+use crate::pager::{Input, Prefetch};
 use crate::pending::Pending;
 #[cfg(test)]
 use crate::storage::COPY_BODY;
@@ -141,6 +142,7 @@ enum Reply {
 
 struct Request {
     tx: ReadTransaction,
+    prefetched: Prefetch,
     queued: Option<Instant>,
     level: Durability,
     spend: bool,
@@ -257,10 +259,10 @@ struct HistoryRequest {
 }
 
 impl HistoryRequest {
-    fn load(mut self, tree: &Tree, pager: &crate::pager::Pager) -> Result<Changes> {
+    fn load(mut self, tree: &Tree, pager: &Input<'_>) -> Result<Changes> {
         if let Some(mut left) = self.load_bytes {
             for (k, value) in &mut self.rows {
-                let old = tree.get(pager, k)?;
+                let old = tree.get_from(pager, k)?;
                 let bytes = old.as_ref().map_or(0, Vec::len);
                 left = left.checked_sub(bytes).ok_or_else(|| {
                     Error::Pressure(Pressure::History {
@@ -339,6 +341,62 @@ impl Published {
 }
 
 impl Inner {
+    /// Keep likely misses off the serial queue. Probe only small writes,
+    /// and never retain a physical root while waiting to publish.
+    fn prefetch(&self, tx: &ReadTransaction) -> Result<Prefetch> {
+        const MAX_EDITS: usize = 64;
+        let mut saved = Prefetch::default();
+        let p = tx.pending.as_deref().unwrap();
+        if !self.persistent
+            || p.catalog_changed
+            || !(1..=MAX_EDITS).contains(&p.count())
+            || self.pager.prefetch_full()
+        {
+            return Ok(saved);
+        }
+        let mut keys = [&[][..]; MAX_EDITS];
+        let mut n = 0;
+        p.blind_keys(self.pager.has_cache(), |k| {
+            keys[n] = k;
+            n += 1;
+        });
+        let keys = &keys[..n];
+        if keys.is_empty() && p.appends.is_empty() {
+            return Ok(saved);
+        }
+        let view = self.visible.read().map_err(|_| Error::Stopped)?;
+        tx.check()?;
+        if view.catalog_epoch != tx.catalog_epoch
+            || (view.seq != tx.seq
+                && keys
+                    .iter()
+                    .any(|k| view.history.before(tx.seq, k).is_some()))
+        {
+            return Ok(saved);
+        }
+        let _pin = self.pager.pin(view.bank);
+        let tree = view.tree.clone();
+        drop(view);
+        for &key in keys {
+            if !tree.prefetch(&self.pager, key, &mut saved)? {
+                return Ok(saved);
+            }
+        }
+        // Journal stamps are assigned only when the publisher accepts
+        // the group. The right edge is a hint, never a proposed stamp.
+        for (i, (id, _)) in p.appends.iter().take(16).enumerate() {
+            if p.appends[..i].iter().any(|(prev, _)| prev == id) {
+                continue;
+            }
+            let mut tail = [0xff; 28];
+            tail[..16].copy_from_slice(id);
+            if !tree.prefetch(&self.pager, &tail, &mut saved)? {
+                break;
+            }
+        }
+        Ok(saved)
+    }
+
     pub(crate) fn submit(
         self: &Arc<Self>,
         tx: ReadTransaction,
@@ -346,6 +404,11 @@ impl Inner {
         spend: bool,
     ) -> Result<Receipt> {
         let mut request = Request {
+            prefetched: self.prefetch(&tx).inspect_err(|e| {
+                if matches!(e, Error::Corrupt(_)) {
+                    self.stop();
+                }
+            })?,
             tx,
             queued: None,
             level,
@@ -503,15 +566,16 @@ impl Inner {
         drop(view);
 
         let publication = if let Some(storage) = disk {
+            let input = Input::group(
+                &self.pager,
+                jobs.iter()
+                    .filter(|j| matches!(j.result, Some(Ok(_))))
+                    .map(|j| &j.prefetched),
+            );
             // A reader can register at the current release point during
             // I/O. Allow for that reader in the same pass as the edits.
-            let (plan, captured) = storage.prepare(
-                &self.pager,
-                &group.changes,
-                group.end,
-                jobs[0].spend,
-                remaining,
-            )?;
+            let (plan, captured) =
+                storage.prepare(&input, &group.changes, group.end, jobs[0].spend, remaining)?;
             match captured {
                 Some(before) if self.visible.read().unwrap().fits_latest(&before) => {
                     let (tree, built) = plan.commit(group.level == Durability::Durable)?;
@@ -527,7 +591,7 @@ impl Inner {
                     // only if the currently open views fit. A durable commit
                     // also releases history held solely for weak durability.
                     group.level = Durability::Durable;
-                    self.publish_tight(plan, needs_sync, captured, &group.changes, jobs)?
+                    self.publish_tight(plan, needs_sync, captured, &group.changes, jobs, &input)?
                 }
             }
         } else {
@@ -542,7 +606,7 @@ impl Inner {
             let newest = self.newest_other(jobs);
             let load = |v: &Published| {
                 v.required(newest, &group.changes, None)?
-                    .load(&tree, &self.pager)
+                    .load(&tree, &(&self.pager).into())
             };
             let before = match load(&view) {
                 Err(Error::Pressure(_)) => {
@@ -599,6 +663,7 @@ impl Inner {
         captured: Option<Changes>,
         edits: &Changes,
         jobs: &[Request],
+        input: &Input<'_>,
     ) -> Result<Publication<'_>> {
         // Release any history held only for the previous durable boundary.
         if needs_sync {
@@ -620,7 +685,7 @@ impl Inner {
         // reading through both the old-value fetches and the log flush.
         view.admission_paused = true;
         drop(view);
-        let result = request.load(&tree, &self.pager).and_then(|before| {
+        let result = request.load(&tree, input).and_then(|before| {
             let (next, built) = plan.commit(true)?;
             Ok((next, built, before))
         });
@@ -699,6 +764,7 @@ mod tests {
             tx.append(&journal, [])?;
             Ok(Request {
                 tx: tx.read,
+                prefetched: Prefetch::default(),
                 queued: None,
                 level: Durability::Durable,
                 spend: false,

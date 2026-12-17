@@ -86,6 +86,7 @@ impl Database {
             },
             allocator_bytes: disk.overhead,
             cache_bytes,
+            prefetch_pages: db.pager.prefetch_count(),
             page_reads,
             cache_hits,
             data_file_bytes: disk.data_len,
@@ -172,6 +173,9 @@ pub struct Stats {
     pub allocator_bytes: usize,
     /// Estimated clean page cache bytes.
     pub cache_bytes: usize,
+    /// Tree pages being fetched or retained by submitting writers. At most
+    /// 64 per database, including any references shared with the cache.
+    pub prefetch_pages: usize,
     /// Physical block read requests, including those during open.
     pub page_reads: u64,
     /// Hits on resident pages, including those retained from checkpoints.
