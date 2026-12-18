@@ -1,6 +1,6 @@
 use super::*;
 use crate::fault::{FaultDevice, Image};
-use crate::page::{Entry, Kind};
+use crate::page::{ALLOCATION_UNIT, Entry, Kind};
 use std::sync::Barrier;
 use std::thread;
 
@@ -216,7 +216,7 @@ fn hint_is_scoped_to_full_reference_and_open_device() {
     let _ = pager.fetch(a).unwrap();
     let old = pager.fetch(a).unwrap();
     assert_eq!(pager.fetch(a).unwrap().value(0), [42]);
-    assert_eq!(pager.stats(), (512 + OVERHEAD, 1, 2));
+    assert_eq!(pager.stats(), (ALLOCATION_UNIT + OVERHEAD, 1, 2));
     let other = Pager::new(Some(device.clone()), FRAME_COST * SHARDS);
     let b = write(&device, a.slot, 24);
     // A second open must never borrow cached evidence from the first.
@@ -242,7 +242,7 @@ fn one_block_value_shares_budget_but_never_page_type_or_old_slot_bytes() {
     assert!(Arc::ptr_eq(&old, &pager.value(blob).unwrap()));
     assert_eq!(pager.stats(), (FRAME_COST, 1, 1));
     assert_eq!(pager.fetch(a).unwrap().value(0), [10]);
-    assert_eq!(pager.stats(), (512 + OVERHEAD, 2, 1));
+    assert_eq!(pager.stats(), (ALLOCATION_UNIT + OVERHEAD, 2, 1));
     let b = write(&device, 2, 11);
     let new = Block { height: 0, ..b };
     assert_ne!(*old, *pager.value(new).unwrap());
@@ -279,6 +279,25 @@ fn parked_thread_does_not_pin_page_bytes() {
 }
 
 #[test]
+fn two_half_frame_charges_share_one_shard_until_trim() {
+    let device = Arc::new(FaultDevice::new(Image::empty()));
+    // These pages each use just under 1,920 bytes. Rounding either up to
+    // 2 KiB would force one out after the per-entry overhead is counted.
+    let first = write_bytes(&device, 2, &[1; 1890]);
+    let second = write_bytes(&device, 2 + SHARDS as u64, &[2; 1890]);
+    let pager = Pager::new(Some(device), FRAME_COST * SHARDS);
+    for _ in 0..4 {
+        assert_eq!(pager.fetch(first).unwrap().value(0), [1; 1890]);
+        assert_eq!(pager.fetch(second).unwrap().value(0), [2; 1890]);
+    }
+    assert_eq!(pager.stats(), (FRAME_COST, 2, 6));
+    pager.resize(0);
+    assert_eq!(pager.stats(), (0, 2, 6));
+    assert_eq!(pager.fetch(first).unwrap().value(0), [1; 1890]);
+    assert_eq!(pager.stats(), (0, 3, 6));
+}
+
+#[test]
 fn second_chance_eviction_obeys_its_capacity() {
     let device = Arc::new(FaultDevice::new(Image::empty()));
     let at: Vec<_> = (0..6u8)
@@ -311,7 +330,7 @@ fn returning_miss_can_displace_hot_entries_without_bypassing_validation() {
         pager.fetch(*block).unwrap();
     }
     let before = pager.stats();
-    assert_eq!(before, (5 * (512 + OVERHEAD), 5, 5));
+    assert_eq!(before, (5 * (ALLOCATION_UNIT + OVERHEAD), 5, 5));
     let bypass = pager.fetch(big).unwrap();
     assert!(!bypass.resident.load(Relaxed));
     assert_eq!(pager.stats(), (before.0, 6, 5));

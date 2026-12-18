@@ -130,7 +130,7 @@ fn compact_images_recreate_every_byte_and_check_discarded_padding() {
         .unwrap()
         .unwrap();
         assert_eq!(size_of_val(&*compact), page.allocation());
-        assert!(size_of_val(&*compact) - page.used() < 512);
+        assert!(size_of_val(&*compact) - page.used() < ALLOCATION_UNIT);
         assert_eq!(compact.expand().bytes(), page.bytes());
         assert_eq!(compact.value(0), &payload[..len]);
         if page.used() < SIZE {

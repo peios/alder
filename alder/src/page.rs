@@ -59,7 +59,7 @@ use std::fmt;
 /// Size of every page in bytes.
 pub(crate) const SIZE: usize = 4096;
 /// Smallest allocation for a resident page, including all of its slots.
-pub(crate) const ALLOCATION_UNIT: usize = 512;
+pub(crate) const ALLOCATION_UNIT: usize = 128;
 
 const MAGIC: [u8; 4] = *b"ALDP";
 const VERSION: u8 = 1;
@@ -358,16 +358,21 @@ impl Page {
                 bytes: *bytes.first_chunk().unwrap(),
             })
         }
-        match self.allocation() {
-            ALLOCATION_UNIT => first::<ALLOCATION_UNIT>(&self.bytes),
-            1024 => first::<1024>(&self.bytes),
-            1536 => first::<1536>(&self.bytes),
-            2048 => first::<2048>(&self.bytes),
-            2560 => first::<2560>(&self.bytes),
-            3072 => first::<3072>(&self.bytes),
-            3584 => first::<3584>(&self.bytes),
-            _ => first::<SIZE>(&self.bytes),
+        // Coerce a fixed array to the slice-backed View. The original page
+        // stays on the stack and only the rounded prefix is allocated.
+        macro_rules! sizes {
+            ($($n:literal),+ $(,)?) => {
+                match self.allocation() {
+                    $($n => first::<$n>(&self.bytes),)+
+                    _ => unreachable!("invalid page allocation"),
+                }
+            };
         }
+        sizes!(
+            128, 256, 384, 512, 640, 768, 896, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 1920,
+            2048, 2176, 2304, 2432, 2560, 2688, 2816, 2944, 3072, 3200, 3328, 3456, 3584, 3712,
+            3840, 3968, 4096,
+        )
     }
 
     fn validate(bytes: &[u8; SIZE]) -> Option<()> {
