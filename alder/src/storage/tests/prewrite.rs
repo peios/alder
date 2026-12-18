@@ -192,6 +192,33 @@ fn a_failed_data_or_anchor_flush_never_loses_the_durable_prefix() -> Result<()> 
 }
 
 #[test]
+fn writeback_failure_stops_before_logging_the_next_group() -> Result<()> {
+    let mut t = base()?;
+    t.dev.inject(Fault::on(Call::Writeback).file(Data));
+    for i in 0..110 {
+        let seq = t.disk.seq();
+        match touch(&mut t, i) {
+            Ok(()) => continue,
+            Err(Error::Io(_)) => {
+                assert!(t.disk.stopped());
+                assert_eq!(t.disk.seq(), seq);
+                assert_eq!(t.dev.calls().last(), Some(&(Call::Writeback, Data)));
+                assert!(t.dev.image().has_unsynced(Data));
+                let image = t.dev.image();
+                for loss in [Survivors::Nothing, Survivors::Everything] {
+                    let restart = open(image.after_power_loss(loss))?;
+                    assert_eq!(restart.disk.seq(), seq);
+                    verify(&restart, i, false)?;
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    panic!("expected a writeback request");
+}
+
+#[test]
 fn an_early_data_write_failure_precedes_the_new_frame() -> Result<()> {
     let mut t = base()?;
     t.dev

@@ -910,6 +910,7 @@ pub(crate) enum Call {
     Write,
     Grow,
     Sync,
+    Writeback,
 }
 
 /// Selects device calls to fail. By default it fails the first matching call after injection.
@@ -1203,6 +1204,17 @@ impl Device for FaultDevice {
             ))),
             None => Ok(()),
         }
+    }
+
+    fn start_writeback(&self, offset: u64, bytes: usize) -> Result<()> {
+        let file = FileId::Data;
+        assert!(bytes > 0 && bytes <= 16 << 20);
+        let mut state = self.state();
+        assert!(offset >= 2 * PAGE as u64 && offset + bytes as u64 <= state.current.len(file));
+        // A successful hint carries no persistence guarantee.
+        state
+            .begin(Call::Writeback, file)
+            .map_or(Ok(()), |(e, _)| Err(e))
     }
 
     fn sync(&self, file: FileId) -> Result<()> {

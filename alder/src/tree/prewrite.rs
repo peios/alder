@@ -11,6 +11,7 @@ use std::sync::{Arc, Weak};
 pub(crate) struct Prewrite {
     leaves: Vec<(Weak<Node>, Option<Block>)>,
     next: usize,
+    offered: usize,
     step: usize,
     written: usize,
     reused: usize,
@@ -49,6 +50,7 @@ impl Prewrite {
         Ok(Self {
             leaves,
             next: 0,
+            offered: 0,
             step,
             written: 0,
             reused: 0,
@@ -84,6 +86,25 @@ impl Prewrite {
             self.next += 1;
         }
         Ok(())
+    }
+
+    /// Send each batch at most once. Ignore short tails and sparse runs
+    /// so that a foreground commit never asks for a file-wide walk.
+    pub(crate) fn writeback(&mut self) -> Option<std::ops::Range<u64>> {
+        const BATCH: usize = 128;
+        const MIN_WRITES: usize = 32;
+        const MAX_SPAN: u64 = (16 << 20) / crate::format::BLOCK_SIZE as u64;
+        if self.next - self.offered < BATCH && self.next < self.leaves.len() {
+            return None;
+        }
+        let pending = &self.leaves[self.offered..self.next];
+        self.offered = self.next;
+        let mut slots = pending.iter().filter_map(|(_, at)| at.map(|b| b.slot));
+        let first = slots.next()?;
+        let last = slots.next_back()?;
+        // Slots increase monotonically. Count the two endpoints as well
+        // as the written leaves in between. Skipped leaves have no slot.
+        (last - first < MAX_SPAN && slots.count() + 2 >= MIN_WRITES).then_some(first..last + 1)
     }
 
     /// The final tree can differ from the sampled tree. Claim a slot
@@ -123,5 +144,48 @@ impl Prewrite {
             .binary_search_by_key(&Arc::as_ptr(node), |(n, _)| n.as_ptr())
             .ok()?;
         self.leaves[index].1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hints_skip_gaps_and_small_tails_and_do_not_repeat() -> Result<()> {
+        let mut batch = Prewrite::new(&Tree::default(), 32)?;
+        let append = |first: u64, count: usize, stride: u64| {
+            (0..count).map(move |i| {
+                let at = Block {
+                    slot: first + stride * i as u64,
+                    height: 1,
+                    digest: [1; 16],
+                };
+                (Weak::new(), Some(at))
+            })
+        };
+        batch.leaves.extend(append(2, 128, 1));
+        batch.leaves.extend(append(200, 128, 64));
+        batch.leaves.extend(append(9000, 128, 2));
+        batch.leaves.extend(append(10000, 32, 1));
+        // Discard the first and last candidates of the first batch.
+        batch.leaves[0].1 = None;
+        batch.leaves[127].1 = None;
+        batch.next = 127;
+        assert_eq!(batch.writeback(), None);
+        batch.next = 128;
+        assert_eq!(batch.writeback(), Some(3..129));
+        assert_eq!(batch.writeback(), None);
+        batch.next = 256;
+        assert_eq!(batch.writeback(), None);
+        batch.next = 384;
+        assert_eq!(batch.writeback(), Some(9000..9255));
+        batch.next = batch.leaves.len();
+        assert_eq!(batch.writeback(), Some(10000..10032));
+        assert_eq!(batch.writeback(), None);
+        batch.leaves.extend(append(11000, 31, 1));
+        batch.next = batch.leaves.len();
+        assert_eq!(batch.writeback(), None);
+        Ok(())
     }
 }

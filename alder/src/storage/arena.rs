@@ -279,6 +279,12 @@ impl Arena {
             }))
         })?;
         batch.cursor = id;
+        if let Some(range) = batch.writeback() {
+            device.start_writeback(
+                range.start * BLOCK,
+                (range.end - range.start) as usize * BLOCK_SIZE,
+            )?;
+        }
         Ok(())
     }
 

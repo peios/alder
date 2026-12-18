@@ -108,6 +108,12 @@ pub(crate) trait Device: Send + Sync {
         self.sync(file)
     }
 
+    /// Invite the OS to start writing data pages. It may do nothing. The
+    /// checkpoint must still wait for all data before writing either anchor.
+    fn start_writeback(&self, _offset: u64, _bytes: usize) -> io::Result<()> {
+        Ok(())
+    }
+
     /// A complete checkpoint has retired the old log. This is only a hint
     /// about the OS cache. Correctness never depends on its effect.
     fn release_log_cache(&self) {}
@@ -353,6 +359,20 @@ impl Device for Files {
             .inspect_err(|_| self.poison())
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    fn start_writeback(&self, offset: u64, bytes: usize) -> io::Result<()> {
+        self.check_usable()?;
+        self.check_range(&self.data, offset, bytes, io::ErrorKind::InvalidInput)?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        writeback(&self.data.file, offset, bytes).inspect_err(|_| self.poison())
+    }
+
     #[cfg(target_os = "linux")]
     fn release_log_cache(&self) {
         // A large redo write can populate the cache with large folios.
@@ -361,6 +381,47 @@ impl Device for Files {
         // here and we only need to read them on a subsequent open.
         use rustix::fs::{Advice, fadvise};
         let _ = fadvise(&self.log.file, 0, None, Advice::DontNeed);
+    }
+}
+
+// rustix has no wrapper for sync_file_range. Use only the Linux libc ABI
+// with signed 64-bit offsets. No pointers or kernel-owned state escape.
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    any(target_env = "gnu", target_env = "musl")
+))]
+#[allow(unsafe_code)]
+fn writeback(file: &File, offset: u64, bytes: usize) -> io::Result<()> {
+    use rustix::io::Errno;
+    use std::ffi::{c_int, c_uint};
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn sync_file_range(fd: c_int, offset: i64, len: i64, flags: c_uint) -> c_int;
+    }
+    // SYNC_FILE_RANGE_WRITE alone does not wait for completion or consume
+    // errors from an earlier writeback. Never add WAIT_BEFORE or WAIT_AFTER.
+    const WRITE: c_uint = 2;
+    // SAFETY: the borrowed file keeps its descriptor open. check_range
+    // bounded both scalars by MAX_LEN and the length is nonzero.
+    if unsafe { sync_file_range(file.as_raw_fd(), offset as i64, bytes as i64, WRITE) } == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    match Errno::from_io_error(&err) {
+        // Unavailable, filtered, interrupted or would block. Let the
+        // ordinary data barrier do all the work in these cases.
+        Some(
+            Errno::NOSYS
+            | Errno::PERM
+            | Errno::ACCESS
+            | Errno::OPNOTSUPP
+            | Errno::INVAL
+            | Errno::INTR
+            | Errno::AGAIN,
+        ) => Ok(()),
+        _ => Err(err),
     }
 }
 
@@ -1125,6 +1186,38 @@ mod tests {
         assert_eq!(files.len(FileId::Data).unwrap(), 8192);
         files.read(FileId::Data, 4090, &mut buf).unwrap();
         assert_eq!(&buf, b"across-a-page");
+    }
+
+    #[test]
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_env = "gnu", target_env = "musl")
+    ))]
+    fn writeback_only_covers_existing_data() -> io::Result<()> {
+        let dir = scratch();
+        let files = Files::create(&dir.path().join("db"))?;
+        let data = FileId::Data;
+        files.grow(data, 3 * 4096)?;
+        files.sync(data)?;
+        files.write(data, 8192, &[42; 4096])?;
+        files.start_writeback(8192, 4096)?;
+        files.start_writeback(8192, 0)?;
+        assert_kind(
+            files.start_writeback(8192, 4097),
+            io::ErrorKind::InvalidInput,
+        );
+        assert_kind(
+            files.start_writeback(u64::MAX, 1),
+            io::ErrorKind::InvalidInput,
+        );
+        files.sync_contents(data)?;
+        let mut read = [0; 4096];
+        files.read(data, 8192, &mut read)?;
+        assert_eq!(read, [42; 4096]);
+        assert_eq!(files.len(data)?, 3 * 4096);
+        assert_eq!(files.len(FileId::Log)?, 0);
+        Ok(())
     }
 
     #[test]

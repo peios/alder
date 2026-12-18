@@ -644,7 +644,7 @@ fn interruptions(layout: LogLayout) {
 fn failures(call: Call, index: usize) -> Vec<Fault> {
     let fault = Fault::any().after(index);
     match call {
-        Call::Len | Call::Read | Call::Sync => vec![fault],
+        Call::Len | Call::Read | Call::Sync | Call::Writeback => vec![fault],
         Call::Write => vec![fault, fault.partial(700), fault.partial(u64::MAX)],
         Call::Grow => vec![
             fault,
