@@ -38,7 +38,7 @@ pub(crate) trait Sink {
         Ok(at)
     }
 
-    fn sealed(&self, _at: Block, _page: &Page) {}
+    fn sealed(&self, _at: Block, _page: &View) {}
 }
 
 /// Separate the allocation containing the bytes from its weak control
@@ -500,7 +500,7 @@ impl Pager {
 
     /// A cache hit can reuse the exact bytes that were written. The full
     /// reference includes both the slot and its digest, even on slot reuse.
-    pub(crate) fn seed(&self, at: Block, page: &Page) {
+    pub(crate) fn seed(&self, at: Block, page: &View) {
         debug_assert_ne!(at.height, 0);
         if let Some(shard) = self.shards.get(at.slot as usize % SHARDS)
             && let Some(clock) = shard.cache.lock().unwrap().for_fill()

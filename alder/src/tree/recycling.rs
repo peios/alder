@@ -1,6 +1,7 @@
 //! Reuse allocations across queued publishers, even on different threads.
 //! The buffer follows the active turn. It dies when the queue empties.
-use super::{Leaf, Link, Node, NodeKind, Page};
+use super::{Leaf, Link, Node, NodeKind};
+use crate::page::View;
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -13,9 +14,15 @@ impl Buffers {
 
     /// Also cap the handoff if the host shrank the budget between turns.
     pub(crate) fn limit(&mut self, budget: usize) -> usize {
-        let limit = ((budget / 8).min(8 << 20)) / (size_of::<Leaf>() + size_of::<Node>() + 32);
+        // A spare can still hold a full page. Bound the pool as if each did.
+        let limit = ((budget / 8).min(8 << 20)) / (Leaf::CHARGE + 16);
         self.0.truncate(limit);
         limit
+    }
+
+    #[cfg(test)]
+    pub(super) fn spares(&self) -> &[Arc<Node>] {
+        &self.0
     }
 
     pub(crate) fn collect(&mut self, old: super::Tree, budget: usize) {
@@ -47,25 +54,25 @@ impl Buffers {
         }
     }
 
-    pub(super) fn inline(&mut self, page: Page) -> Link {
+    /// Reuse a spare node and, when the sizes match, its page allocation.
+    pub(super) fn inline(&mut self, page: &View) -> Link {
         while let Some(mut node) = self.0.pop() {
             if let Some(n) = Arc::get_mut(&mut node) {
                 let NodeKind::Leaf(leaf) = &mut n.kind else {
                     unreachable!()
                 };
-                leaf.page = page;
+                if !leaf.page.overwrite(page) {
+                    *leaf = Leaf::new(page, Box::default(), Box::default());
+                }
+                debug_assert_eq!(n.memory, Leaf::CHARGE);
                 return Link::Dirty(node);
             }
         }
         Link::Dirty(Arc::new(Node {
             height: 1,
             dirty: 1,
-            memory: size_of::<Leaf>() + size_of::<Node>() + 16,
-            kind: NodeKind::Leaf(Box::new(Leaf {
-                page,
-                pending: Box::default(),
-                suffixes: Box::default(),
-            })),
+            memory: Leaf::CHARGE,
+            kind: NodeKind::Leaf(Leaf::new(page, Box::default(), Box::default())),
         }))
     }
 }

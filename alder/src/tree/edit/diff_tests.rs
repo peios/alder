@@ -301,7 +301,7 @@ fn ref_leaves(items: Vec<RefItem<'_>>, remaining: &mut usize) -> Result<Vec<Chil
     let mut result = Vec::new();
     while start < entries.len() {
         let n = group_len(&entries[start..]);
-        let mut memory = size_of::<Leaf>() + size_of::<Node>() + 16;
+        let mut memory = size_of::<Leaf<[u8; crate::page::SIZE]>>() + size_of::<Node>() + 16;
         let mut shared = 0;
         let mut dirty = 1;
         let mut pending = Vec::new();
@@ -348,11 +348,7 @@ fn ref_leaves(items: Vec<RefItem<'_>>, remaining: &mut usize) -> Result<Vec<Chil
                 .max()
                 .unwrap_or_default()
                 .saturating_add(1),
-            kind: NodeKind::Leaf(Box::new(Leaf {
-                page,
-                pending: pending.into(),
-                suffixes: suffixes.into(),
-            })),
+            kind: NodeKind::Leaf(Leaf::new(&page, pending.into(), suffixes.into())),
             memory,
             dirty,
         };
@@ -400,7 +396,16 @@ fn assert_links_identical(got: &Link, want: &Link) {
                     }
                 }
                 (NodeKind::Leaf(la), NodeKind::Leaf(lb)) => {
-                    assert_eq!(la.page.bytes(), lb.page.bytes(), "leaf page bytes mismatch");
+                    assert_eq!(
+                        la.page.expand().bytes(),
+                        lb.page.expand().bytes(),
+                        "leaf page bytes mismatch"
+                    );
+                    assert_eq!(
+                        size_of_val(&**la),
+                        size_of_val(&**lb),
+                        "leaf allocation mismatch"
+                    );
                     assert_eq!(la.pending, lb.pending, "leaf pending blobs mismatch");
                     assert_eq!(
                         la.suffixes.len(),

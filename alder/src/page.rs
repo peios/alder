@@ -351,35 +351,6 @@ impl Page {
         Ok(Self::validate(&frame.bytes).map(|_| frame.compact()))
     }
 
-    pub(crate) fn allocation(&self) -> usize {
-        self.used().next_multiple_of(ALLOCATION_UNIT)
-    }
-
-    /// Only the allocation is rounded. Even on a miss, validate the entire
-    /// block (including its padding) before constructing a shorter view.
-    pub(crate) fn compact(&self) -> Box<View> {
-        fn first<const N: usize>(bytes: &[u8; SIZE]) -> Box<View> {
-            Box::new(Page::<[u8; N]> {
-                bytes: *bytes.first_chunk().unwrap(),
-            })
-        }
-        // Coerce a fixed array to the slice-backed View. The original page
-        // stays on the stack and only the rounded prefix is allocated.
-        macro_rules! sizes {
-            ($($n:literal),+ $(,)?) => {
-                match self.allocation() {
-                    $($n => first::<$n>(&self.bytes),)+
-                    _ => unreachable!("invalid page allocation"),
-                }
-            };
-        }
-        sizes!(
-            128, 256, 384, 512, 640, 768, 896, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 1920,
-            2048, 2176, 2304, 2432, 2560, 2688, 2816, 2944, 3072, 3200, 3328, 3456, 3584, 3712,
-            3840, 3968, 4096,
-        )
-    }
-
     fn validate(bytes: &[u8; SIZE]) -> Option<()> {
         if bytes[..4] != MAGIC || bytes[4] != VERSION {
             return None;
@@ -461,12 +432,78 @@ impl Page {
     }
 }
 
+/// Takes ownership of a rounded page prefix. The holder can place it at the
+/// end of a larger unsized allocation instead of boxing it separately.
+pub(crate) trait Holder {
+    type Output: ?Sized;
+    fn hold<const N: usize>(self, page: Page<[u8; N]>) -> Box<Self::Output>;
+}
+
+struct Alone;
+
+impl Holder for Alone {
+    type Output = View;
+    fn hold<const N: usize>(self, page: Page<[u8; N]>) -> Box<View> {
+        Box::new(page)
+    }
+}
+
 impl View {
     /// Recreate the checked full image before changing any field or slot.
     pub(crate) fn expand(&self) -> Page {
         let mut bytes = [0; SIZE];
         bytes[..self.bytes.len()].copy_from_slice(&self.bytes);
         Page { bytes }
+    }
+
+    /// The used bytes rounded up to the allocation unit. For a compact
+    /// view this is exactly its resident length.
+    pub(crate) fn allocation(&self) -> usize {
+        self.used().next_multiple_of(ALLOCATION_UNIT)
+    }
+
+    /// Only the allocation is rounded. Even on a miss, validate the entire
+    /// block (including its padding) before constructing a shorter view.
+    pub(crate) fn compact(&self) -> Box<View> {
+        self.compact_into(Alone)
+    }
+
+    /// Copy the rounded prefix into an allocation built by `holder`.
+    pub(crate) fn compact_into<H: Holder>(&self, holder: H) -> Box<H::Output> {
+        // One frame per size, so only the selected temporary is ever on
+        // the stack, even without optimisation, and never in the caller's.
+        #[inline(never)]
+        fn first<const N: usize, H: Holder>(bytes: &[u8], holder: H) -> Box<H::Output> {
+            holder.hold(Page::<[u8; N]> {
+                bytes: *bytes.first_chunk().unwrap(),
+            })
+        }
+        // Coerce a fixed array to the slice-backed View. The original page
+        // stays where it is and only the rounded prefix is allocated.
+        macro_rules! sizes {
+            ($($n:literal),+ $(,)?) => {
+                match self.allocation() {
+                    $($n => first::<$n, H>(&self.bytes, holder),)+
+                    _ => unreachable!("invalid page allocation"),
+                }
+            };
+        }
+        sizes!(
+            128, 256, 384, 512, 640, 768, 896, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 1920,
+            2048, 2176, 2304, 2432, 2560, 2688, 2816, 2944, 3072, 3200, 3328, 3456, 3584, 3712,
+            3840, 3968, 4096,
+        )
+    }
+
+    /// Replace a compact image in place when `page` needs exactly the same
+    /// allocation. Returns false, leaving `self` unchanged, otherwise.
+    pub(crate) fn overwrite(&mut self, page: &View) -> bool {
+        let n = self.bytes.len();
+        if n != page.allocation() {
+            return false;
+        }
+        self.bytes.copy_from_slice(&page.bytes[..n]);
+        true
     }
 
     pub(crate) fn kind(&self) -> Kind {

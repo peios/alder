@@ -165,7 +165,8 @@ pub struct Stats {
     pub catalog_bytes: usize,
     /// Charged private transaction and observation bytes.
     pub staging_bytes: usize,
-    /// Estimated current resident tree size excluding clean cache.
+    /// Current tree charge excluding the clean cache. A modified leaf
+    /// counts as a full page even when its allocation is smaller.
     pub dirty_bytes: usize,
     /// Blocks in the current tree, including clean pages. A checkpoint
     /// can combine neighbouring dirty leaves and reduce this count.

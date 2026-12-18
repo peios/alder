@@ -6,7 +6,7 @@ pub(super) mod index;
 use super::{BLOCK, DATA_START};
 use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Block, hash};
-use crate::page::Page;
+use crate::page::View;
 use crate::pager::{Pager, Sink};
 use crate::tree::{Prewrite, Tree};
 use crate::{Error, Result};
@@ -270,6 +270,7 @@ impl Arena {
                 return Ok(None);
             };
             let slot = START + next;
+            let page = page.expand();
             device.write(FileId::Data, slot * BLOCK, page.bytes())?;
             id = next + 1;
             Ok(Some(Block {
@@ -444,7 +445,7 @@ impl Sink for Writer<'_> {
         })
     }
 
-    fn sealed(&self, at: Block, page: &Page) {
+    fn sealed(&self, at: Block, page: &View) {
         if let Some(pager) = self.seed {
             pager.seed(at, page);
         }

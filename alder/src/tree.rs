@@ -10,6 +10,8 @@ mod branch;
 #[cfg(test)]
 mod costs;
 mod edit;
+#[cfg(test)]
+mod leaf_tests;
 mod prewrite;
 mod recycling;
 mod relocate;
@@ -22,7 +24,7 @@ pub(crate) use prewrite::Prewrite;
 pub(crate) use recycling::Buffers;
 
 use crate::format::{Block, Bytes};
-use crate::page::{Kind, Page};
+use crate::page::{Holder, Kind, Page, SIZE, View};
 use crate::pager::{Cached, Input, Pager, Prefetch};
 use crate::range::Interval;
 use crate::{Error, Result};
@@ -65,10 +67,41 @@ enum NodeKind {
     Branch(Branch),
 }
 
-struct Leaf {
-    page: Page,
+/// One allocation holds the fields and the page rounded to its allocation
+/// unit. A full page has exactly the layout of an inline 4 KiB array.
+struct Leaf<B: ?Sized = [u8]> {
     pending: Box<[Bytes]>,
     suffixes: Box<[Link]>,
+    page: Page<B>,
+}
+
+const _: () = assert!(size_of::<Leaf<[u8; SIZE]>>() == size_of::<Leaf<[u8; 0]>>() + SIZE);
+
+struct Parts {
+    pending: Box<[Bytes]>,
+    suffixes: Box<[Link]>,
+}
+
+impl Holder for Parts {
+    type Output = Leaf;
+    fn hold<const N: usize>(self, page: Page<[u8; N]>) -> Box<Leaf> {
+        Box::new(Leaf {
+            pending: self.pending,
+            suffixes: self.suffixes,
+            page,
+        })
+    }
+}
+
+impl Leaf {
+    fn new(page: &View, pending: Box<[Bytes]>, suffixes: Box<[Link]>) -> Box<Self> {
+        page.compact_into(Parts { pending, suffixes })
+    }
+
+    // Charge every leaf as a full page. Omitting zero padding should not
+    // change checkpoint timing or admit redo that a build with full-sized
+    // leaves could not replay under the same budget.
+    const CHARGE: usize = size_of::<Leaf<[u8; SIZE]>>() + size_of::<Node>() + 16;
 }
 
 #[derive(Clone)]

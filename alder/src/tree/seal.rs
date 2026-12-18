@@ -4,7 +4,7 @@ mod packing;
 use super::blob::{self, Blob, DESCRIPTOR};
 use super::{Branch, INLINE_LIMIT, Leaf, Link, MAX_DEPTH, NodeKind, Prewrite, SEGMENT, Tree};
 use crate::format::{Block, INTERNAL_KEY};
-use crate::page::{Kind, Page, SplitEntry};
+use crate::page::{Kind, Page, SplitEntry, View};
 use crate::pager::{Pager, Sink};
 use crate::{Error, Result};
 
@@ -136,10 +136,16 @@ fn put_page(
     sink.put_page(&page, height)
 }
 
+// Expand a compact resident page outside the recursive seal frames.
+#[inline(never)]
+fn put_view(sink: &mut impl Sink, page: &View, height: u8) -> Result<Block> {
+    sink.put_page(&page.expand(), height)
+}
+
 impl Leaf {
     fn seal(&self, sink: &mut impl Sink, depth: usize, height: u8) -> Result<Block> {
         if self.pending.is_empty() && self.suffixes.is_empty() {
-            return sink.put_page(&self.page, height);
+            return put_view(sink, &self.page, height);
         }
         let mut children = Vec::with_capacity(self.suffixes.len());
         for child in &self.suffixes {

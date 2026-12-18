@@ -1,7 +1,7 @@
 //! Pack adjacent dirty leaves before a checkpoint resets the redo chain.
 //! Private staging can also use this path. Never change splits during replay.
 use super::{
-    Block, Branch, Kind, Link, NodeKind, Output, Page, Result, Sink, SplitEntry, put_page,
+    Block, Branch, Kind, Link, NodeKind, Output, Page, Result, Sink, SplitEntry, View, put_page,
 };
 use crate::tree::{Child, edit::fitting_prefix};
 use std::ops::Range;
@@ -143,7 +143,7 @@ fn may_fit(leaves: usize, rows: usize, used: usize, whole: bool) -> bool {
     }
 }
 
-fn plain(edge: &Child) -> Option<&Page> {
+fn plain(edge: &Child) -> Option<&View> {
     let Link::Dirty(node) = &edge.target else {
         return None;
     };

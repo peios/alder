@@ -5,7 +5,7 @@
 use super::{Link, Node, NodeKind, Tree};
 use crate::Result;
 use crate::format::Block;
-use crate::page::Page;
+use crate::page::View;
 use std::sync::{Arc, Weak};
 
 pub(crate) struct Prewrite {
@@ -70,7 +70,7 @@ impl Prewrite {
 
     pub(crate) fn advance(
         &mut self,
-        mut write: impl FnMut(&Page) -> Result<Option<Block>>,
+        mut write: impl FnMut(&View) -> Result<Option<Block>>,
     ) -> Result<()> {
         for (weak, at) in self.leaves.iter_mut().skip(self.next).take(self.step) {
             if let Some(node) = weak.upgrade() {

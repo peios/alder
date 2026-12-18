@@ -105,7 +105,7 @@ impl Tree {
         debug_assert!(self.dirty_count() == 0);
         const {
             assert!(size_of::<Node>() + size_of::<Child>() + 32 >= 64);
-            assert!(size_of::<Leaf>() >= 64);
+            assert!(Leaf::CHARGE >= 64);
             assert!(INLINE_LIMIT - SEGMENT + 2 >= 64);
         }
         let cap = budget.saturating_add(budget / 8);
@@ -429,10 +429,7 @@ impl Patch<'_, '_> {
         else {
             return Ok(None);
         };
-        charge(
-            &mut self.remaining,
-            size_of::<Leaf>() + size_of::<Node>() + 16,
-        )?;
+        charge(&mut self.remaining, Leaf::CHARGE)?;
         for (&(k, _), &slot) in edits.iter().zip(pos.iter()) {
             self.capture.inline(k, slot.ok().map(|i| page.value(i)));
         }
@@ -446,7 +443,7 @@ impl Patch<'_, '_> {
         };
         Ok(Some(Rewritten::One(Child {
             minimum,
-            target: self.buffers.inline(next),
+            target: self.buffers.inline(&next),
         })))
     }
 
@@ -496,7 +493,7 @@ impl Patch<'_, '_> {
         };
         let (memory, dirty, height, pending, suffixes) = match src {
             SourceLeaf::Fetched(_) => {
-                let memory = size_of::<Leaf>() + size_of::<Node>() + 16;
+                let memory = Leaf::CHARGE;
                 charge(&mut self.remaining, memory)?;
                 (memory, 1, 1, Box::default(), Box::default())
             }
@@ -527,16 +524,12 @@ impl Patch<'_, '_> {
         if pending.is_empty() && suffixes.is_empty() {
             return Ok(Some(Rewritten::One(Child {
                 minimum,
-                target: self.buffers.inline(new_page),
+                target: self.buffers.inline(&new_page),
             })));
         }
         let node = Node {
             height,
-            kind: NodeKind::Leaf(Box::new(Leaf {
-                page: new_page,
-                pending,
-                suffixes,
-            })),
+            kind: NodeKind::Leaf(Leaf::new(&new_page, pending, suffixes)),
             memory,
             dirty,
         };
@@ -642,11 +635,11 @@ impl Patch<'_, '_> {
         };
         let node = Node {
             height,
-            kind: NodeKind::Leaf(Box::new(Leaf {
-                page: old_leaf.page.clone(),
-                pending: old_leaf.pending.clone(),
+            kind: NodeKind::Leaf(Leaf::new(
+                &old_leaf.page,
+                old_leaf.pending.clone(),
                 suffixes,
-            })),
+            )),
             memory,
             dirty,
         };
@@ -934,7 +927,7 @@ fn leaves(items: Vec<Item<'_>>, remaining: &mut usize, buffers: &mut Buffers) ->
     let mut result: Vec<Child> = Vec::new();
     while start < entries.len() {
         let n = group_len(&entries[start..]);
-        let mut memory = size_of::<Leaf>() + size_of::<Node>() + 16;
+        let mut memory = Leaf::CHARGE;
         let mut shared = 0;
         let mut dirty = 1;
         let mut pending = Vec::new();
@@ -975,7 +968,7 @@ fn leaves(items: Vec<Item<'_>>, remaining: &mut usize, buffers: &mut Buffers) ->
         }
         .ok_or(Error::Corrupt("invalid prepared leaf"))?;
         let target = if pending.is_empty() && suffixes.is_empty() {
-            buffers.inline(page)
+            buffers.inline(&page)
         } else {
             Link::Dirty(Arc::new(Node {
                 height: suffixes
@@ -984,11 +977,7 @@ fn leaves(items: Vec<Item<'_>>, remaining: &mut usize, buffers: &mut Buffers) ->
                     .max()
                     .unwrap_or_default()
                     .saturating_add(1),
-                kind: NodeKind::Leaf(Box::new(Leaf {
-                    page,
-                    pending: pending.into(),
-                    suffixes: suffixes.into(),
-                })),
+                kind: NodeKind::Leaf(Leaf::new(&page, pending.into(), suffixes.into())),
                 memory,
                 dirty,
             }))

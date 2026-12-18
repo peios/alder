@@ -432,6 +432,73 @@ fn bounded_replay_intermediate_checkpoints_and_two_crashes_on_full_disk() {
     eprintln!("checked {count} interruptions during low-memory recovery");
 }
 
+/// Compact resident leaves still consume a full block in the recovery
+/// reservation. A lower-budget recovery must be able to seal those blocks
+/// at different cuts without claiming any new space.
+#[test]
+fn sparse_leaves_replay_at_other_cuts_without_growing_the_files() {
+    let row = |i: u32| {
+        let mut k = vec![7; 16];
+        k.extend_from_slice(&i.to_be_bytes());
+        Bytes::from(k)
+    };
+    let mut t = open(empty()).unwrap();
+    let rows = (0..1200)
+        .map(|i| (row(i), Some(vec![1; 500].into())))
+        .collect();
+    t.append(&rows, 1, true).unwrap();
+    t.seal().unwrap();
+    let kept = |i: u32| i >= 720 || i.is_multiple_of(6);
+    for g in 0..12 {
+        let deletes = (60 * g..60 * g + 60)
+            .filter(|&i| !kept(i))
+            .map(|i| (row(i), None))
+            .collect();
+        t.append(&deletes, u64::from(g) + 2, true).unwrap();
+    }
+    let pages = t.disk.current.dirty_count();
+    let charge = t.disk.current.memory();
+    assert!(pages > 100 && charge >= pages as usize * BLOCK_SIZE);
+    // Enough for one group from a clean cut but not for the whole tail.
+    let one = Tree::from_disk(t.disk.anchor.root)
+        .edit(
+            &t.pager,
+            &(0..60)
+                .filter(|&i| !kept(i))
+                .map(|i| (row(i), None))
+                .collect(),
+        )
+        .unwrap()
+        .tree
+        .memory();
+    let limited = Limits {
+        dirty: 2 * one,
+        ..LIMITS
+    };
+    assert!(limited.dirty < charge);
+    let reopen = |image: Image| {
+        let d = FaultDevice::new(image);
+        d.set_capacity(d.len(Data).unwrap() + d.len(Wal).unwrap());
+        let trial = start(d, limited)?;
+        assert_eq!(trial.disk.seq(), 13);
+        for i in (0..1200).step_by(7) {
+            let want = kept(i).then(|| vec![1; 500]);
+            assert_eq!(trial.tree.get(&trial.pager, &row(i))?, want, "row {i}");
+        }
+        Ok::<Trial, Error>(trial)
+    };
+    let image = t.dev.image().after_power_loss(Survivors::Nothing);
+    let first = reopen(image).unwrap();
+    assert!(first.disk.anchor.generation >= 5);
+    let mut count = 0;
+    for crash in first.dev.trace().crashes(cuts()) {
+        reopen(crash.image).unwrap_or_else(|e| panic!("{:?}: {e}", crash.point));
+        count += 1;
+    }
+    assert!(count > 100);
+    eprintln!("checked {count} interruptions while replaying sparse leaves");
+}
+
 #[test]
 fn damage_inside_a_confirmed_prefix_is_fatal() {
     let mut t = open(empty()).unwrap();
