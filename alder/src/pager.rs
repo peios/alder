@@ -425,6 +425,19 @@ impl Pager {
         )
     }
 
+    /// Start no more than 128 KiB per hint. Kernels can limit a single
+    /// WILLNEED to one read-ahead window even for a much larger range.
+    pub(crate) fn read_ahead(&self, slots: std::ops::Range<u64>) {
+        if let Some(file) = &self.file {
+            const STEP: usize = 128 * 1024 / SIZE;
+            let end = slots.end;
+            for slot in slots.step_by(STEP) {
+                let count = (end - slot).min(STEP as u64);
+                file.read_ahead(slot * SIZE as u64, count as usize * SIZE);
+            }
+        }
+    }
+
     pub(crate) fn fetch(&self, at: Block) -> Result<Arc<Cached>> {
         if at.height == 0 {
             return Err(Error::Corrupt("overflow pointer used for a tree node"));

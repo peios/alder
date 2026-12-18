@@ -1,5 +1,6 @@
 //! Seal only dirty pages, bottom up. An existing pointer is reused verbatim.
 //! Restart checks the entire graph before permitting any allocation.
+mod ahead;
 mod packing;
 use super::blob::{self, Blob, DESCRIPTOR};
 use super::{Branch, INLINE_LIMIT, Leaf, Link, MAX_DEPTH, NodeKind, Prewrite, SEGMENT, Tree};
@@ -7,6 +8,7 @@ use crate::format::{Block, INTERNAL_KEY};
 use crate::page::{Kind, Page, SplitEntry, View};
 use crate::pager::{Pager, Sink};
 use crate::{Error, Result};
+use ahead::Ahead;
 
 enum Output<'a> {
     Exact,
@@ -47,6 +49,25 @@ impl Tree {
     pub(crate) fn inventory(
         &self,
         src: &Pager,
+        visit: impl FnMut(Block) -> Result<()>,
+    ) -> Result<()> {
+        self.inspect(src, Ahead::Off, visit)
+    }
+
+    pub(crate) fn inventory_on_open(
+        &self,
+        src: &Pager,
+        slots: std::ops::Range<u64>,
+        live: u64,
+        visit: impl FnMut(Block) -> Result<()>,
+    ) -> Result<()> {
+        self.inspect(src, Ahead::new(slots, live), visit)
+    }
+
+    fn inspect(
+        &self,
+        src: &Pager,
+        ahead: Ahead,
         mut visit: impl FnMut(Block) -> Result<()>,
     ) -> Result<()> {
         match self.root {
@@ -55,6 +76,7 @@ impl Tree {
                 let mut check = Check {
                     src,
                     visit: &mut visit,
+                    ahead,
                 };
                 check.node(root, 0, 0, None, None).map(|_| ())
             }
@@ -196,9 +218,16 @@ impl Leaf {
 struct Check<'a, F> {
     src: &'a Pager,
     visit: &'a mut F,
+    ahead: Ahead,
 }
 
 impl<F: FnMut(Block) -> Result<()>> Check<'_, F> {
+    fn visit(&mut self, at: Block) -> Result<()> {
+        (self.visit)(at)?;
+        self.ahead.arrive(self.src, at.slot);
+        Ok(())
+    }
+
     fn node(
         &mut self,
         at: Block,
@@ -210,13 +239,16 @@ impl<F: FnMut(Block) -> Result<()>> Check<'_, F> {
         if depth >= MAX_DEPTH || offset > INTERNAL_KEY {
             return Err(Error::Corrupt("excessive tree depth"));
         }
-        (self.visit)(at)?;
+        self.visit(at)?;
         let page = self.src.fetch(at)?;
         if page.is_empty()
             || lower.is_some_and(|k| !page.compare(0, k).is_eq())
             || upper.is_some_and(|k| !page.compare(page.len() - 1, k).is_lt())
         {
             return Err(Error::Corrupt("invalid subtree bounds"));
+        }
+        if at.height <= 3 && page.kind() == Kind::Branch {
+            self.ahead.siblings(self.src, &page);
         }
         let mut child_depth = None;
         let mut height = 1;
@@ -251,7 +283,7 @@ impl<F: FnMut(Block) -> Result<()>> Check<'_, F> {
                 height = height.max(usize::from(child.height) + 1);
                 self.node(child, depth + 1, offset + SEGMENT, None, None)?;
             } else if page.overflow(i) {
-                Blob::decode(value)?.visit(self.src, &mut self.visit)?;
+                Blob::decode(value)?.visit(self.src, |block| self.visit(block))?;
             } else if len + value.len() > INLINE_LIMIT {
                 return Err(Error::Corrupt("oversized inline value"));
             }

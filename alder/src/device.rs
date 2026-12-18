@@ -114,6 +114,10 @@ pub(crate) trait Device: Send + Sync {
         Ok(())
     }
 
+    /// Best effort only. The opening walk still reads and validates
+    /// each referenced block through the ordinary device path.
+    fn read_ahead(&self, _offset: u64, _bytes: usize) {}
+
     /// A complete checkpoint has retired the old log. This is only a hint
     /// about the OS cache. Correctness never depends on its effect.
     fn release_log_cache(&self) {}
@@ -371,6 +375,18 @@ impl Device for Files {
             return Ok(());
         }
         writeback(&self.data.file, offset, bytes).inspect_err(|_| self.poison())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_ahead(&self, offset: u64, bytes: usize) {
+        use rustix::fs::{Advice, fadvise};
+        if let Some(len) = std::num::NonZeroU64::new(bytes as u64)
+            && self
+                .check_range(&self.data, offset, bytes, io::ErrorKind::InvalidInput)
+                .is_ok()
+        {
+            let _ = fadvise(&self.data.file, offset, Some(len), Advice::WillNeed);
+        }
     }
 
     #[cfg(target_os = "linux")]

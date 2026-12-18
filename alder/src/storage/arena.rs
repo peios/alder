@@ -44,7 +44,7 @@ pub(super) struct Arena {
 
 impl Arena {
     pub(super) fn load(tree: &Tree, pager: &Pager, slots: u64, expected: u64) -> Result<Self> {
-        Self::inspect(tree, pager, slots, expected).map(|(arena, _)| arena)
+        Self::walk(tree, pager, slots, expected, true).map(|(arena, _)| arena)
     }
 
     pub(super) fn inspect(
@@ -53,9 +53,19 @@ impl Arena {
         slots: u64,
         expected: u64,
     ) -> Result<(Self, u64)> {
+        Self::walk(tree, pager, slots, expected, false)
+    }
+
+    fn walk(
+        tree: &Tree,
+        pager: &Pager,
+        slots: u64,
+        expected: u64,
+        opening: bool,
+    ) -> Result<(Self, u64)> {
         let mut arena = Self::default();
         let mut pointers = 0;
-        tree.inventory(pager, |block| {
+        let visit = |block: Block| {
             let id = block
                 .slot
                 .checked_sub(START)
@@ -72,7 +82,12 @@ impl Arena {
             // n overflow blocks accounts for n-1 links plus its leaf.
             pointers += u64::from(block.height != 1);
             Ok(())
-        })?;
+        };
+        if opening {
+            tree.inventory_on_open(pager, START..START + slots, expected, visit)?;
+        } else {
+            tree.inventory(pager, visit)?;
+        }
         if arena.live != expected {
             return Err(Error::Corrupt("incorrect checkpoint live count"));
         }
@@ -121,7 +136,7 @@ impl Arena {
         let next = tree.relocate(pager, &mut writer, START + slots)?;
         writer.write_run()?;
         drop(scratch);
-        let arena = Self::load(&next, pager, slots, self.live)?;
+        let (arena, _) = Self::inspect(&next, pager, slots, self.live)?;
         Ok((next, arena))
     }
 

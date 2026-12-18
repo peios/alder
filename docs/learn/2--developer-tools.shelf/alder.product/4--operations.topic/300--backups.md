@@ -94,6 +94,13 @@ checkpoint before allowing writes. `PageChecks::OnRead` can use a saved
 allocation map to skip that walk. Both modes check the log and the checksum
 of each page loaded from storage.
 
+On Linux, if the first reads are slow and scattered, Alder can ask the
+kernel to fetch more pages while verification continues. For a file with
+at least two thirds of its slots in use, this can bring up to 128 MiB
+into the operating system's file cache, including gaps. On larger or
+sparser files, Alder suggests addresses from the branches it visits.
+These hints do not charge Alder's clean cache or skip any checks.
+
 The map shares unused log space. A missing, damaged, or stale map causes a
 full walk. A freshly copied database with a small log can lack space for a
 map. An actual file read or write error still fails the operation.
