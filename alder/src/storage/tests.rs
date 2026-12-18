@@ -291,6 +291,41 @@ fn across_checkpoint_and_reuse() {
     }
 }
 
+/// If both adjacent data headers revert together after log reuse, an
+/// independent durable log witness must still prevent a silent rollback.
+/// This is damage beyond a crash. No other pages or headers are changed.
+#[test]
+fn checkpoint_witness_detects_a_stale_anchor_pair_after_log_reuse() -> Result<()> {
+    for layout in [LogLayout::Compact, LogLayout::Extended] {
+        let limits = Limits {
+            layout: Some(layout),
+            ..LIMITS
+        };
+        let dev = FaultDevice::new(Image::empty());
+        Storage::create(Arc::new(dev.clone()), limits)?;
+        let mut t = start(dev, limits)?;
+        t.disk.log.ensure(&t.dev, limits, 32, 8 * BLOCK)?;
+        t.append(&batch(1), 1, true)?;
+        t.seal()?;
+        let old = t.dev.image().read(Data, 0, DATA_START as usize);
+        t.append(&batch(2), 2, false)?;
+        t.seal()?;
+        let durable = t.dev.image().after_power_loss(Survivors::Nothing);
+        open(durable)?.check(2);
+        // A new unconfirmed group overwrites the frame for group 2.
+        t.append(&batch(3), 3, false)?;
+        let mut image = t.dev.image().after_power_loss(Survivors::Everything);
+        open(image.clone())?.check(3);
+        image.overwrite(Data, 0, &old);
+        match open(image) {
+            Err(Error::Corrupt(_)) => (),
+            Err(error) => return Err(error),
+            Ok(db) => panic!("{layout:?} opened a stale pair at {}", db.disk.seq()),
+        }
+    }
+    Ok(())
+}
+
 fn cuts() -> Cuts {
     Cuts {
         samples: 3,
