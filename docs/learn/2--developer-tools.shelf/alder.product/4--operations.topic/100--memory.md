@@ -32,11 +32,17 @@ application. A cursor lets you consume a large result without collecting
 every row. A smaller budget doesn't force the host allocator to return pages
 to the operating system.
 
-On a cache miss, Alder reads and checks the entire 4 KiB block. It can
-omit unused padding when keeping a tree page in memory. The cache charges
-the size of that allocation and an allowance for bookkeeping. A page
-read once can bypass a busy cache so that a scan leaves frequently read
-pages in place. It can take several reads for a new working set to settle.
+On a cache miss, Alder reads and checks the entire 4 KiB block. It keeps
+the used part of a clean tree page rounded up to the next multiple of
+128 bytes. The cache charges that allocation and an allowance for
+bookkeeping. A scan can bypass a busy cache to leave frequently read pages
+in place. It can take several reads for a new working set to settle.
+
+Modified leaves also omit unused space in memory. Alder still counts a
+full 4 KiB page for each one in the dirty budget and in
+`db.stats().dirty_bytes`. This keeps room for a full page during an edit
+and preserves the same budget for replay after a restart. A database with
+many sparse leaves can use much less heap than this charge suggests.
 
 `db.stats().page_reads` counts block requests including those served by
 the operating system's cache. Take the difference across a workload and
@@ -67,6 +73,11 @@ to free space before the next checkpoint. This spreads work across
 commits. A checkpoint still has to flush the data file. If writers
 replace those pages too often, Alder skips early writes for the next
 few checkpoints.
+
+On 64-bit Linux with glibc or musl, Alder can ask the kernel to start
+writing a batch of these pages to storage. The kernel can defer the work.
+The checkpoint still waits for the data to reach storage before it
+installs either copy of the root.
 
 Alder can track up to 4,096 candidate pages without keeping old page
 contents alive. Each commit group can write up to 64 of these pages
@@ -147,9 +158,16 @@ larger atomic change.
 largest multiple of 4,096 bytes below 2 to the power of 63. Each file
 includes two 4 KiB headers. The [extended
 log](~alder/transactions/durability) also reserves 128 KiB. Allow at least
-one more 4 KiB block in each file. Alder reuses space within files. A
-checkpoint doesn't shrink them. You can't lower a file limit below the
-existing length when reopening.
+one more 4 KiB block in each file. A small first write under the default
+limits can bring each file to 16 KiB. A larger transaction or a space
+reserve can require more.
+
+Alder reuses space within files. Repeated changes to a small set of pages
+can fill the log while the data file stays small. Before a durable commit
+grows the log, Alder can checkpoint up to 1 MiB of modified blocks to reuse
+the existing log. This can save disk space at the cost of more frequent
+writes and short pauses. A checkpoint doesn't shrink either file. You
+can't lower a file limit below its existing length when reopening.
 
 Choose the log limit for the busiest period you expect. A dense tree can
 hold more changes in dirty memory between checkpoints, letting the log

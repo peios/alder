@@ -54,6 +54,10 @@ old space. A checkpoint holds up other writers. Readers can continue, but a
 disk read already in progress can delay the reuse of older pages and extend
 the wait for writers.
 
+On Linux, Alder uses `fdatasync` to confirm checkpoint writes inside space
+it has already reserved. It confirms the pages first, then each copy of
+the root separately. Creating or growing a file still requires `fsync`.
+
 Alder can run a checkpoint when a write needs space. In a small database,
 repeated changes to a few pages can fill the log. A durable write can then
 trigger a checkpoint to reuse the log before it grows. Allow for the extra
@@ -62,6 +66,13 @@ latency on that write.
 Use `db.checkpoint()` to choose a convenient time to do the work. Calling it
 after every commit increases the amount of data written. The log is private
 to recovery. Applications that need a change feed use a journal.
+
+If interactive reads slow down during a stream of writes, time requests
+from arrival as well as from the start of the database call. A worker
+waiting for a durable commit can delay unrelated reads in its queue.
+Give independent reads a separate worker pool if that queue dominates
+response time. A read that must see the result of a particular write
+still has to wait for that write to succeed, then open a fresh snapshot.
 
 ## Choosing a log layout
 

@@ -87,9 +87,10 @@ Verified the original database and an independent backup
 ## Reclaim space after scattered deletions
 
 Deleting most rows from a page can leave that page in use. At a checkpoint
-or during maintenance, Alder can fit neighbouring rows onto fewer pages
-when it is already rewriting all the leaves under their parent. It leaves
-clean neighbours alone.
+or during maintenance, Alder can combine adjacent leaves that it has to
+rewrite under the same parent. An unchanged leaf separates two such runs
+and stays in place. This can free blocks for reuse even when only part of
+the tree changes.
 
 After a large deletion, run `db.checkpoint()` and check
 `db.stats().live_pages`. If the tree still has many sparsely populated
