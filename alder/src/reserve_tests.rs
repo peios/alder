@@ -18,6 +18,45 @@ fn disk(options: &Options) -> (Database, FaultDevice) {
 }
 
 #[test]
+fn a_two_commit_database_recovers_in_its_initial_allocation() -> Result<()> {
+    let options = Options::default();
+    let (db, device) = disk(&options);
+    let store = db.create_store("s")?;
+    let mut write = db.write()?;
+    for i in 0..8 {
+        write.put(&store, [i], [i; 64])?;
+    }
+    write.commit()?;
+    assert_eq!((device.len(Data)?, device.len(Log)?), (4 * PAGE, 4 * PAGE));
+    let image = device.image().after_power_loss(Survivors::Nothing);
+    drop(db);
+
+    // Opening, reusing the log and replacing the sole leaf fit even
+    // if the host has no additional space to offer.
+    let device = FaultDevice::new(image);
+    device.set_capacity(8 * PAGE);
+    let db = Database::from_device(options, Some((Arc::new(device.clone()), false)))?;
+    let store = db.store("s")?;
+    for i in 0..8 {
+        assert_eq!(db.read()?.get(&store, [i])?, Some(vec![i; 64]));
+    }
+    let mut write = db.write()?;
+    write.put(&store, [1], b"again")?;
+    write.commit()?;
+    db.checkpoint()?;
+    db.verify()?;
+    assert_eq!((device.len(Data)?, device.len(Log)?), (4 * PAGE, 4 * PAGE));
+
+    device.set_capacity(u64::MAX);
+    let mut write = db.write()?;
+    write.put(&store, [8], [8; 4600])?;
+    write.commit()?;
+    assert_eq!(device.len(Data)?, 10 * PAGE);
+    db.checkpoint()?;
+    db.verify()
+}
+
+#[test]
 fn three_stores_and_journal_can_use_an_explicit_margin_on_full_storage() {
     let options = Options::default();
     let (db, device) = disk(&options);
@@ -141,6 +180,12 @@ fn private_publication_must_preserve_reserved_room_too() {
     let (db, device) = disk(&Options::default());
     let store = db.create_store("s").unwrap();
     db.checkpoint().unwrap();
+    // Staging needs one leaf and two blob pages before publication.
+    db.set_space_reserve(SpaceReserve {
+        data_bytes: 3 * PAGE,
+        log_bytes: 0,
+    })
+    .unwrap();
     let target = db.stats().space_available;
     db.set_space_reserve(target).unwrap();
     device.set_capacity(device.len(Data).unwrap() + device.len(Log).unwrap());

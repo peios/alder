@@ -835,6 +835,14 @@ fn maintenance_publication_error_classification() {
 #[test]
 fn ambiguous_failures_stop_the_writer() {
     let mut t = open(empty()).unwrap();
+    // Inject the failure into append, never into a preceding reservation.
+    t.disk
+        .set_reserve(SpaceReserve {
+            data_bytes: 8 * BLOCK,
+            log_bytes: 4 * BLOCK,
+        })
+        .unwrap();
+    t.disk.set_reserve(SpaceReserve::default()).unwrap();
     t.append(&batch(1), 1, true).unwrap();
     let good = t.dev.image();
     for kind in [Call::Write, Call::Sync] {

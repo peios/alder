@@ -815,6 +815,9 @@ fn replay_keeps_the_page_order_after_store_replacement() {
 fn interrupted_open_can_complete_an_unacknowledged_commit() {
     for layout in [Compact, Extended] {
         let mut run = Run::new(&sized(layout));
+        // A reservation witness between the selected writes would
+        // replace the very sector this interrupted repair must preserve.
+        reserve_test_space(&run.db);
         run.apply(Op::Put(2)).unwrap();
         run.apply(Op::Commit(1, Process)).unwrap();
         run.apply(Op::Sync).unwrap();
@@ -1257,11 +1260,22 @@ fn a_history_refusal_keeps_the_prefix_it_made_durable() {
     run.after_power_loss(|_| ());
 }
 
+fn reserve_test_space(db: &Database) {
+    db.set_space_reserve(crate::SpaceReserve {
+        data_bytes: 7 * PAGE,
+        log_bytes: 8 * PAGE,
+    })
+    .unwrap();
+    db.set_space_reserve(crate::SpaceReserve::default())
+        .unwrap();
+}
+
 /// Storage reserves one tree path for this. It does not promise room for a delete which also
 /// updates other stores.
 #[test]
 fn a_full_disk_still_allows_single_row_deletes_and_later_retries() {
     let mut run = Run::new(&small());
+    reserve_test_space(&run.db);
     run.apply(Op::Put(0)).unwrap();
     let full = run.device.image();
     run.device.set_capacity(full.len(Data) + full.len(Log));
