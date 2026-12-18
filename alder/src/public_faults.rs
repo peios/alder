@@ -1062,6 +1062,11 @@ fn a_small_hot_set_recycles_the_log_without_losing_its_prefix() -> Result<()> {
 fn failures_inside_an_automatic_checkpoint_never_publish_the_waiting_commit() {
     for layout in [Compact, Extended] {
         automatic_checkpoint_failures(&tight(layout));
+        automatic_checkpoint_failures(&Options {
+            cache_bytes: 128 << 10,
+            share_page_budget: true,
+            ..tight(layout)
+        });
     }
 }
 

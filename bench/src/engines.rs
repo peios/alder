@@ -64,6 +64,7 @@ impl Backend {
                 }
                 options.cache_bytes = if create { cfg.cache } else { 0 };
                 options.dirty_bytes = cfg.dirty;
+                options.share_page_budget = cfg.share;
                 options.group_size = cfg.group;
                 let db = if cfg.engine == "memory" {
                     options.memory()
@@ -74,7 +75,9 @@ impl Backend {
                 }
                 .unwrap();
                 if !create {
-                    db.resize_cache(cfg.cache);
+                    let mut budget = db.memory_budget();
+                    budget.cache_bytes = cfg.cache;
+                    db.set_memory_budget(budget).unwrap();
                 }
                 let store = if create {
                     db.create_store("directory")

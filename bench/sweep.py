@@ -132,7 +132,9 @@ def main():
                 for engine in order:
                     cmd = [str(args.binary.resolve()), engine]
                     cmd += [f"{k}={str(v).lower()}" for k, v in case.items()]
-                    cmd += args.set
+                    # Only disk-backed Alder understands page budget sharing.
+                    cmd += [arg for arg in args.set if not arg.startswith("share=")
+                            or engine in {"alder", "alder-extended"}]
                     print(profile, *cmd, file=sys.stderr, flush=True)
                     result = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, check=True)
                     (record,) = csv.DictReader(io.StringIO(result.stdout))

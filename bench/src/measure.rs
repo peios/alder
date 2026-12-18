@@ -333,6 +333,7 @@ impl Measurements {
             self.finished.submitted - self.before.submitted
         );
         field!("peak_kib", self.finished.peak);
+        field!("share", cfg.share);
         println!(
             "{}",
             fields.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(",")

@@ -90,9 +90,12 @@ pub struct Options {
     pub log_layout: Option<LogLayout>,
     /// When to check the contents of persistent pages.
     pub page_checks: PageChecks,
-    /// Capacity of the clean page cache. Zero disables caching.
+    /// Capacity reserved for the clean page cache. Zero disables caching.
     /// Memory-only instances have no clean pages to charge.
     pub cache_bytes: usize,
+    /// Allow the clean cache to use spare dirty budget on disk. Off by
+    /// default. See [crate::MemoryBudget::share_page_budget].
+    pub share_page_budget: bool,
     /// Budget for the current tree's resident dirty pages and retirement log.
     /// Each modified leaf counts as a full page, including unused space.
     /// On recovery a single group's plan can use up to another eighth of
@@ -133,6 +136,7 @@ impl Default for Options {
             log_layout: None,
             page_checks: PageChecks::OnOpen,
             cache_bytes: 64 << 20,
+            share_page_budget: false,
             dirty_bytes: 64 << 20,
             history_bytes: 32 << 20,
             staging_bytes: 128 << 20,

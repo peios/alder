@@ -211,6 +211,42 @@ fn within<T>(rx: &Receiver<T>, wait: Duration, what: &str) -> std::result::Resul
 }
 
 #[test]
+fn trimming_during_a_flush_cancels_the_cache_loan() {
+    for tight in [false, true] {
+        let mut options = cached();
+        options.share_page_budget = true;
+        if tight {
+            options.history_bytes = 0;
+        }
+        let (db, dev, s, _) = fixture(options);
+        let mut tx = db.write().unwrap();
+        tx.put(&s, key(1200), big(1)).unwrap();
+        assert!(db.stats().cache_limit > CACHE);
+        let db = &db;
+        scope(|sc| {
+            let (entered, release) = dev.episode();
+            let writer = bg(sc, move || {
+                HOLD_SYNC.set(true);
+                tx.commit()
+            });
+            within(&entered, SAFETY, "flush before publication").unwrap();
+            let sample = within(&bg(sc, || db.trim(0)), SAFETY, "cancel loan");
+            drop(release);
+            within(&writer, SAFETY, "publication after trim")
+                .unwrap()
+                .unwrap();
+            let sample = sample.unwrap().unwrap();
+            assert_eq!(sample.admission_paused, tight);
+            assert_eq!(sample.cache_limit, 0);
+        });
+        db.checkpoint().unwrap();
+        assert_eq!(db.read().unwrap().get(&s, key(1200)).unwrap(), Some(big(1)));
+        assert_eq!(db.inner.pager.frames(), 0);
+        assert_eq!(db.stats().cache_bytes, 0);
+    }
+}
+
+#[test]
 fn a_panic_during_an_explicit_sync_stops_new_reads_too() {
     let (db, _, s, _) = fixture(cached());
     commit(&db, &s, &vec![put(key(900), val(900, 1))]).unwrap();

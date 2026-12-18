@@ -11,6 +11,7 @@ pub(super) struct DiskUsage {
     checkpoint: Option<u64>,
     live: u64,
     overhead: usize,
+    retired: usize,
     data_len: u64,
     log_len: u64,
     reserve: SpaceReserve,
@@ -26,6 +27,7 @@ impl DiskUsage {
             checkpoint: Some(disk.checkpoint_seq()),
             live: disk.live(),
             overhead: disk.overhead(),
+            retired: disk.retirement_bytes(),
             data_len,
             log_len,
             reserve: disk.reserve(),
@@ -36,6 +38,28 @@ impl DiskUsage {
 }
 
 impl Published {
+    pub(crate) fn cache_limit(&self) -> usize {
+        let Some(disk) = &self.disk else { return 0 };
+        self.cache_limit_for(self.tree.memory().saturating_add(disk.retired))
+    }
+
+    pub(crate) fn cache_limit_for(&self, used: usize) -> usize {
+        let base = self.budget.cache_bytes;
+        if !self.budget.share_page_budget || base == 0 {
+            return base;
+        }
+        let size = self.budget.dirty_bytes;
+        // Round down the loan so small changes needn't resize every shard.
+        // A clean tree can lend the full budget even on very small hosts.
+        let step = (size / 32).clamp(64 << 10, 512 << 10);
+        let spare = if used == 0 {
+            size
+        } else {
+            size.saturating_sub(used) / step * step
+        };
+        base.saturating_add(spare)
+    }
+
     pub(crate) fn refresh(&mut self, storage: &Storage) {
         *self.disk.as_deref_mut().unwrap() = DiskUsage::sample(storage);
     }
@@ -49,10 +73,11 @@ impl Database {
     pub fn stats(&self) -> Stats {
         let db = &self.inner;
         let (publishing, queued_writers, oldest_queued_for) = db.queue.status();
-        let (cache_bytes, page_reads, cache_hits) = db.pager.stats();
         // Exclude new registrations while inspecting slot timestamps.
         // A concurrent release can only make the sample briefly stale.
         let view = db.visible.write().unwrap_or_else(|e| e.into_inner());
+        // Sample all shards under one set of limits even during publication.
+        let (cache_bytes, page_reads, cache_hits) = db.pager.stats();
         let mut reg = db.registry.lock().unwrap_or_else(|e| e.into_inner());
         reg.expire();
         let oldest_lease = reg.earliest();
@@ -79,6 +104,8 @@ impl Database {
             catalog_bytes: view.catalog.bytes(),
             staging_bytes: db.staging.used(view.budget.staging_bytes),
             dirty_bytes: view.tree.memory(),
+            retirement_bytes: disk.retired,
+            cache_limit: view.cache_limit(),
             live_pages: if db.persistent {
                 disk.live
             } else {
@@ -168,11 +195,17 @@ pub struct Stats {
     /// Current tree charge excluding the clean cache. A modified leaf
     /// counts as a full page even when its allocation is smaller.
     pub dirty_bytes: usize,
+    /// Additional dirty budget charged to retired page numbers. Their
+    /// allocated storage is already included in [Self::allocator_bytes].
+    pub retirement_bytes: usize,
     /// Blocks in the current tree, including clean pages. A checkpoint
     /// can combine neighbouring dirty leaves and reduce this count.
     pub live_pages: u64,
     /// Approximate slot bitmap, retirement and early page write bookkeeping.
     pub allocator_bytes: usize,
+    /// Current clean page capacity before rounding down to whole frames.
+    /// Includes any loan from the dirty budget. Zero in memory.
+    pub cache_limit: usize,
     /// Estimated clean page cache bytes.
     pub cache_bytes: usize,
     /// Tree pages being fetched or retained by submitting writers. At most

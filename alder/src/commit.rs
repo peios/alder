@@ -8,7 +8,7 @@ use crate::pager::{Input, Prefetch};
 use crate::pending::Pending;
 #[cfg(test)]
 use crate::storage::COPY_BODY;
-use crate::storage::Storage;
+use crate::storage::{Prepared, Storage};
 use crate::store::{Catalog, join};
 use crate::tree::{Buffers, Tree};
 use crate::{Durability, Error, Pressure, ReadTransaction, Receipt, Result, Stamp};
@@ -711,6 +711,7 @@ impl Inner {
         let dirty_budget = view.budget.dirty_bytes;
         buffers.limit(dirty_budget);
         let remaining = view.history_room();
+        let sharing = view.budget.share_page_budget;
         let needs_sync = view.durable < view.seq;
         drop(view);
 
@@ -741,7 +742,8 @@ impl Inner {
             )?;
             match captured {
                 Some(before) if self.visible.read().unwrap().fits_latest(&before) => {
-                    let (tree, built) = plan.commit(group.level == Durability::Durable)?;
+                    let (tree, built) =
+                        self.commit_disk(plan, group.level == Durability::Durable, sharing)?;
                     Publication {
                         view: self.visible.write().unwrap(),
                         tree,
@@ -805,6 +807,9 @@ impl Inner {
         let obsolete = self.install(&mut view, &registry, group, next, ready);
         let prior = view.charge(built);
         drop(registry);
+        if view.budget.share_page_budget && self.persistent {
+            self.pager.resize(view.cache_limit());
+        }
         drop(view);
         drop(obsolete);
         if built >= 32 * 4096 && !self.queue.0.lock().unwrap().ready.is_empty() {
@@ -822,9 +827,33 @@ impl Inner {
         registry.newest_excluding(jobs.iter().map(|j| &j.tx.lease))
     }
 
+    fn commit_disk(
+        &self,
+        plan: Prepared<'_>,
+        durable: bool,
+        sharing: bool,
+    ) -> Result<(Tree, usize)> {
+        let used = sharing.then(|| plan.dirty_bytes());
+        let published = plan.commit(durable)?;
+        if let Some(used) = used {
+            // A large write can take back thousands of cached pages. Let
+            // readers continue to use the old tree while we evict them.
+            // A concurrent trim may have disabled sharing during I/O.
+            // Growth waits for publication, when the old charge is gone.
+            let view = self.visible.read().unwrap();
+            if view.budget.share_page_budget {
+                let target = view.cache_limit_for(used);
+                if target < view.cache_limit() {
+                    self.pager.resize(target);
+                }
+            }
+        }
+        Ok(published)
+    }
+
     fn publish_tight(
         &self,
-        mut plan: crate::storage::Prepared<'_>,
+        mut plan: Prepared<'_>,
         needs_sync: bool,
         captured: Option<Originals>,
         edits: &Changes,
@@ -850,9 +879,10 @@ impl Inner {
         // Only new registrations have to wait. Existing snapshots keep
         // reading through both the old-value fetches and the log flush.
         view.admission_paused = true;
+        let sharing = view.budget.share_page_budget;
         drop(view);
         let result = request.load(&tree, input).and_then(|before| {
-            let (next, built) = plan.commit(true)?;
+            let (next, built) = self.commit_disk(plan, true, sharing)?;
             Ok((next, built, before))
         });
         let mut view = self.visible.write().unwrap();

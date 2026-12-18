@@ -20,6 +20,7 @@ on demand.
 | --- | --- | --- |
 | `cache_bytes` | 64 MiB | Clean pages cached between calls |
 | `dirty_bytes` | 64 MiB | Modified pages and retirement bookkeeping, or the entire tree in memory mode |
+| `share_page_budget` | `false` | Let the clean cache use spare dirty memory on disk |
 | `history_bytes` | 32 MiB | Earlier values and conflict evidence |
 | `staging_bytes` | 128 MiB | All writers' pending edits, appends, and observations |
 | `transaction_bytes` | 64 MiB | One writer's share of staging |
@@ -48,6 +49,9 @@ full 4 KiB page for each one in the dirty budget and in
 `db.stats().dirty_bytes`. This keeps room for a full page during an edit
 and preserves the same budget for replay after a restart. A database with
 many sparse leaves can use much less heap than this charge suggests.
+The dirty budget also covers `retirement_bytes`, the page numbers Alder
+must release at the next checkpoint. Their allocation is already included
+in `allocator_bytes`.
 
 `db.stats().page_reads` counts block requests including those served by
 the operating system's cache. Take the difference across a workload and
@@ -95,9 +99,41 @@ succeeds. A rejected batch releases the rows before returning its staging
 allowance. Replacing one value with `put` charges the larger of the old and
 new edits during the swap. Both values can briefly occupy memory.
 
+## Sharing space between reads and writes
+
+By default the clean cache and the dirty tree have separate limits.
+If bursts of writes alternate with long stretches of reads, set
+`Options::share_page_budget` to `true` when opening a disk database.
+You can also change this setting while the database is open.
+
+```rust
+let mut budget = db.memory_budget();
+budget.cache_bytes = 4 << 20;
+budget.dirty_bytes = 4 << 20;
+budget.share_page_budget = true;
+db.set_memory_budget(budget)?;
+```
+
+Here the cache can use up to 8 MiB after a checkpoint. As writes arrive,
+Alder lowers the cache limit in steps and evicts pages to make room for
+the dirty tree. The cache keeps at least 4 MiB of capacity. Writes still
+have a 4 MiB limit. Recovery uses the fixed split until it finishes.
+Sharing has no effect in memory or when `cache_bytes` is zero.
+
+Read `db.stats().cache_limit` for the current allowance before rounding
+down to whole frames. `cache_bytes` in the same sample estimates the
+space in use. Add `dirty_bytes` and `retirement_bytes` to that usage to
+compare it with the combined budget.
+
+This can save many reads when a frequently used index fits in the larger
+cache. It can also raise peak process memory and add eviction work to
+a commit. Allow separately for temporary write plans, private maintenance
+work, pages held by calls in progress and memory retained by the allocator.
+Use a fixed split if you need to keep the cache below a specific size.
+
 ## Adjusting a running database
 
-`db.memory_budget()` returns the four shared byte limits. Change the fields
+`db.memory_budget()` returns the byte limits and sharing setting. Change the fields
 you need and pass the result to `db.set_memory_budget()`. A smaller dirty
 budget can trigger a checkpoint. A smaller history budget can advance
 durability. These changes can happen even if the request returns `Pressure`
@@ -119,8 +155,9 @@ with a positive byte count. The call takes unclaimed capacity out of the pool
 and returns the new limit. Repeat after writers finish if the limit still
 exceeds the target. It never raises a limit.
 
-`db.resize_cache(bytes)` adjusts only the clean cache. Zero disables it.
-`db.trim(bytes)` also reclaims obsolete history. Neither call invalidates a
+`db.resize_cache(bytes)` sets a fixed cache limit. Zero disables caching.
+`db.trim(bytes)` also reclaims obsolete history. Both calls turn off page
+budget sharing until you enable it again. Neither call invalidates a
 live snapshot. A call already using an evicted page can keep that page alive
 until the call finishes.
 

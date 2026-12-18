@@ -49,6 +49,12 @@ ordinary write in each block with a wider transaction. All use the ordinary
 commit API. The separate large maintenance tests live in
 [`bulk.rs`](../alder/tests/bulk.rs).
 
+For disk-backed Alder runs, `share=true` lets the cache borrow unused dirty
+space. Keep the sum of `cache` and `dirty` fixed across comparisons. Both
+options use MiB. The default is `share=false`. In a sweep, `--set share=true`
+applies only to `alder` and `alder-extended`. Run the fixed and shared
+comparisons separately so a summary never mixes the two settings.
+
 ## Comparing the engines
 
 Use an optimized build and repeat the same seeds for every engine. For
@@ -133,6 +139,7 @@ bench/target/release/records rows=2000 work=3000 batch=8 mode=both
 bench/target/release/records rows=200 work=400 batch=4 shape=long mode=both
 bench/target/release/catchup catchup_rate=40000 durability=durable
 bench/target/release/checkpoint rows=16384 cache=64 rounds=4
+bench/target/release/balance cache=4 dirty=4 share=true seed=47
 bench/target/release/footprint
 ```
 
@@ -143,6 +150,13 @@ bench/target/release/footprint
   or shuffled updates. It verifies the journal and complete state on reopen.
 - [Checkpoint](src/bin/checkpoint.rs) separates sealing from the first
   and second reads over a recently changed or disjoint working set.
+- [Balance](src/bin/balance.rs) runs paired lookups and short scans, then
+  a stream of updates, scans with pending writes, recovery under the same
+  limits and another scan. Compare fixed splits of 4+4, 1+7 and 7+1 MiB
+  with sharing at 4+4 and 1+7. Each process checks the page charges, all
+  primary rows, the name index and the journal suffix. `reads` counts block
+  requests, `peak_combined` samples charges after each update, and `rss_kib`
+  is the process high-water mark on Linux. Run each split in a fresh process.
 - [Footprint](src/bin/footprint.rs) reports managed charges and Linux
   process memory for idle databases, growth, and stalled snapshots.
 

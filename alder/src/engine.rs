@@ -148,6 +148,9 @@ impl Inner {
         let mut view = self.visible.write().unwrap();
         let old = std::mem::replace(&mut view.tree, next);
         view.refresh(storage);
+        if view.budget.share_page_budget {
+            self.pager.resize(view.cache_limit());
+        }
         let prior = view.rotate();
         view.advance();
         let mut registry = self.registry.lock().unwrap();
@@ -282,6 +285,10 @@ impl Database {
             stable_catalog: catalog.clone(),
             catalog,
         };
+        // Only lend dirty space after recovery has finished with it.
+        if state.budget.share_page_budget {
+            pager.resize(state.cache_limit());
+        }
         let registry = Registry::default();
         Ok(Self {
             inner: Arc::new(Inner {
@@ -499,8 +506,9 @@ impl Database {
         result
     }
 
-    /// Reclaim obsolete history and evict clean pages above the supplied
-    /// target. Does not invalidate a view or implicitly checkpoint.
+    /// Reclaim obsolete history, turn off page budget sharing and evict clean
+    /// pages above the supplied target. Does not invalidate a view or
+    /// implicitly checkpoint.
     pub fn trim(&self, cache_bytes: usize) -> Result<Stats> {
         self.resize_cache(cache_bytes);
         {

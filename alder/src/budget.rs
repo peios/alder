@@ -17,8 +17,19 @@ pub(crate) use staging::Staging;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MemoryBudget {
-    /// Clean pages held between operations. Zero disables caching.
+    /// Capacity reserved for clean pages. Zero disables caching.
     pub cache_bytes: usize,
+    /// Allow the clean cache to borrow from the unused part of
+    /// [Self::dirty_bytes] on disk. Off by default. Ignored for a zero
+    /// cache and in memory. Recovery uses the fixed split.
+    ///
+    /// A checkpoint makes space available to cache more pages. Commits
+    /// evict borrowed pages as the dirty tree grows. This can improve reads
+    /// between bursts at the cost of extra work on a write. It leaves the
+    /// write and replay limits unchanged. The combined limit covers the
+    /// published tree, retirements and cache, excluding temporary plans,
+    /// private work and pages still referenced by in-flight operations.
+    pub share_page_budget: bool,
     /// Dirty pages and retirements, or the complete memory-only database.
     pub dirty_bytes: usize,
     /// Before-values and conflict evidence for live views.
@@ -38,6 +49,7 @@ impl Options {
     pub fn memory_budget(&self) -> MemoryBudget {
         MemoryBudget {
             cache_bytes: self.cache_bytes,
+            share_page_budget: self.share_page_budget,
             dirty_bytes: self.dirty_bytes,
             history_bytes: self.history_bytes,
             staging_bytes: self.staging_bytes,
@@ -51,12 +63,14 @@ impl Database {
         self.inner.visible.read().unwrap().budget
     }
 
-    /// Change the clean page budget and immediately evict excess pages.
+    /// Set a fixed clean page budget, turn off [MemoryBudget::share_page_budget]
+    /// and immediately evict excess pages.
     /// In-flight operations can still own references to evicted frames.
     pub fn resize_cache(&self, bytes: usize) {
         let mut view = self.inner.visible.write().unwrap();
         self.inner.pager.resize(bytes);
         view.budget.cache_bytes = bytes;
+        view.budget.share_page_budget = false;
     }
 
     /// Reduce the shared staging limit toward `target` and return the new
@@ -146,10 +160,8 @@ impl Database {
         if let Some(storage) = writer.as_mut() {
             storage.set_dirty_budget(target.dirty_bytes);
         }
-        if view.budget.cache_bytes != target.cache_bytes {
-            db.pager.resize(target.cache_bytes);
-        }
         view.budget = target;
+        db.pager.resize(view.cache_limit());
         Ok(())
     }
 }

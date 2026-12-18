@@ -50,6 +50,10 @@ def load(path, engines, seeds):
     for key, group in cases.items():
         if set(group) != engines or any(set(trials) != seeds for trials in group.values()):
             raise ValueError(f"incomplete or unexpected engine/seed set for {key}")
+        for engine, trials in group.items():
+            modes = {row.get("share", "false") for row in trials.values()}
+            if modes != {"false"} and (engine not in CANDIDATES or modes != {"true"}):
+                raise ValueError(f"inconsistent page budget settings for {engine}, {key}")
         for seed in seeds:
             if len({counts(trials[seed]) for trials in group.values()}) != 1:
                 raise ValueError(f"unmatched work for {key}, seed {seed}")
@@ -58,6 +62,7 @@ def load(path, engines, seeds):
 
 def summarize(trials):
     stats = {k: median(int(r[k]) for r in trials.values()) for k in METRICS}
+    stats["share"] = next(iter(trials.values())).get("share", "false")
     stats["cpu_us_per_op"] = round(median(
         (int(r["foreground_cpu_us"]) + int(r["drain_cpu_us"])) / int(r["ops"])
         for r in trials.values()

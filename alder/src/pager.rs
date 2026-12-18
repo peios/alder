@@ -312,7 +312,7 @@ pub(crate) struct Pager {
     shards: Box<[Shard]>,
     owner: Arc<()>,
     reads: AtomicU64,
-    cached: AtomicBool,
+    capacity: AtomicUsize,
     prefetches: Arc<AtomicUsize>,
 }
 
@@ -363,7 +363,7 @@ impl Pager {
             shards: (0..n).map(|_| Shard::default()).collect(),
             owner: Arc::new(()),
             reads: AtomicU64::new(0),
-            cached: AtomicBool::new(false),
+            capacity: AtomicUsize::new(0),
             prefetches: Arc::default(),
         };
         pager.resize(capacity);
@@ -371,8 +371,17 @@ impl Pager {
     }
 
     pub(crate) fn resize(&self, bytes: usize) {
-        let n = bytes / FRAME_COST;
-        self.cached.store(n > 0, Relaxed);
+        let n = if self.file.is_some() {
+            bytes / FRAME_COST
+        } else {
+            0
+        };
+        // Resizes are serialised by publication exclusion. The single
+        // publisher may also shrink under a shared guard before publishing.
+        if self.capacity.load(Relaxed) == n {
+            return;
+        }
+        self.capacity.store(n, Relaxed);
         for (i, shard) in self.shards.iter().enumerate() {
             shard
                 .cache
@@ -383,7 +392,7 @@ impl Pager {
     }
 
     pub(crate) fn has_cache(&self) -> bool {
-        self.cached.load(Relaxed)
+        self.capacity.load(Relaxed) != 0
     }
 
     pub(crate) fn prefetch_full(&self) -> bool {
@@ -492,10 +501,7 @@ impl Pager {
     }
 
     pub(crate) fn frames(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.cache.lock().unwrap().capacity)
-            .sum()
+        self.capacity.load(Relaxed)
     }
 
     /// A cache hit can reuse the exact bytes that were written. The full

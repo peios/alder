@@ -366,6 +366,9 @@ impl Storage {
             + 8 * self.retired.capacity()
             + self.prewrite.as_ref().map_or(0, |p| p.bytes())
     }
+    pub(crate) fn retirement_bytes(&self) -> usize {
+        self.retired.len() * size_of::<u64>()
+    }
     pub(crate) fn live(&self) -> u64 {
         self.anchor.live - self.retired.len() as u64 + self.current.dirty_count()
     }
@@ -731,6 +734,10 @@ pub(crate) struct Prepared<'a> {
 }
 
 impl Prepared<'_> {
+    pub(crate) fn dirty_bytes(&self) -> usize {
+        self.storage.dirty_cost(&self.plan)
+    }
+
     pub(crate) fn sync(&mut self) -> Result<()> {
         self.storage.sync()
     }
