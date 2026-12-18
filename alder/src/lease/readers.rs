@@ -33,9 +33,17 @@ struct Slots {
     entries: Box<[Slot]>,
 }
 
+// Every short read changes this word twice. Isolate it from the slot
+// directory and revocation floor, which all readers need to inspect.
+#[repr(align(64))]
+#[derive(Default)]
+struct Admission {
+    state: AtomicUsize,
+}
+
 #[derive(Default)]
 pub(super) struct Readers {
-    admission: AtomicUsize,
+    admission: Admission,
     floor: AtomicU64,
     slots: OnceLock<Slots>,
 }
@@ -56,6 +64,7 @@ thread_local! {
 impl Readers {
     pub(super) fn reserve(&self, max: usize) -> Result<()> {
         self.admission
+            .state
             .try_update(AcqRel, Acquire, |v| {
                 (v < max.min(CLOSED - 1)).then(|| v + 1)
             })
@@ -72,24 +81,24 @@ impl Readers {
     }
 
     pub(super) fn release(&self) {
-        let previous = self.admission.fetch_sub(1, Release);
+        let previous = self.admission.state.fetch_sub(1, Release);
         debug_assert!(previous & !CLOSED != 0);
     }
 
     pub(super) fn len(&self) -> usize {
-        self.admission.load(Acquire) & !CLOSED
+        self.admission.state.load(Acquire) & !CLOSED
     }
 
     pub(super) fn close(&self) {
-        self.admission.fetch_or(CLOSED, AcqRel);
+        self.admission.state.fetch_or(CLOSED, AcqRel);
     }
 
     pub(super) fn closed(&self) -> bool {
-        self.admission.load(Acquire) & CLOSED != 0
+        self.admission.state.load(Acquire) & CLOSED != 0
     }
 
     pub(super) fn reopen(&self) {
-        self.admission.fetch_and(!CLOSED, Release);
+        self.admission.state.fetch_and(!CLOSED, Release);
     }
 
     pub(super) fn register(&self, seq: u64, max: usize) -> Result<Option<Token>> {

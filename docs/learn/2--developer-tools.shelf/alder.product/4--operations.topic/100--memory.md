@@ -28,9 +28,14 @@ on demand.
 
 Allow additional memory for the store catalog, page allocation map, allocator
 overhead, work in progress, temporary buffers, and results held by the
-application. A cursor lets you consume a large result without collecting
-every row. A smaller budget doesn't force the host allocator to return pages
-to the operating system.
+application. Each open database also reserves a small amount of memory to
+keep frequently updated reader counters apart from the data readers share.
+Cloning a database handle shares this space. If you host many small databases,
+include the number of open databases in your memory tests.
+
+A cursor lets you consume a large result without collecting every row.
+A smaller budget doesn't force the host allocator to return pages to the
+operating system.
 
 On a cache miss, Alder reads and checks the entire 4 KiB block. It keeps
 the used part of a clean tree page rounded up to the next multiple of

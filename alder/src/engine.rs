@@ -57,6 +57,10 @@ pub(crate) struct Inner {
 /// Lock order is writer -> visible -> registry. There are no database locks
 /// across user code. The queue lock is innermost and is never held while
 /// acquiring publication access, registering a view or doing I/O.
+///
+/// Keep the shared snapshot data off the line that readers modify as
+/// they enter and leave the publication lock. This is per database.
+#[repr(align(64))]
 pub(crate) struct Published {
     disk: Option<Box<DiskUsage>>,
     pub(crate) bank: usize,
