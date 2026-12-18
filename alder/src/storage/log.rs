@@ -212,7 +212,7 @@ impl Log {
                 } else {
                     d.write(FileId::Log, slot as u64 * BLOCK, &next.bytes())?;
                 }
-                d.sync_log_contents()?;
+                d.sync_contents(FileId::Log)?;
             }
         }
         self.slot = 1 - self.slot;
@@ -269,7 +269,7 @@ impl Log {
     fn confirm(&mut self, d: &dyn Device, copy: Option<&[u8]>) -> Result<()> {
         if self.proof.tip.seq < self.tip.seq {
             if copy.is_none() {
-                d.sync_log_contents()?;
+                d.sync_contents(FileId::Log)?;
             }
             self.install(
                 d,

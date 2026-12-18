@@ -691,9 +691,15 @@ impl Storage {
             None
         };
         self.log.flush(d)?;
-        d.sync(FileId::Data)?;
-        next.write(d, 0)?;
-        next.write(d, 1)?;
+        // All pages fit in the reservation already synced at growth or open.
+        // Even conversion of unwritten extents must be durable before the
+        // first anchor, and each anchor needs its own barrier before reuse.
+        d.sync_contents(FileId::Data)?;
+        let header = next.bytes();
+        for offset in [0, BLOCK] {
+            d.write(FileId::Data, offset, &header)?;
+            d.sync_contents(FileId::Data)?;
+        }
         if reset {
             d.release_log_cache();
             arena::index::Index::write(index, d)?;
