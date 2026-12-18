@@ -697,7 +697,7 @@ impl Inner {
             }
             if group.level == Durability::Durable
                 && !jobs[0].spend
-                && let Some(storage) = disk.as_mut().filter(|s| s.recycle())
+                && let Some(storage) = disk.as_mut().filter(|s| s.recycle(&group.changes))
             {
                 drop(view);
                 drop(group);

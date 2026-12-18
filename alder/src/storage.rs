@@ -324,17 +324,25 @@ impl Storage {
         self.seq() != self.checkpoint_seq()
     }
 
-    /// When a small hot set has filled the log, checkpoint it at the
-    /// growth boundary. Bound the cost of seeding, retiring pages and
-    /// emitting a checkpoint map even on a sparsely populated database.
-    pub(crate) fn recycle(&self) -> bool {
+    /// Reuse the existing log when a durable group would grow it. Require
+    /// the dirty blocks to fit in both 1 MiB and a third of the used log.
+    /// Limit the data file too, bounding retirements and map construction.
+    pub(crate) fn recycle(&self, changes: &Changes) -> bool {
+        let left = self.log.proof.log_len - self.log.tip.offset;
+        if left >= 16 * BLOCK || !self.pending() {
+            return false;
+        }
+        let used = self.log_used() / BLOCK;
         let pages = self.current.dirty_count();
-        self.log.tip.offset == self.log.proof.log_len
-            && self.log_used() >= BLOCK * 64
-            && self.log.slots() <= 4096
-            && pages <= 64
-            && self.log_used() / BLOCK >= 8 * pages
-            && self.pending()
+        if used < 64 || self.log.slots() > 4096 || pages > 256 || used < 3 * pages {
+            return false;
+        }
+        // Every frame occupies at least one block. With a short tail,
+        // check the exact padded length only for a bounded group. The
+        // normal preparation path still handles larger groups and errors.
+        left == 0
+            || (changes.len() <= 256
+                && redo::encoded_len(changes).is_ok_and(|bytes| bytes as u64 > left))
     }
 
     pub(crate) fn stopped(&self) -> bool {

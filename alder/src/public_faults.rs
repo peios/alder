@@ -968,11 +968,18 @@ fn ordinary_failures_tell_the_truth_about_the_commit() {
 /// The extended layout resets its tip to the end of its copy areas.
 #[test]
 fn a_small_hot_set_recycles_the_log_without_losing_its_prefix() -> Result<()> {
-    for layout in [Compact, Extended] {
+    for (layout, blocks) in [(Compact, 1), (Extended, 1), (Compact, 2), (Extended, 2)] {
         let options = sized(layout);
         let (image, _) = base(&options);
         let dev = FaultDevice::new(image);
         let db = start(&dev, &options)?;
+        if blocks == 2 {
+            // Leave exactly one unused block before a two-block frame.
+            db.set_space_reserve(crate::SpaceReserve {
+                log_bytes: 65 * PAGE,
+                ..Default::default()
+            })?;
+        }
         let rows = db.store("rows")?;
         let journal = db.store("journal")?;
         let reader = db.read()?;
@@ -982,6 +989,9 @@ fn a_small_hot_set_recycles_the_log_without_losing_its_prefix() -> Result<()> {
             let first = dev.position();
             let mut w = db.write()?;
             w.put(&rows, b"n", i.to_le_bytes())?;
+            if blocks == 2 {
+                w.put(&rows, b"wide", vec![i as u8; PAGE as usize])?;
+            }
             w.append(&journal, i.to_le_bytes())?;
             let receipt = w.commit()?;
             let after = db.stats();
@@ -993,7 +1003,11 @@ fn a_small_hot_set_recycles_the_log_without_losing_its_prefix() -> Result<()> {
             assert!(before.log_file_bytes < options.log_file_bytes);
             assert_eq!(before.log_file_bytes, after.log_file_bytes);
             assert_eq!(after.checkpoint_sequence, Some(before.sequence));
-            assert_eq!(after.log_used, PAGE);
+            assert_eq!(after.log_used, blocks * PAGE);
+            if blocks == 2 {
+                assert_eq!(i, 32);
+                assert_eq!(before.log_used, 64 * PAGE);
+            }
             assert_eq!(reader.get(&rows, b"n")?, None);
             let trace = dev.trace();
             for cut in first..=trace.len() {
@@ -1014,6 +1028,12 @@ fn a_small_hot_set_recycles_the_log_without_losing_its_prefix() -> Result<()> {
                         assert_eq!(r.sequence(), receipt.sequence());
                     }
                     let value = (r.sequence() - 2) as u32;
+                    if blocks == 2 {
+                        assert_eq!(
+                            r.get(&r.store("rows")?, b"wide")?.unwrap(),
+                            vec![value as u8; PAGE as usize]
+                        );
+                    }
                     assert_eq!(
                         r.get(&r.store("rows")?, b"n")?.unwrap(),
                         value.to_le_bytes()
@@ -1030,7 +1050,10 @@ fn a_small_hot_set_recycles_the_log_without_losing_its_prefix() -> Result<()> {
             }
             break;
         }
-        assert!(found, "no early checkpoint in {layout:?}");
+        assert!(
+            found,
+            "no early checkpoint in {layout:?} with {blocks}-block frames"
+        );
     }
     Ok(())
 }

@@ -57,6 +57,50 @@ fn a_two_commit_database_recovers_in_its_initial_allocation() -> Result<()> {
 }
 
 #[test]
+fn log_recycling_is_bounded_and_skips_weak_or_reserve_writes() -> Result<()> {
+    use Durability::{Durable, Process};
+    // Each 4 KiB value needs two overflow blocks. The `None` case uses
+    // the explicit reserve.
+    for (keys, groups, level, recycle) in [
+        (36u64, 160, Some(Durable), true),
+        (36, 160, Some(Process), false),
+        (36, 160, None, false),
+        (60, 160, Some(Durable), false),  // over a third of the log
+        (130, 420, Some(Durable), false), // over 256 dirty blocks
+    ] {
+        let (db, _device) = disk(&Options::default());
+        let store = db.create_store("s")?;
+        db.checkpoint()?;
+        db.set_space_reserve(SpaceReserve {
+            log_bytes: (groups * 2 + 1) * PAGE,
+            ..Default::default()
+        })?;
+        let length = db.stats().log_file_bytes;
+        for i in 0..groups {
+            let mut w = db.write()?;
+            w.put(&store, [(i % keys) as u8], vec![i as u8; PAGE as usize])?;
+            w.commit_with(Process)?;
+        }
+        let full = db.stats();
+        assert_eq!(full.checkpoint_sequence, Some(1));
+        assert_eq!(full.log_used, groups * 2 * PAGE);
+        assert_eq!(full.log_file_bytes, length);
+        let mut w = db.write()?;
+        w.put(&store, [0], vec![9; PAGE as usize])?;
+        if let Some(level) = level {
+            w.commit_with(level)?;
+        } else {
+            w.commit_using_reserve()?;
+        }
+        let after = db.stats();
+        assert_eq!(after.log_file_bytes == length, recycle);
+        assert_eq!(after.checkpoint_sequence == Some(full.sequence), recycle);
+        db.verify()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn three_stores_and_journal_can_use_an_explicit_margin_on_full_storage() {
     let options = Options::default();
     let (db, device) = disk(&options);
