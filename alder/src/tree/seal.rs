@@ -164,28 +164,21 @@ impl Leaf {
         let len = self.page.len();
         let mut entries = Vec::with_capacity(len);
         for i in 0..len {
-            let (key_head, key_tail) = self.page.key_parts(i);
-            let raw = self.page.value(i);
-            let overflow = self.page.overflow(i);
-            let value = if key_head.len() + key_tail.len() == SEGMENT {
+            let row = self.page.entry(i);
+            let value = if row.key_head.len() + row.key_tail.len() == SEGMENT {
                 children
                     .next()
                     .ok_or(Error::Corrupt("missing suffix"))?
                     .as_slice()
-            } else if overflow && blob::resident(raw, &self.pending)?.is_some() {
+            } else if row.overflow && blob::resident(row.value, &self.pending)?.is_some() {
                 values
                     .next()
                     .ok_or(Error::Corrupt("missing overflow"))?
                     .as_slice()
             } else {
-                raw
+                row.value
             };
-            entries.push(SplitEntry {
-                key_head,
-                key_tail,
-                value,
-                overflow,
-            });
+            entries.push(SplitEntry { value, ..row });
         }
         if children.next().is_some() || values.next().is_some() {
             return Err(Error::Corrupt("unreferenced pending payload"));

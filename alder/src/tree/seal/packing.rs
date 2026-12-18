@@ -156,15 +156,7 @@ fn plain(edge: &Child) -> Option<&Page> {
 fn fill<'a>(entries: &mut Vec<SplitEntry<'a>>, edges: &'a Branch, run: Range<usize>) {
     entries.clear();
     for page in run.map(|i| plain(&edges[i]).expect("run of plain leaves")) {
-        for j in 0..page.len() {
-            let (key_head, key_tail) = page.key_parts(j);
-            entries.push(SplitEntry {
-                key_head,
-                key_tail,
-                value: page.value(j),
-                overflow: page.overflow(j),
-            });
-        }
+        entries.extend((0..page.len()).map(|j| page.entry(j)));
     }
 }
 

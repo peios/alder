@@ -151,6 +151,10 @@ fn compact_images_recreate_every_byte_and_check_discarded_padding() {
             assert_eq!(compact.search(&key), Ok(i));
             assert_eq!(compact.key_parts(i), page.key_parts(i));
             assert_eq!(compact.overflow(i), page.overflow(i));
+            let row = compact.entry(i);
+            assert_eq!((row.key_head, row.key_tail), page.key_parts(i));
+            assert_eq!(row.overflow, page.overflow(i));
+            assert_eq!(row.value, page.value(i));
             let a = compact.replace_value(i, &payload[..1024], false);
             let b = page.replace_value(i, &payload[..1024], false);
             assert_eq!(a.as_ref().map(Page::bytes), b.as_ref().map(Page::bytes));
@@ -333,6 +337,10 @@ fn model_search_and_compare() {
             assert_eq!(buffer, item.0);
             assert_eq!(page.value(i), &item.1[..]);
             assert_eq!(page.overflow(i), item.2);
+            let row = page.entry(i);
+            assert_eq!([row.key_head, row.key_tail].concat(), item.0);
+            assert_eq!(row.value, item.1.as_slice());
+            assert_eq!(row.overflow, item.2);
         }
         for _ in 0..200 {
             let probe = if rng.below(2) == 0 {

@@ -405,16 +405,25 @@ impl Walk<'_> {
         let frame = link.frame(self.src)?;
         if let Some(leaf) = frame.leaf() {
             let span = leaf.span(range);
-            self.output
-                .reserve(span.len().min(self.chunk.rows - self.output.len()).min(32));
+            // A short request often spans several leaves. Reserve its
+            // result once. For an open-ended walk start with one span.
+            if self.output.is_empty() && !span.is_empty() {
+                let rows = if self.chunk.rows <= 64 {
+                    self.chunk.rows
+                } else {
+                    span.len().min(32)
+                };
+                self.output.reserve(rows);
+            }
             for j in 0..span.len() {
                 let i = if self.chunk.reverse {
                     span.end - 1 - j
                 } else {
                     span.start + j
                 };
-                let mut key = leaf.page.key(i);
-                if key.len() == SEGMENT {
+                let row = leaf.page.entry(i);
+                if row.key_head.len() + row.key_tail.len() == SEGMENT {
+                    let key = leaf.page.key(i);
                     let inner = suffix_range(range, &key);
                     self.prefix.extend_from_slice(&key);
                     let stop = self.visit(&leaf.subtree(i)?, &inner, depth + 1)?;
@@ -424,13 +433,20 @@ impl Walk<'_> {
                     }
                     continue;
                 }
-                if !self.prefix.is_empty() {
-                    key = [self.prefix.as_slice(), key.as_slice()].concat()
-                }
-                let mut value = Vec::new();
-                if !self.chunk.keys_only {
+                let mut key =
+                    Vec::with_capacity(self.prefix.len() + row.key_head.len() + row.key_tail.len());
+                key.extend_from_slice(&self.prefix);
+                key.extend_from_slice(row.key_head);
+                key.extend_from_slice(row.key_tail);
+                let value = if self.chunk.keys_only {
+                    Vec::new()
+                } else if !row.overflow {
+                    row.value.to_vec()
+                } else {
+                    let mut value = Vec::new();
                     leaf.load(i, self.src, &mut value)?;
-                }
+                    value
+                };
                 self.chunk.bytes = self.chunk.bytes.saturating_sub(key.len() + value.len());
                 self.output.push((key, value));
                 if self.output.len() >= self.chunk.rows || self.chunk.bytes == 0 {

@@ -586,6 +586,19 @@ impl View {
         (self.prefix(), self.suffix(index))
     }
 
+    /// Borrow a whole record, with the common prefix kept separate.
+    pub(crate) fn entry(&self, index: usize) -> SplitEntry<'_> {
+        self.check(index);
+        let split = self.key_end(index);
+        let end = read_u16(&self.bytes, HEADER + SLOT * index + 2);
+        SplitEntry {
+            key_head: self.prefix(),
+            key_tail: &self.bytes[self.entry_start(index)..split],
+            value: &self.bytes[split..usize::from(end & OFFSET_MASK)],
+            overflow: end & OVERFLOW != 0,
+        }
+    }
+
     /// Binary searches for `key`, like [`slice::binary_search`]: `Ok` with the
     /// index of an equal key, or `Err` with the index at which `key` would be
     /// inserted to keep the page sorted.
