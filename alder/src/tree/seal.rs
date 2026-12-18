@@ -1,5 +1,6 @@
 //! Seal only dirty pages, bottom up. An existing pointer is reused verbatim.
 //! Restart checks the entire graph before permitting any allocation.
+mod packing;
 use super::blob::{self, Blob, DESCRIPTOR};
 use super::{Branch, INLINE_LIMIT, Leaf, Link, MAX_DEPTH, NodeKind, Prewrite, SEGMENT, Tree};
 use crate::format::{Block, INTERNAL_KEY};
@@ -84,12 +85,12 @@ impl Link {
                 leaf.seal(sink, depth, node.height)
             }
             NodeKind::Branch(edges) => {
-                // Each eligible leaf contributes exactly one dirty block.
-                // Reject lightly touched branches before allocating scratch.
+                // Each eligible leaf contributes exactly one dirty block, so
+                // a run needs at least two besides the branch itself.
                 if node.height == 2
-                    && node.dirty == 1 + edges.len() as u64
+                    && node.dirty >= 3
                     && let Output::Pack(saved) = mode
-                    && let Some(at) = pack_leaves(sink, edges, saved)?
+                    && let Some(at) = packing::pack_runs(sink, edges, depth + 1, saved)?
                 {
                     return Ok(at);
                 }
@@ -101,86 +102,6 @@ impl Link {
             }
         }
     }
-}
-
-// Repartition a single branch only when all its leaves are already being
-// rewritten. Never read a clean page or move the minimum under its parent.
-// Bound scratch for tiny records and skip branches with little free space.
-#[inline(never)]
-fn pack_leaves(sink: &mut impl Sink, edges: &Branch, saved: &mut u64) -> Result<Option<Block>> {
-    if edges.len() < 4 {
-        return Ok(None);
-    }
-    let mut pages = Vec::with_capacity(edges.len());
-    let mut rows = 0;
-    let mut used = 0;
-    for edge in edges.iter() {
-        let Link::Dirty(node) = &edge.target else {
-            return Ok(None);
-        };
-        let NodeKind::Leaf(leaf) = &node.kind else {
-            return Ok(None);
-        };
-        if !leaf.pending.is_empty() || !leaf.suffixes.is_empty() {
-            return Ok(None);
-        }
-        rows += leaf.page.len();
-        if rows > 1024 {
-            return Ok(None);
-        }
-        used += leaf.page.used();
-        pages.push(&leaf.page);
-    }
-    if used > pages.len() * 7 * crate::format::BLOCK_SIZE / 8 {
-        return Ok(None);
-    }
-    let mut entries = Vec::with_capacity(rows);
-    for page in pages {
-        for i in 0..page.len() {
-            let (key_head, key_tail) = page.key_parts(i);
-            entries.push(SplitEntry {
-                key_head,
-                key_tail,
-                value: page.value(i),
-                overflow: page.overflow(i),
-            });
-        }
-    }
-    let mut groups = Vec::new();
-    let mut parent = Vec::new();
-    let mut rest = entries.as_slice();
-    while let Some(first) = rest.first() {
-        let n = super::edit::fitting_prefix(rest);
-        // On pages with at least six rows, leave space for one more
-        // typical insert. Filling every page makes random additions split
-        // most of the new tree. Keep the final page together if it fits.
-        let n = if n >= 6 && n < rest.len() { n - 1 } else { n };
-        let (group, tail) = rest.split_at(n);
-        groups.push(group);
-        if groups.len() >= edges.len() {
-            return Ok(None);
-        }
-        parent.push(SplitEntry {
-            value: &[0; Block::WIDTH],
-            overflow: false,
-            ..*first
-        });
-        rest = tail;
-    }
-    // New separator keys can be longer. Check every boundary before the
-    // first write so a failed attempt can fall back without wasting slots.
-    if !Page::fits_split(&parent) {
-        return Ok(None);
-    }
-    let mut pointers = Vec::with_capacity(groups.len());
-    for group in groups {
-        pointers.push(put_page(sink, Kind::Leaf, group, 1)?.encode());
-    }
-    for (entry, ptr) in parent.iter_mut().zip(&pointers) {
-        entry.value = ptr;
-    }
-    *saved += (edges.len() - parent.len()) as u64;
-    put_page(sink, Kind::Branch, &parent, 2).map(Some)
 }
 
 #[inline(never)]

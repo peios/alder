@@ -211,6 +211,181 @@ fn packed_leaf_ranges_survive_overwrites_reloads_and_blob_retirement() {
     assert!(db.live.is_empty());
 }
 
+fn key(i: u32) -> Bytes {
+    i.to_be_bytes().into()
+}
+
+/// 400 rows of 500 bytes, packed six to a leaf under one root branch.
+fn fanned() -> Trial {
+    let mut db = Trial::new();
+    db.change(
+        (0..400)
+            .map(|i| (key(i), Some(vec![0; 500].into())))
+            .collect(),
+    );
+    db.emit(true);
+    assert_eq!(db.tree.height(), 2);
+    db
+}
+
+/// Delete two rows of every three in each range, keeping every minimum.
+fn thin(ranges: &[std::ops::Range<u32>]) -> Changes {
+    let thinned = ranges.iter().flat_map(|r| r.clone());
+    thinned
+        .filter(|i| i % 3 != 0)
+        .map(|i| (key(i), None))
+        .collect()
+}
+
+/// The root's children in order, with the slot of each clean one.
+fn root_edges(db: &Trial) -> Vec<(Vec<u8>, Option<u64>)> {
+    let frame = db.tree.root.as_ref().unwrap().frame(&db.pager).unwrap();
+    let edges = frame.edges().unwrap().into_iter();
+    edges
+        .map(|c| match c.target {
+            Link::Disk(b) => (c.minimum.to_vec(), Some(b.slot)),
+            Link::Dirty(_) => (c.minimum.to_vec(), None),
+        })
+        .collect()
+}
+
+#[test]
+fn partly_dirty_parents_pack_runs_and_keep_clean_neighbours() {
+    let mut db = fanned();
+    // Runs at the start, in the middle and at the end, and one lone dirty
+    // leaf between clean neighbours, which has nothing to pack with.
+    let mut edits = thin(&[0..48, 180..228, 352..400]);
+    edits.insert(key(300), Some(vec![9; 500].into()));
+    db.change(edits);
+    let dirty = root_edges(&db);
+    let clean: Vec<_> = dirty.iter().filter(|e| e.1.is_some()).cloned().collect();
+    assert!(clean.len() > dirty.len() / 2);
+    let saved = db.emit(true);
+    assert!(saved >= 10, "saved {saved}");
+    let after = root_edges(&db);
+    assert_eq!(after.len() + saved as usize, dirty.len());
+    assert_eq!(after[0].0, dirty[0].0);
+    let kept = after.iter().filter(|e| clean.contains(e)).cloned();
+    assert_eq!(kept.collect::<Vec<_>>(), clean);
+    db.compare(&Interval::default());
+}
+
+#[test]
+fn full_sparse_and_blob_leaves_break_runs_without_extra_writes() {
+    let mut db = fanned();
+    // Full dirty neighbours cannot share fewer pages.
+    db.change(
+        (100..200)
+            .map(|i| (key(i), Some(vec![1; 500].into())))
+            .collect(),
+    );
+    assert_eq!(db.emit(true), 0);
+    // Dirty leaves separated by clean ones form no run.
+    db.change((0..400).step_by(20).map(|i| (key(i), None)).collect());
+    assert_eq!(db.emit(true), 0);
+    // A pending blob ends one run and starts another. Both still pack.
+    let mut edits = thin(&[101..161, 161..221]);
+    edits.insert(key(162), Some(vec![2; 7000].into()));
+    db.change(edits);
+    let saved = db.emit(true);
+    assert!(saved >= 4, "saved {saved}");
+    db.compare(&Interval::default());
+}
+
+#[test]
+fn longer_separators_refuse_a_partial_run_before_any_write() {
+    // As for a whole branch: repacking promotes odd keys, which can be
+    // much longer. Clean leaves at the start keep their separators.
+    for long in [true, false] {
+        let mut db = Trial::new();
+        let k = |i: u8| {
+            let mut k = vec![i; 16];
+            if i % 2 == 1 && long {
+                k.resize(690, i);
+            }
+            Bytes::from(k)
+        };
+        db.change(
+            (0..72u8)
+                .map(|i| (k(i), Some(vec![i; 870].into())))
+                .collect(),
+        );
+        db.seal();
+        assert_eq!(db.tree.height(), 2);
+        // Shorter values leave room for five or more rows per leaf.
+        db.change(
+            (8..72u8)
+                .map(|i| (k(i), Some(vec![!i; 200].into())))
+                .collect(),
+        );
+        assert!(root_edges(&db).iter().filter(|e| e.1.is_some()).count() >= 2);
+        let saved = db.emit(true);
+        assert_eq!(saved == 0, long);
+        db.compare(&Interval::default());
+    }
+}
+
+#[test]
+fn row_caps_bound_planning_and_leave_later_runs_to_later_checkpoints() {
+    // Tiny rows: one branch over dozens of leaves of hundreds of rows,
+    // more than a run or a branch may plan at once.
+    let mut db = Trial::new();
+    let rows = 24_000;
+    db.change((0..rows).map(|i| (key(i), Some(vec![1].into()))).collect());
+    db.emit(true);
+    assert_eq!(db.tree.height(), 2);
+    db.change(thin(&[0..10_000, 14_000..rows]));
+    let saved = db.emit(true);
+    db.compare(&Interval::default());
+    // Thinned leaves past the branch's planning budget stay as they were
+    // until a later checkpoint rewrites them.
+    let all = (0..rows).step_by(3).map(|i| (key(i), Some(vec![2].into())));
+    db.change(all.collect());
+    let again = db.emit(true);
+    assert!(saved > 0 && again > 0, "saved {saved}, then {again}");
+    db.compare(&Interval::default());
+}
+
+/// Counts pages and fails the put numbered `fail`, without storing anything.
+struct Count(u64, Option<u64>);
+impl Sink for Count {
+    fn put(&mut self, bytes: &[u8; SIZE]) -> Result<Block> {
+        if Some(self.0) == self.1 {
+            return Err(Error::Corrupt("injected write failure"));
+        }
+        self.0 += 1;
+        Ok(Block {
+            slot: self.0 + 1,
+            height: 0,
+            digest: hash(bytes),
+        })
+    }
+}
+
+#[test]
+fn only_packed_seals_repartition_and_failed_writes_change_nothing() {
+    let mut db = fanned();
+    db.change(thin(&[120..200, 200..280]));
+    let tree = db.tree.clone();
+    let dirty = tree.dirty_count();
+    let mut exact = Count(0, None);
+    tree.seal(&mut exact).unwrap();
+    assert_eq!(exact.0, dirty);
+    let mut packed = Count(0, None);
+    let (_, saved) = tree.seal_packed(&mut packed).unwrap();
+    assert!(saved > 0);
+    assert_eq!(packed.0 + saved, dirty);
+    // An interrupted checkpoint leaves the tree to be sealed again.
+    for fail in 0..packed.0 {
+        let mut sink = Count(0, Some(fail));
+        assert!(tree.seal_packed(&mut sink).is_err());
+        assert_eq!(sink.0, fail);
+    }
+    assert_eq!(tree.dirty_count(), dirty);
+    assert_eq!(db.emit(true), saved);
+    db.compare(&Interval::default());
+}
+
 #[test]
 fn inline_boundary_and_single_block_reads() {
     let mut db = Trial::new();

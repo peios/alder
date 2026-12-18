@@ -49,14 +49,15 @@ fn populated(path: &std::path::Path) -> Fixture {
     }
 }
 
-// Remove 96% in scattered batches. Each batch leaves clean neighbours,
-// so packing only the dirty leaves cannot reclaim most of these holes.
+// Touch very few leaves together. Neighbouring dirty leaves can now be
+// combined even when most of their siblings stay clean. Repack still
+// needs to demonstrate the space it recovers across clean gaps.
 fn sparse(path: &std::path::Path) -> Fixture {
     let f = populated(path);
     let mut m = f.db.maintenance(Default::default()).unwrap();
-    for i in (0..ROWS).filter(|i| i % 25 != 0) {
+    for (n, i) in (0..ROWS).filter(|i| i % 25 != 0).enumerate() {
         m.remove(&f.data, key(i)).unwrap();
-        if i % 256 == 255 {
+        if n % 8 == 7 {
             m.stage().unwrap();
         }
     }

@@ -270,6 +270,11 @@ impl Page {
         encoded_len_split(entries).is_some()
     }
 
+    /// The encoded size of [Page::pack_split], if `entries` fit.
+    pub(crate) fn split_len(entries: &[SplitEntry<'_>]) -> Option<usize> {
+        encoded_len_split(entries)
+    }
+
     /// Encodes `entries` with split keys as a canonical page. Produces the
     /// same bytes are produced regardless of how each key is divided.
     pub(crate) fn pack_split(kind: Kind, entries: &[SplitEntry<'_>]) -> Option<Page> {
