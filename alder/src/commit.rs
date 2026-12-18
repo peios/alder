@@ -2,7 +2,7 @@
 //! Every ready writer is checked against the same public prefix and against
 //! the *accepted* predecessors in its group. Only complete groups are visible.
 use crate::engine::{Inner, Published};
-use crate::format::{Changes, MAX_EDITS, Originals};
+use crate::format::{Bytes, Changes, MAX_EDITS, Originals};
 use crate::lease::{Gate, Registry};
 use crate::pager::{Input, Prefetch};
 use crate::pending::Pending;
@@ -245,17 +245,26 @@ fn extend_filtered(changes: &mut Changes, p: &Pending, sequence: u64, mut seen: 
     } else {
         changes.extend(p.changes.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
-    for (i, (store, value)) in p.appends.iter().enumerate() {
-        let stamp = Stamp {
-            sequence,
-            ordinal: p.first_ordinal + i as u32,
-        };
-        let key = join(*store, &stamp.encode());
+    for (key, value) in appends(p, sequence) {
         if let Some(f) = &mut seen {
             f.note(&key)
         }
-        changes.insert(key, Some(value.clone()));
+        changes.insert(key, value);
     }
+}
+
+fn appends(p: &Pending, sequence: u64) -> impl Iterator<Item = (Bytes, Option<Bytes>)> + '_ {
+    p.appends
+        .iter()
+        .enumerate()
+        .map(move |(i, (store, value))| {
+            let stamp = Stamp {
+                sequence,
+                ordinal: p.first_ordinal + i as u32,
+            };
+            let key = join(*store, &stamp.encode());
+            (key, Some(value.clone()))
+        })
 }
 
 // A negative test only. Equal keys must select the same bit. A collision
@@ -302,7 +311,20 @@ impl Seen {
 }
 
 impl Group {
-    fn decide(view: &Published, jobs: &mut [Request]) -> Result<Self> {
+    fn decide(view: &Published, jobs: &mut [Request], try_batch: bool) -> Result<Self> {
+        // Large, independent writers can build one ordered map together.
+        // Bound the temporary key/value references and stay on the FIFO
+        // path if provisional receipts could exhaust the sequence space.
+        let count = jobs.iter().map(|j| j.pending().count()).sum::<usize>();
+        let batch = try_batch
+            && jobs.len() >= 3
+            && u64::MAX - view.seq > jobs.len() as u64
+            && (768..=16384).contains(&count)
+            && jobs.iter().all(|j| j.pending().writes_cover_reads());
+        Self::validate(view, jobs, count, batch)
+    }
+
+    fn validate(view: &Published, jobs: &mut [Request], total: usize, batch: bool) -> Result<Self> {
         let mut g = Self {
             end: view.seq,
             level: Durability::Volatile,
@@ -310,10 +332,10 @@ impl Group {
             catalog: None,
             accepted: 0,
         };
-        let total = jobs.iter().map(|j| j.pending().count()).sum::<usize>();
+        let mut rows = Vec::with_capacity(if batch { total } else { 0 });
         let mut seen = if total >= 256 {
             let oldest = jobs.iter().map(|j| j.tx.seq).min().unwrap();
-            Seen::build(&view.history, oldest, total, jobs.len() > 1)
+            Seen::build(&view.history, oldest, total, !batch && jobs.len() > 1)
         } else {
             None
         };
@@ -339,8 +361,15 @@ impl Group {
                 return Err(Error::Limit("commit sequence"));
             }
             g.end += 1;
-            let record = if i == last { None } else { seen.as_deref_mut() };
-            extend_filtered(&mut g.changes, p, g.end, record);
+            if batch {
+                // Here g.changes stays empty. Each proposal still checks
+                // expiry, store lifetime and the entire committed history.
+                rows.extend(p.changes.iter().map(|(k, v)| (k.clone(), v.clone())));
+                rows.extend(appends(p, g.end));
+            } else {
+                let record = if i == last { None } else { seen.as_deref_mut() };
+                extend_filtered(&mut g.changes, p, g.end, record);
+            }
             if p.catalog_changed {
                 g.catalog = Some(job.tx.catalog.clone())
             }
@@ -352,6 +381,18 @@ impl Group {
                 appends: p.appends.len() as u32,
                 durability: job.level,
             }));
+        }
+        if batch {
+            let n = rows.len();
+            g.changes = rows.into_iter().collect();
+            // Every point predicate is covered by an explicit write.
+            // If the map retained every row, no earlier accepted job
+            // changed a later predicate. Otherwise discard all decisions
+            // and retry once with the exact FIFO prefix, before any I/O.
+            if g.changes.len() != n {
+                drop(g);
+                return Self::validate(view, jobs, total, false);
+            }
         }
         Ok(g)
     }
@@ -563,13 +604,13 @@ impl Inner {
         let mut count = request.pending().count();
         let mut jobs = vec![request];
         let mut waiting = Vec::new();
+        let try_batch;
         {
             let mut line = self.queue.0.lock().unwrap();
-            let limit = line.limit(
-                &jobs[0],
-                self.options.group_size,
-                self.conflicts.load(Relaxed),
-            );
+            let conflicts = self.conflicts.load(Relaxed);
+            // Avoid speculative work for the same four turns as limit().
+            try_batch = line.backoff == 0 && line.conflicts == conflicts;
+            let limit = line.limit(&jobs[0], self.options.group_size, conflicts);
             // Never charge an ordinary writer against an explicit allowance,
             // even when the two transactions arrive at the same time.
             while !jobs[0].spend && jobs.len() < limit {
@@ -591,7 +632,7 @@ impl Inner {
         }
         match self.lock_writer() {
             Ok(mut writer) => {
-                self.process(&mut jobs, &mut writer, &mut turn.1, &waiting);
+                self.process(&mut jobs, &mut writer, &mut turn.1, &waiting, try_batch);
                 // Admission has reopened. Serve the finite set of callers
                 // paused by this turn before the next publisher takes over.
                 // Never hold the queue or require a receiver to be scheduled
@@ -623,8 +664,9 @@ impl Inner {
         disk: &mut Option<Storage>,
         buffers: &mut Buffers,
         waiting: &[SyncSender<Reply>],
+        try_batch: bool,
     ) {
-        let mut result = self.publish(jobs, disk, buffers, waiting);
+        let mut result = self.publish(jobs, disk, buffers, waiting, try_batch);
         if matches!(result, Err(Error::Pressure(reason)) if reason.checkpoint_can_help())
             && let Some(storage) = disk.as_mut().filter(|d| d.pending() && !d.stopped())
         {
@@ -632,7 +674,7 @@ impl Inner {
             // can free capacity. Rebuild the entire decision on its new root.
             result = self
                 .checkpoint(storage)
-                .and_then(|_| self.publish(jobs, disk, buffers, waiting));
+                .and_then(|_| self.publish(jobs, disk, buffers, waiting, try_batch));
         }
         if matches!(result, Err(Error::Pressure(_) | Error::Limit(_)))
             && jobs.len() > 1
@@ -641,8 +683,8 @@ impl Inner {
             // Do not let a neighbour's size force an otherwise valid caller
             // to fail. Revalidate after publishing the first sub-group.
             let (a, b) = jobs.split_at_mut(jobs.len() / 2);
-            self.process(a, disk, buffers, waiting);
-            self.process(b, disk, buffers, waiting);
+            self.process(a, disk, buffers, waiting, false);
+            self.process(b, disk, buffers, waiting, false);
             return;
         }
         if let Err(e) = result {
@@ -684,11 +726,12 @@ impl Inner {
         disk: &mut Option<Storage>,
         buffers: &mut Buffers,
         waiting: &[SyncSender<Reply>],
+        try_batch: bool,
     ) -> Result<()> {
         let (view, mut group) = loop {
             self.check()?;
             let view = self.visible.read().unwrap();
-            let group = Group::decide(&view, jobs)?;
+            let group = Group::decide(&view, jobs, try_batch)?;
             if group.accepted == 0 {
                 return Ok(());
             }
@@ -954,6 +997,8 @@ impl Inner {
 
 #[cfg(test)]
 pub(crate) mod teams;
+#[cfg(test)]
+mod together;
 
 #[cfg(test)]
 mod tests {

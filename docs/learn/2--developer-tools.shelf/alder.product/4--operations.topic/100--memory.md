@@ -77,6 +77,10 @@ that no reader needs. Allow up to one eighth of the dirty budget, capped at
 the budget changes. Alder releases the pool when the queue empties.
 Writing adjacent pages together can also use a 64 KiB temporary buffer.
 
+For a group of independent writers, Alder can sort up to 16,384 edit
+references together. Allow up to 512 KiB for the list on a 64-bit host,
+plus temporary space for sorting. The values stay in the staging budget.
+
 When many small writes change scattered keys, Alder can write some pages
 to free space before the next checkpoint. This spreads work across
 commits. A checkpoint still has to flush the data file. If writers

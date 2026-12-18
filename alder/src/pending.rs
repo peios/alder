@@ -102,6 +102,25 @@ impl Pending {
         self.changes.len() + self.appends.len()
     }
 
+    /// In a group of these requests, any conflict with an accepted
+    /// predecessor implies a duplicate write target. Journal appends
+    /// generate additional targets when their stamps are assigned.
+    pub(crate) fn writes_cover_reads(&self) -> bool {
+        if self.catalog_changed || !self.dropped.is_empty() {
+            return false;
+        }
+        let Some(reads) = &self.reads else {
+            return true;
+        };
+        let r = reads.lock().unwrap();
+        if !r.ranges.is_empty() || r.points.len() > self.changes.len() {
+            return false;
+        }
+        // Both sets are ordered. Walk each at most once.
+        let mut writes = self.changes.keys();
+        r.points.iter().all(|k| writes.find(|p| *p >= k) == Some(k))
+    }
+
     /// Point reads already brought their targets into the cache. A scan
     /// can cover arbitrarily many writes. Skip the hint for a writer with
     /// many scans rather than walking an unbounded list for each key.

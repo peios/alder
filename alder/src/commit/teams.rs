@@ -68,6 +68,40 @@ fn cooperative_publication_and_splitting_recover_exact_prefixes() -> Result<()> 
     queued_writers(true, true)
 }
 
+// Hold the writer position until the first caller owns its turn and
+// all remaining requests have joined the queue in the intended order.
+pub(super) fn queue_in_order(
+    db: &crate::Database,
+    transactions: Vec<crate::WriteTransaction>,
+) -> Vec<Result<Receipt>> {
+    std::thread::scope(|s| {
+        let guard = db.inner.lock_writer().unwrap();
+        let mut joined = Vec::new();
+        for (index, tx) in transactions.into_iter().enumerate() {
+            // The reserve request always takes its own turn, even when
+            // another writer arrives before it starts gathering a group.
+            joined.push(s.spawn(move || {
+                if index == 0 {
+                    tx.commit_using_reserve()
+                } else {
+                    tx.commit()
+                }
+            }));
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                let (active, count, _) = db.inner.queue.status();
+                if active && count == index {
+                    break;
+                }
+                assert!(Instant::now() < end, "missing queued writer {index}");
+                std::thread::yield_now();
+            }
+        }
+        drop(guard);
+        joined.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
 fn queued_writers(split: bool, interrupt: bool) -> Result<()> {
     use crate::fault::{FaultDevice, Image, Survivors};
     use crate::{Database, Options, Scan};
@@ -131,44 +165,16 @@ fn queued_writers(split: bool, interrupt: bool) -> Result<()> {
         }
         transactions.push(w);
     }
-    // Hold the writer position until the first caller owns its turn and
-    // all remaining requests have joined the queue in the intended order.
     let groups = db.stats().groups;
     let start = current.sequence();
     let first = dev.position();
-    std::thread::scope(|s| {
-        let guard = db.inner.lock_writer().unwrap();
-        let mut joined = Vec::new();
-        for (index, tx) in transactions.into_iter().enumerate() {
-            // The reserve request always takes its own turn, even when
-            // another writer arrives before it starts gathering a group.
-            joined.push(s.spawn(move || {
-                if index == 0 {
-                    tx.commit_using_reserve()
-                } else {
-                    tx.commit()
-                }
-            }));
-            let end = Instant::now() + Duration::from_secs(10);
-            loop {
-                let (active, count, _) = db.inner.queue.status();
-                if active && count == index {
-                    break;
-                }
-                assert!(Instant::now() < end, "missing queued writer {index}");
-                std::thread::yield_now();
-            }
+    for (index, result) in queue_in_order(&db, transactions).into_iter().enumerate() {
+        if index < 7 {
+            assert_eq!(result.unwrap().sequence(), start + 1 + index as u64);
+        } else {
+            assert!(matches!(result, Err(Error::Conflict)));
         }
-        drop(guard);
-        for (index, h) in joined.into_iter().enumerate() {
-            let result = h.join().unwrap();
-            if index < 7 {
-                assert_eq!(result.unwrap().sequence(), start + 1 + index as u64);
-            } else {
-                assert!(matches!(result, Err(Error::Conflict)));
-            }
-        }
-    });
+    }
     if split {
         assert!(db.stats().groups >= groups + 4);
     } else {
