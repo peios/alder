@@ -150,6 +150,18 @@ some cache space to dirty pages can delay a checkpoint. Include the time
 to finish the checkpoint in your measurement. Check how the smaller cache
 affects concurrent reads.
 
+During an ordinary checkpoint with at least 2,048 dirty blocks, Alder can
+start one temporary writer if the process has more than one CPU available.
+It uses up to 192 KiB of page buffers plus queue bookkeeping and a thread
+stack. The caller packs and checksums pages while the writer sends earlier
+pages to storage. The writer finishes before the data flush. With one CPU
+or if the thread cannot start, the caller handles all writes. Recovery and
+private maintenance use the calling thread.
+
+For long runs of consecutive blocks, Alder can ask Linux to start writing
+them before the data flush. These requests do not replace any flush or
+guarantee a maximum pause. A slow device can still hold up later commits.
+
 If writers keep the staging pool busy, call `db.shrink_staging_to(target)`
 with a positive byte count. The call takes unclaimed capacity out of the pool
 and returns the new limit. Repeat after writers finish if the limit still

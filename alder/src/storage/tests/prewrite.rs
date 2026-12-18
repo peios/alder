@@ -219,6 +219,103 @@ fn writeback_failure_stops_before_logging_the_next_group() -> Result<()> {
 }
 
 #[test]
+fn bulk_writeback_precedes_all_three_barriers_and_preserves_redo_on_failure() -> Result<()> {
+    let mut base = open(empty())?;
+    base.append(
+        &Changes::from([(key(1), Some(vec![6; 8 << 20].into()))]),
+        1,
+        true,
+    )?;
+    let image = base.dev.image();
+    let begin = base.dev.calls().len();
+    base.seal()?;
+    let calls = base.dev.calls();
+    let data: Vec<_> = calls[begin..]
+        .iter()
+        .filter_map(|&(op, file)| (file == Data && op != Call::Write).then_some(op))
+        .collect();
+    assert_eq!(
+        data,
+        [
+            Call::Writeback,
+            Call::Writeback,
+            Call::Sync,
+            Call::Sync,
+            Call::Sync
+        ]
+    );
+    drop(base);
+    let mut again = open(image.after_power_loss(Survivors::Nothing))?;
+    drop(image);
+    assert!(
+        !again.dev.calls().contains(&(Call::Writeback, Data)),
+        "replay"
+    );
+    let row: Bytes = vec![7; 8 << 20].into();
+    again.append(&Changes::from([(key(1), Some(row.clone()))]), 2, true)?;
+    again
+        .dev
+        .inject(Fault::on(Call::Writeback).file(Data).after(1));
+    assert!(matches!(again.seal(), Err(Error::Io(_))));
+    assert!(again.disk.stopped());
+    assert_eq!(again.dev.calls().last(), Some(&(Call::Writeback, Data)));
+    let restart = open(again.dev.image().after_power_loss(Survivors::Nothing))?;
+    assert_eq!(restart.disk.seq(), 2);
+    assert_eq!(
+        restart.tree.get(&restart.pager, &key(1))?.as_deref(),
+        Some(row.as_ref())
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "replay several interrupted large checkpoints and compare every payload byte"]
+fn large_checkpoint_failures_preserve_the_confirmed_group() -> Result<()> {
+    // Cross buffer and writeback boundaries. A partial write may have
+    // reached disk even though its caller saw an error.
+    let bytes: Bytes = (0..8 * 1024 * 1024 + 4097u32)
+        .map(|n| (n ^ (n >> 12)) as u8)
+        .collect();
+    let changes = Changes::from([
+        (key(19), Some(bytes.clone())),
+        (key(20), Some(Arc::from([13]))),
+    ]);
+    for (call, skip) in [
+        (Call::Write, 0),
+        (Call::Write, 5),
+        (Call::Write, 70),
+        (Call::Writeback, 1),
+        (Call::Sync, 0),
+        (Call::Sync, 1),
+        (Call::Sync, 2),
+    ] {
+        let mut t = open(empty())?;
+        t.append(&changes, 1, true)?;
+        t.dev
+            .inject(Fault::on(call).file(Data).after(skip).partial(512));
+        assert!(matches!(t.seal(), Err(Error::Io(_))));
+        assert!(t.disk.stopped());
+        assert_eq!(t.dev.calls().last(), Some(&(call, Data)));
+        for survivors in [
+            Survivors::Nothing,
+            Survivors::Torn(19),
+            Survivors::Everything,
+        ] {
+            let reopened = open(t.dev.image().after_power_loss(survivors))?;
+            assert_eq!(reopened.disk.seq(), 1);
+            for (k, v) in &changes {
+                assert_eq!(
+                    reopened.tree.get(&reopened.pager, k)?.as_deref(),
+                    v.as_deref()
+                );
+            }
+            reopened.disk.verify()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn an_early_data_write_failure_precedes_the_new_frame() -> Result<()> {
     let mut t = base()?;
     t.dev

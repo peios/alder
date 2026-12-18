@@ -2,6 +2,7 @@
 //! bitmap for each occupied 16 MiB region costs one bit per 4 KiB slot.
 //! Sparse or damaged addresses cannot ask for one huge flat allocation.
 pub(super) mod index;
+mod pipeline;
 
 use super::{BLOCK, DATA_START};
 use crate::device::{Device, FileId};
@@ -17,16 +18,12 @@ const BITS: u64 = WORDS as u64 * 64;
 const START: u64 = DATA_START / BLOCK;
 const RUN_PAGES: usize = 16;
 
-fn write_buffer(pages: u64) -> Vec<u8> {
+fn coalesce(pages: u64) -> bool {
     // On Linux a 64 KiB write can populate the file cache with large
     // folios. Later scattered 4 KiB updates can then dirty much more
     // than one block. For 1–16 MiB checkpoints the smaller writes won
     // back much of that traffic. Keep batching for bulk transfers.
-    if pages < RUN_PAGES as u64 || cfg!(target_os = "linux") && (256..=4096).contains(&pages) {
-        Vec::new()
-    } else {
-        Vec::with_capacity(RUN_PAGES * BLOCK_SIZE)
-    }
+    pages >= RUN_PAGES as u64 && !(cfg!(target_os = "linux") && (256..=4096).contains(&pages))
 }
 
 pub(super) enum Seal<'a> {
@@ -116,6 +113,8 @@ impl Arena {
             slots,
             protected: Some(self),
             seed: None,
+            writeback: None,
+            queue: None,
             start: 0,
             run: Vec::new(),
         };
@@ -332,25 +331,45 @@ impl Arena {
                 ready = None;
             }
         }
-        let mut writer = Writer {
-            arena: self,
-            device,
-            slots,
-            protected,
-            seed,
-            start: 0,
-            run: write_buffer(tree.dirty_count()),
+        let pages = tree.dirty_count();
+        let large = !replay && protected.is_none() && pages >= 2048;
+        let emit = |queue: Option<Box<pipeline::Queue>>| {
+            let mut writer = Writer {
+                arena: self,
+                device,
+                slots,
+                protected,
+                seed,
+                writeback: (large && queue.is_none()).then(Writeback::default),
+                start: 0,
+                run: if queue.is_none() && coalesce(pages) {
+                    Vec::with_capacity(RUN_PAGES * BLOCK_SIZE)
+                } else {
+                    Vec::new()
+                },
+                queue,
+            };
+            // Private changes install a complete root without a redo frame.
+            // Only replay has later frames admitted against the exact splits.
+            let result = if let Some(batch) = ready {
+                (tree.seal_prewritten(&mut writer, batch)?, 0)
+            } else if !replay {
+                tree.seal_packed(&mut writer)?
+            } else {
+                (tree.seal(&mut writer)?, 0)
+            };
+            writer.write_run()?;
+            if let Some(queue) = writer.queue {
+                queue.finish()?;
+            }
+            Ok(result)
         };
-        // Private changes install a complete root without a redo frame.
-        // Only replay has later frames admitted against the exact splits.
-        let (root, saved) = if let Some(batch) = ready {
-            (tree.seal_prewritten(&mut writer, batch)?, 0)
-        } else if !replay {
-            tree.seal_packed(&mut writer)?
-        } else {
-            (tree.seal(&mut writer)?, 0)
-        };
-        writer.write_run()?;
+        let (root, saved) =
+            if large && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+                pipeline::run(device, coalesce(pages), emit)?
+            } else {
+                emit(None)?
+            };
         if self.live + saved != expected {
             return Err(Error::Corrupt("incorrect dirty page count"));
         }
@@ -404,17 +423,73 @@ struct Writer<'a> {
     slots: u64,
     protected: Option<&'a Arena>,
     seed: Option<&'a Pager>,
+    writeback: Option<Writeback>,
+    queue: Option<Box<pipeline::Queue>>,
     start: u64,
     run: Vec<u8>,
 }
 
+/// For large checkpoints, let the device start writing one batch while
+/// we build the next. The ordinary data barrier still covers the entire
+/// checkpoint. Count only consecutive bytes, never bridge a live page.
+#[derive(Default)]
+struct Writeback {
+    first: u64,
+    written: usize,
+}
+
+impl Writeback {
+    fn sent(&mut self, offset: u64, bytes: usize) -> Option<(u64, usize)> {
+        const BATCH: usize = 4 << 20;
+        if self.written == 0 || offset != self.first + self.written as u64 {
+            self.first = offset;
+            self.written = 0;
+        }
+        self.written += bytes;
+        if self.written < BATCH {
+            return None;
+        }
+        Some((self.first, std::mem::take(&mut self.written)))
+    }
+}
+
+#[test]
+fn checkpoint_writeback_never_crosses_gaps() {
+    let mut batch = Writeback::default();
+    let start = 2 * BLOCK;
+    let mib = 1 << 20;
+    for i in 0..3 {
+        assert_eq!(batch.sent(start + i * mib, mib as usize), None);
+    }
+    // Even one live block separates the two ranges.
+    let first = start + 3 * mib + BLOCK;
+    for i in 0..3 {
+        assert_eq!(batch.sent(first + i * mib, mib as usize), None);
+    }
+    assert_eq!(
+        batch.sent(first + 3 * mib, mib as usize),
+        Some((first, 4 << 20))
+    );
+    assert_eq!(batch.sent(first + 4 * mib, mib as usize), None);
+}
+
 impl Writer<'_> {
+    fn sent(&mut self, offset: u64, bytes: usize) -> Result<()> {
+        if let Some(batch) = &mut self.writeback
+            && let Some((start, length)) = batch.sent(offset, bytes)
+        {
+            self.device.start_writeback(start, length)?;
+        }
+        Ok(())
+    }
+
     // Coalesce only consecutive free slots. A hole can contain another
     // generation's live data. The caller checks the last write before
     // syncing the data file and installing either anchor.
     fn write_run(&mut self) -> Result<()> {
         if !self.run.is_empty() {
             self.device.write(FileId::Data, self.start, &self.run)?;
+            self.sent(self.start, self.run.len())?;
             self.run.clear();
         }
         Ok(())
@@ -425,8 +500,11 @@ impl Sink for Writer<'_> {
     fn put(&mut self, bytes: &[u8; BLOCK_SIZE]) -> Result<Block> {
         let slot = self.arena.allocate(self.slots, self.protected)?;
         let offset = slot * BLOCK;
-        if self.run.capacity() == 0 {
+        if let Some(queue) = &mut self.queue {
+            queue.push(offset, bytes)?;
+        } else if self.run.capacity() == 0 {
             self.device.write(FileId::Data, offset, bytes)?;
+            self.sent(offset, bytes.len())?;
         } else {
             if self.run.len() == RUN_PAGES * BLOCK_SIZE
                 || self.start + self.run.len() as u64 != offset
