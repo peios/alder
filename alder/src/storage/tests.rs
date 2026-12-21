@@ -644,6 +644,39 @@ fn maintenance_reuses_only_unpublished_blocks() {
     eprintln!("checked {count} interruptions across maintenance, abort and an ordinary commit");
 }
 
+/// A maintenance publication writes no frame. Its sequence must still reach
+/// the log witness, or a stale pair of data headers would silently roll the
+/// whole publication back. This is damage beyond a crash, as above.
+#[test]
+fn maintenance_witness_detects_a_stale_anchor_pair() {
+    let mut t = open(initial_database()).unwrap();
+    let old = t.dev.image().read(Data, 0, DATA_START as usize);
+    let mut work = staged(&mut t);
+    let begin = t.dev.position();
+    t.tree = t.disk.finish_private(&mut work, 13).unwrap();
+    let mut image = t.dev.image().after_power_loss(Survivors::Nothing);
+    open(image.clone()).unwrap().check(13);
+    image.overwrite(Data, 0, &old);
+    match open(image) {
+        Err(Error::Corrupt(_)) => (),
+        Err(error) => panic!("{error}"),
+        Ok(db) => panic!("opened a stale pair at {}", db.disk.seq()),
+    }
+    // The witness follows both anchors. Before it, a cut leaves either
+    // publication intact and never a witness ahead of every anchor.
+    let mut count = 0;
+    for cut in t.dev.trace().crashes(cuts()) {
+        if cut.point.cut < begin {
+            continue;
+        }
+        let after = open(cut.image).unwrap_or_else(|e| panic!("{:?}: {e}", cut.point));
+        assert!(matches!(after.disk.seq(), 1 | 13), "{:?}", cut.point);
+        after.check(after.disk.seq() as u8);
+        count += 1;
+    }
+    assert!(count > 20, "{count}");
+}
+
 #[test]
 fn maintenance_pressure_preserves_the_original_and_private_view() {
     let mut t = open(initial_database()).unwrap();
@@ -912,23 +945,29 @@ fn exact_paired_growth_precedes_speculation_and_invalid_sequences_do_no_io() {
 #[test]
 fn maintenance_publication_error_classification() {
     let image = initial_database();
-    for (call, skip, unknown) in [
-        (Call::Sync, 0, false),
-        (Call::Write, 0, true),
-        (Call::Sync, 1, true),
-        (Call::Write, 1, true),
-        (Call::Sync, 2, true),
+    for (call, file, skip, unknown) in [
+        (Call::Sync, Data, 0, false),
+        (Call::Write, Data, 0, true),
+        (Call::Sync, Data, 1, true),
+        (Call::Write, Data, 1, true),
+        (Call::Sync, Data, 2, true),
+        // Both anchors are durable before the log witness is attempted.
+        (Call::Write, Wal, 0, true),
+        (Call::Sync, Wal, 0, true),
     ] {
         let mut t = open(image.clone()).unwrap();
         let mut work = staged(&mut t);
         t.dev
-            .inject(Fault::on(call).file(Data).after(skip).partial(109));
+            .inject(Fault::on(call).file(file).after(skip).partial(109));
         let result = t.disk.finish_private(&mut work, 13);
         assert!(t.disk.stopped());
         assert_eq!(matches!(result, Err(Error::Indeterminate(_))), unknown);
         let recovered = open(t.dev.image().after_power_loss(Survivors::Nothing)).unwrap();
         if !unknown {
             recovered.check(1)
+        }
+        if file == Wal {
+            recovered.check(13)
         }
         assert!(matches!(recovered.disk.seq(), 1 | 13));
     }

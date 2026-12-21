@@ -266,6 +266,19 @@ impl Log {
         self.confirm(d, None)
     }
 
+    /// A publication without a frame, such as maintenance, starts a fresh
+    /// chain at a later sequence. Both anchors must already name this tip
+    /// durably. Recording it here lets recovery refuse a stale pair of
+    /// anchors, exactly as it does after an ordinary checkpoint. No frame
+    /// precedes the tip, so the witness needs only its own barrier.
+    pub(super) fn advance(&mut self, d: &dyn Device, tip: Tip) -> Result<()> {
+        debug_assert_eq!(self.tip.offset, self.tip.layout.start());
+        debug_assert_eq!(tip.offset, tip.layout.start());
+        debug_assert!(tip.seq > self.proof.tip.seq);
+        self.tip = tip;
+        self.install(d, Witness { tip, ..self.proof }, Update::Contents(None))
+    }
+
     fn confirm(&mut self, d: &dyn Device, copy: Option<&[u8]>) -> Result<()> {
         if self.proof.tip.seq < self.tip.seq {
             if copy.is_none() {

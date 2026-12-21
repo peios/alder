@@ -235,9 +235,12 @@ impl Storage {
         d.sync(FileId::Data).inspect_err(|_| self.stopped = true)?;
         // A valid first anchor can make the entire new tree recoverable
         // even if the write reports failure. Never promise to roll it back.
+        // The log witness follows both anchors. Written first, a crash
+        // would leave it ahead of every anchor with no frame to bridge them.
         if let Err(e) = anchor
             .write(d, 0)
             .and_then(|()| anchor.write(d, 1))
+            .and_then(|()| self.log.advance(d, anchor.tip))
             .and_then(|()| Index::write(index, d))
         {
             self.stopped = true;
@@ -251,7 +254,6 @@ impl Storage {
         // The new anchor invalidates this lease even if its handle lives on.
         self.private = std::sync::Weak::new();
         self.anchor = anchor;
-        self.log.tip = anchor.tip;
         self.peak = anchor.live;
         self.current = Tree::from_disk(anchor.root);
         Ok(self.current.clone())

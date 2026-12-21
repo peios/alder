@@ -125,41 +125,71 @@ fn replace(db: &Database, n: usize, initial: bool, shuffled: bool) {
 }
 
 #[cfg(target_os = "linux")]
-fn headers(path: &Path) -> [u8; 8192] {
+fn headers(path: &Path, name: &str) -> [u8; 8192] {
     use std::io::Read;
     let mut bytes = [0; 8192];
-    std::fs::File::open(path.join("data.alder"))
+    std::fs::File::open(path.join(name))
         .unwrap()
         .read_exact(&mut bytes)
         .unwrap();
     bytes
 }
 
+#[cfg(target_os = "linux")]
+fn overwrite(path: &Path, name: &str, bytes: &[u8]) {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path.join(name))
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    file.sync_all().unwrap();
+}
+
 // Reconstruct the durable states around the root switch on this disposable
 // database only. No data pages have been reused since the old anchor was live.
 // The small simulator separately covers torn writes before the data barrier.
+//
+// The publication records its sequence in the log header that it writes
+// last, after both data headers. An interruption before then leaves that
+// header absent or torn, which destroying it reproduces. With it intact,
+// old data headers are damage and not an interruption: the database must
+// refuse them instead of returning to the earlier state.
 #[cfg(target_os = "linux")]
 fn interrupted_switch(path: &Path, options: &Options, n: usize, old: [u8; 8192]) {
-    use std::io::Write;
-    let new = headers(path);
+    let new = headers(path, "data.alder");
+    let log = headers(path, "wal.alder");
     assert_ne!(old, new);
     for cut in [0, 80, 512, 4096, 4253, 8192] {
         let mut torn = old;
         torn[..cut].copy_from_slice(&new[..cut]);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(path.join("data.alder"))
-            .unwrap();
-        file.write_all(&torn).unwrap();
-        file.sync_all().unwrap();
-        drop(file);
-        let recovered = options.open(path).unwrap();
-        if cut < 4096 {
-            verify(&recovered, n, 0, b"created")
-        } else {
-            verify(&recovered, n, n, b"replaced")
+        let mut earlier = 0;
+        for lost in [None, Some(0), Some(4096)] {
+            let mut headers = log;
+            if let Some(at) = lost {
+                headers[at..at + 4096].fill(0);
+            }
+            overwrite(path, "data.alder", &torn);
+            overwrite(path, "wal.alder", &headers);
+            match options.open(path) {
+                Ok(recovered) if cut < 4096 => {
+                    assert!(
+                        lost.is_some(),
+                        "cut {cut} rolled back a recorded publication"
+                    );
+                    verify(&recovered, n, 0, b"created");
+                    earlier += 1;
+                }
+                Ok(recovered) => verify(&recovered, n, n, b"replaced"),
+                Err(alder::Error::Corrupt(_)) if cut < 4096 => (),
+                Err(error) => panic!("cut {cut}, lost {lost:?}: {error}"),
+            }
         }
+        // Exactly one of the two log headers recorded the publication.
+        assert_eq!(earlier, usize::from(cut < 4096), "cut {cut}");
     }
+    overwrite(path, "data.alder", &new);
+    overwrite(path, "wal.alder", &log);
 }
 
 fn exercise(n: usize, shuffled: bool) {
@@ -181,7 +211,7 @@ fn exercise(n: usize, shuffled: bool) {
     replace(&db, n, true, false);
     verify(&db, n, 0, b"created");
     #[cfg(target_os = "linux")]
-    let old = headers(&path);
+    let old = headers(&path, "data.alder");
     replace(&db, n, false, shuffled);
     let cut = db.read_durable().unwrap().durable_position().unwrap();
     drop(db);
