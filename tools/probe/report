@@ -31,7 +31,7 @@ PHASES = (
     ("anchor1", "Second anchor and barrier"),
     ("log_cache", "Release log cache"),
     ("map", "Write the allocation map"),
-    ("drop", "Drop the old tree and history"),
+    ("drop", "Set the old tree and history aside"),
     ("drain", "Wait for readers of the old bank"),
     ("other", "Everything else"),
 )

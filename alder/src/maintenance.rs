@@ -80,7 +80,7 @@ impl Database {
         if !db.persistent {
             return Err(Error::MemoryOnly);
         }
-        let mut writer = db.writer.try_lock().map_err(busy)?;
+        let mut writer = db.try_lock_writer()?;
         db.check()?;
         let storage = writer.as_mut().ok_or(Error::MemoryOnly)?;
         db.registry.lock().unwrap().begin()?;
@@ -251,7 +251,7 @@ impl Transaction<Bulk> {
         self.check()?;
         let db = self.mode.db.clone();
         db.registry.lock().unwrap().drain()?;
-        let mut writer = db.writer.try_lock().map_err(busy)?;
+        let mut writer = db.try_lock_writer()?;
         // Drain physical operations, including any operation spanning
         // expiry. No new registration can succeed while the gate is closed.
         {

@@ -284,3 +284,60 @@ fn failed_checkpoint_publishes_nothing_it_seeded() {
         assert!(matches!(db.read().map(drop), Err(Error::Stopped)));
     }
 }
+
+/// Freeing a replaced tree takes milliseconds for a large checkpoint. Each
+/// way of holding the writer position must leave that until the position
+/// is free again, and none may leave the tree behind.
+#[test]
+fn a_replaced_tree_is_freed_only_after_the_writer_position_and_never_kept() {
+    let dev = Arc::new(FaultDevice::new(Image::empty()));
+    let options = Options {
+        dirty_bytes: 1 << 20,
+        ..Options::default()
+    };
+    let db = Database::from_device(options, Some((dev as Arc<dyn Device>, true))).unwrap();
+    let s = db.create_store("s").unwrap();
+    let inner = &db.inner;
+
+    fill(&db, &s, 0..HOT, 1);
+    let mut writer = inner.lock_writer().unwrap();
+    inner.checkpoint(writer.as_mut().unwrap()).unwrap();
+    assert_eq!(inner.replaced(), 1, "freed under the writer position");
+    drop(writer);
+    assert_eq!(inner.replaced(), 0);
+
+    // A commit leader answers its group before it frees anything.
+    fill(&db, &s, 0..HOT, 2);
+    let mut writer = inner.lock_writer().unwrap();
+    inner.checkpoint(writer.as_mut().unwrap()).unwrap();
+    let replaced = writer.release();
+    assert_eq!((replaced.len(), inner.replaced()), (1, 0));
+    drop(inner.try_lock_writer().unwrap());
+    drop(replaced);
+
+    fill(&db, &s, 0..HOT, 3);
+    db.checkpoint().unwrap();
+    assert_eq!(inner.replaced(), 0);
+
+    // Maintenance takes the position without waiting and checkpoints first.
+    fill(&db, &s, 0..HOT, 4);
+    let before = db.stats().checkpoint_sequence;
+    drop(
+        db.maintenance(crate::MaintenanceOptions::default())
+            .unwrap(),
+    );
+    assert_ne!(db.stats().checkpoint_sequence, before);
+    assert_eq!(inner.replaced(), 0);
+
+    // Checkpoints forced by a full dirty budget, inside ordinary commits.
+    let before = db.stats().checkpoint_sequence;
+    let mut forced = 0;
+    for round in 0..64u32 {
+        let seen = db.stats().checkpoint_sequence;
+        fill(&db, &s, round * 1000..round * 1000 + 400, 5);
+        forced += u32::from(db.stats().checkpoint_sequence != seen);
+        assert_eq!(inner.replaced(), 0);
+    }
+    assert!(forced >= 2, "{forced} checkpoints since {before:?}");
+    pass(&db, &s, 5);
+}

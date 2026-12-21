@@ -1,7 +1,7 @@
 //! Caller-led FIFO group commit. No worker, timer or sleep on the idle path.
 //! Every ready writer is checked against the same public prefix and against
 //! the *accepted* predecessors in its group. Only complete groups are visible.
-use crate::engine::{Inner, Published};
+use crate::engine::{Inner, Published, Replaced};
 use crate::format::{Bytes, Changes, MAX_EDITS, Originals};
 use crate::lease::{Gate, Registry};
 use crate::pager::{Input, Prefetch};
@@ -197,7 +197,9 @@ impl Request {
 
 /// A panic in the publisher must not leave waiters sleeping in a queue
 /// whose leader no longer exists. Disconnect them and stop this instance.
-struct Turn<'a>(&'a Inner, Buffers);
+/// The last field holds what this turn's checkpoints replaced. It is freed
+/// after the hand-over below, so the next leader never waits for it.
+struct Turn<'a>(&'a Inner, Buffers, Vec<Replaced>);
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
@@ -530,8 +532,9 @@ impl Inner {
         {
             return Ok(saved);
         }
-        let _pin = self.pager.pin(view.bank);
+        // Declared before the pin, so a replaced tree is freed after it.
         let tree = view.tree.clone();
+        let _pin = self.pager.pin(view.bank);
         drop(view);
         for &key in keys {
             if !tree.prefetch(&self.pager, key, &mut saved)? {
@@ -599,7 +602,7 @@ impl Inner {
             q.active = true;
             drop(q);
         }
-        let mut turn = Turn(self, buffers);
+        let mut turn = Turn(self, buffers, Vec::new());
         let mut bytes = request.pending().bytes();
         let mut count = request.pending().count();
         let mut jobs = vec![request];
@@ -641,6 +644,7 @@ impl Inner {
                 for a in arrivals {
                     let _ = a.reply.send(self.snapshot(a.writer, a.durable));
                 }
+                turn.2 = writer.release();
             }
             Err(_) => {
                 for job in &mut jobs {

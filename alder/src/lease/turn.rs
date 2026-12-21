@@ -4,7 +4,7 @@
 use super::{Gate, Registry};
 use crate::write::{Ordinary, Transaction};
 use crate::{Database, Error, Result, WriteTransaction};
-use std::sync::{Arc, Condvar, TryLockError, Weak};
+use std::sync::{Arc, Condvar, Weak};
 use std::time::{Duration, Instant};
 
 pub(super) struct Ticket {
@@ -85,13 +85,13 @@ impl Database {
             if now >= deadline {
                 return Err(Error::Busy);
             }
-            match db.writer.try_lock() {
+            match db.try_lock_writer() {
                 Ok(writer) => break writer,
-                Err(TryLockError::Poisoned(_)) => return Err(Error::Stopped),
-                Err(TryLockError::WouldBlock) => {
+                Err(Error::Busy) => {
                     std::thread::sleep(delay.min(deadline - now));
                     delay = (delay * 2).min(Duration::from_millis(1));
                 }
+                Err(error) => return Err(error),
             }
         };
         let view = db.visible.read().map_err(|_| Error::Stopped)?;

@@ -41,7 +41,7 @@ record of the process.
 | `window`, `end` | Start and end of the timed window |
 | `seal` | Start, whether the log was reset, dirty pages, page construction and writes, time in data write calls, number of those calls, bookkeeping, weak log tail, data barrier, first anchor, second anchor, log cache release, allocation map, total |
 | `helper` | Dirty pages. The helper thread wrote this checkpoint's pages |
-| `switch` | Start, publication, dropping the old tree and history, wait for readers of the old bank |
+| `switch` | Start, publication, setting the old tree and history aside, wait for readers of the old bank |
 | `cp` | Start, time in storage, whole writer hold, what asked for the checkpoint |
 | `pressure` | Start, the attempt discarded before the checkpoint, the checkpoint, the repeated attempt, requests in the group, reason |
 | `rotate` | Start and length of the wait for readers when a commit ends a bank |

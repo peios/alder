@@ -17,9 +17,10 @@ use crate::{
 };
 use stats::DiskUsage;
 pub use stats::{Stats, ViewInfo};
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::{
-    Arc, Mutex, RwLock,
+    Arc, Mutex, MutexGuard, RwLock, TryLockError,
     atomic::{
         AtomicBool, AtomicU64,
         Ordering::{Acquire, Release},
@@ -43,7 +44,10 @@ pub(crate) struct Inner {
     pub(crate) visible: RwLock<Published>,
     pub(crate) registry: Mutex<Registry>,
     pub(crate) registration: Registration,
-    pub(crate) writer: Mutex<Option<Storage>>,
+    writer: Mutex<Option<Storage>>,
+    /// Filled only by the holder of the writer position, and emptied by
+    /// the same holder after it has released that position.
+    replaced: Mutex<Vec<Replaced>>,
     pub(crate) queue: Queue,
     // Reservations and budget changes both debit this single counter.
     pub(crate) staging: Staging,
@@ -51,6 +55,48 @@ pub(crate) struct Inner {
     pub(crate) conflicts: AtomicU64,
     pub(crate) commits: AtomicU64,
     stopped: AtomicBool,
+}
+
+/// What a checkpoint replaced in memory. Freeing a large tree takes
+/// milliseconds, and no other caller needs it done.
+pub(crate) type Replaced = (Tree, Option<History>);
+
+/// Exclusive use of the writer position. Releasing it frees whatever its
+/// checkpoints replaced, once the next writer can start.
+pub(crate) struct Writer<'a> {
+    db: &'a Inner,
+    guard: Option<MutexGuard<'a, Option<Storage>>>,
+}
+
+impl Writer<'_> {
+    /// Give up the position now and leave the freeing to the caller, who
+    /// may have others to answer first.
+    pub(crate) fn release(mut self) -> Vec<Replaced> {
+        drop(self.guard.take());
+        self.db.take_replaced()
+    }
+}
+
+impl Deref for Writer<'_> {
+    type Target = Option<Storage>;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for Writer<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        if self.guard.take().is_some() {
+            drop(self.db.take_replaced());
+        }
+    }
 }
 
 /// Snapshot admission, physical pin acquisition and history share this barrier.
@@ -120,11 +166,40 @@ impl Inner {
         self.stopped.store(true, Release)
     }
 
-    pub(crate) fn lock_writer(&self) -> Result<std::sync::MutexGuard<'_, Option<Storage>>> {
-        self.writer.lock().map_err(|_| {
-            self.stop();
-            Error::Stopped
-        })
+    pub(crate) fn lock_writer(&self) -> Result<Writer<'_>> {
+        match self.writer.lock() {
+            Ok(guard) => Ok(self.holding(guard)),
+            Err(_) => {
+                self.stop();
+                Err(Error::Stopped)
+            }
+        }
+    }
+
+    /// [Error::Busy] while another caller holds the writer position.
+    pub(crate) fn try_lock_writer(&self) -> Result<Writer<'_>> {
+        match self.writer.try_lock() {
+            Ok(guard) => Ok(self.holding(guard)),
+            Err(TryLockError::WouldBlock) => Err(Error::Busy),
+            Err(TryLockError::Poisoned(_)) => Err(Error::Stopped),
+        }
+    }
+
+    fn holding<'a>(&'a self, guard: MutexGuard<'a, Option<Storage>>) -> Writer<'a> {
+        Writer {
+            db: self,
+            guard: Some(guard),
+        }
+    }
+
+    fn take_replaced(&self) -> Vec<Replaced> {
+        std::mem::take(&mut *self.replaced.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Replaced trees that no holder of the writer position has freed yet.
+    #[cfg(test)]
+    pub(crate) fn replaced(&self) -> usize {
+        self.replaced.lock().unwrap().len()
     }
     pub(crate) fn durability(&self) -> Durability {
         if self.persistent {
@@ -158,7 +233,11 @@ impl Inner {
         let history = (registry.len() == 0).then(|| std::mem::take(&mut view.history));
         drop(registry);
         drop(view);
-        drop((old, history));
+        // Whoever holds the writer position frees these after releasing it.
+        self.replaced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((old, history));
         self.pager.drain(prior);
     }
 
@@ -303,6 +382,7 @@ impl Database {
                 registration: registry.registration(),
                 registry: Mutex::new(registry),
                 writer: Mutex::new(disk),
+                replaced: Mutex::default(),
                 queue: Queue::default(),
                 groups: AtomicU64::new(0),
                 conflicts: AtomicU64::new(0),

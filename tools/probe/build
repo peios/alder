@@ -170,14 +170,16 @@ EDITS: list[tuple[str, str, str]] = [
      f"            {NOW} - probe_began\n"
      "        ));\n"),
     (ENGINE,
+     "        drop(view);\n        // Whoever holds the writer position frees these after releasing it.\n",
+     "        drop(view);\n"
+     f"        let probe_switched = {NOW};\n"),
+    (ENGINE,
      "    fn publish_checkpoint(&self, storage: &Storage, next: Tree) {\n",
      "    fn publish_checkpoint(&self, storage: &Storage, next: Tree) {\n"
      f"        let probe_began = {NOW};\n"),
     (ENGINE,
-     "        drop(view);\n        drop((old, history));\n        self.pager.drain(prior);\n",
-     "        drop(view);\n"
-     f"        let probe_switched = {NOW};\n"
-     "        drop((old, history));\n"
+     "            .push((old, history));\n        self.pager.drain(prior);\n",
+     "            .push((old, history));\n"
      f"        let probe_dropped = {NOW};\n"
      "        self.pager.drain(prior);\n"
      "        crate::probe::record(format_args!(\n"
