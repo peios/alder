@@ -115,3 +115,44 @@ fn a_refusal_never_exposes_a_partial_database() -> alder::Result<()> {
     assert_eq!(files(&archive), damaged);
     Ok(())
 }
+
+/// A note left by a failed write or flush keeps the database closed until
+/// the caller accepts the risk. `failed.alder` is private; any content that
+/// cannot be read as a note for other files or another boot applies.
+#[test]
+fn a_database_that_stopped_on_a_storage_failure_needs_acceptance() -> alder::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, dest) = (dir.path().join("db"), dir.path().join("new"));
+    let db = Database::create(&path)?;
+    let rows = db.create_store("rows")?;
+    let mut tx = db.write()?;
+    tx.put(&rows, "k", "v")?;
+    tx.commit_with(Durability::Durable)?;
+    drop(db);
+    let note = path.join("failed.alder");
+    fs::write(&note, "unreadable")?;
+    let before = files(&path);
+
+    assert!(matches!(Database::open(&path), Err(Error::Unverified)));
+    assert!(matches!(
+        Database::restore(&path, &dest),
+        Err(Error::Unverified)
+    ));
+    assert!(!dest.exists());
+    assert_eq!(files(&path), before);
+    assert!(note.exists());
+
+    let mut options = Options::default();
+    options.accept_storage_failure = true;
+    let copy = options.restore(&path, &dest)?;
+    assert_eq!(copy.read()?.get(&copy.store("rows")?, "k")?.unwrap(), b"v");
+    assert!(note.exists() && !dest.join("failed.alder").exists());
+    drop(copy);
+
+    let db = options.open(&path)?;
+    assert_eq!(db.read()?.get(&db.store("rows")?, "k")?.unwrap(), b"v");
+    assert!(!note.exists());
+    drop(db);
+    drop(Database::open(&path)?);
+    Ok(())
+}

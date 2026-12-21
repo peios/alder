@@ -18,7 +18,8 @@ impl Options {
         #[cfg(target_os = "linux")]
         {
             let limits = self.limits()?;
-            let archive = Files::archive(source.as_ref()).map_err(Error::opening)?;
+            let archive = Files::archive(source.as_ref(), self.accept_storage_failure)
+                .map_err(Error::opening)?;
             Files::build(dest.as_ref(), |device| {
                 crate::storage::Storage::restore(&archive, device.as_ref(), limits)?;
                 Database::from_device(self.clone(), Some((device, false)))

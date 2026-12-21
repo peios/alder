@@ -128,6 +128,12 @@ pub struct Options {
     /// [Durability::Durable] and memory-only writes are [Durability::Volatile].
     /// Memory-only databases reject an explicit persistence guarantee.
     pub durability: Option<Durability>,
+    /// Open or restore files that an earlier opening left after a failed
+    /// write or flush, without a restart of the host in between. The default
+    /// refuses them with [Error::Unverified]. Set this only once the fault
+    /// is resolved and the operating system no longer caches data of these
+    /// files that it could not write.
+    pub accept_storage_failure: bool,
 }
 
 impl Default for Options {
@@ -150,6 +156,7 @@ impl Default for Options {
             log_file_bytes: 256 << 20,
             isolation: Isolation::Serializable,
             durability: None,
+            accept_storage_failure: false,
         }
     }
 }

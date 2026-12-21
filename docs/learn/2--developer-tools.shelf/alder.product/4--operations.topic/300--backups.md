@@ -79,7 +79,9 @@ Opening performs recovery. It can repair redundant headers, trim incomplete
 growth, replay complete log groups, and write a checkpoint. Even a failed
 open can have changed the files. Preserve the entire closed directory before
 investigating a damaged database. After a failed write or flush, resolve the
-[storage failure](~alder/transactions/outcomes) first.
+[storage failure](~alder/transactions/outcomes) first. Until then, the
+directory also holds a `failed.alder` note, and opening or restoring from it
+fails with `Unverified`. Keep the note with any copy you preserve.
 
 Recovery needs room for the largest group it must replay. Start with at least
 the latest writer's dirty memory budget. A different build or platform can

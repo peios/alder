@@ -3,11 +3,12 @@
 //! This module owns only the host file mechanics. It knows nothing about the
 //! byte format, anchors, identity or the log protocol. Its guarantees are:
 //!
-//! - **Names.** A database is a directory containing exactly the files
-//!   [`DATA_FILE_NAME`] and [`LOG_FILE_NAME`]. `Files::create` makes a new
+//! - **Names.** A database is a directory containing the files
+//!   [`DATA_FILE_NAME`] and [`LOG_FILE_NAME`], and after an I/O failure a
+//!   note beside them. `Files::create` makes a new
 //!   directory under an existing parent and both files, exclusively, and makes
 //!   those names durable before returning (on Unix). [`Files::open`] never
-//!   creates anything.
+//!   creates anything, and removes nothing but a failure note.
 //! - **Exclusive ownership.** Each open [`Files`] holds non-blocking exclusive
 //!   locks on its open file descriptions: on Unix the directory and both
 //!   files, on Windows both files. The locks are taken on the objects
@@ -41,6 +42,12 @@
 //!   falsely report success after the kernel has dropped the failed pages, so
 //!   stop and verify the storage outside this instance. Discard failed
 //!   cached data before recovery. Reopening alone is unsafe.
+//! - **Failure note.** On Unix the first such failure also leaves
+//!   [`FAILURE_FILE_NAME`] in the directory, without a barrier. It names the
+//!   boot of the host and the data file. While both still match, the
+//!   operating system may cache data that never reached storage, and
+//!   [`Files::open`] refuses the database unless told to accept it. A note
+//!   from another boot or about other files is stale and is removed.
 //!
 //! Not qualified: network filesystems (lock semantics and `fallocate` vary),
 //! copy-on-write filesystems (a successful reservation does not guarantee a
@@ -62,6 +69,70 @@ pub(crate) const DATA_FILE_NAME: &str = "data.alder";
 
 /// Name of the log file inside a database directory.
 pub(crate) const LOG_FILE_NAME: &str = "wal.alder";
+
+/// Name of the note left beside the files after an I/O failure.
+pub(crate) const FAILURE_FILE_NAME: &str = "failed.alder";
+
+/// Reported through an [`io::Error`] when a failure note still applies.
+#[derive(Debug)]
+pub(crate) struct Unverified;
+
+impl fmt::Display for Unverified {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("database stopped after a storage failure and has not been verified since")
+    }
+}
+
+impl std::error::Error for Unverified {}
+
+/// Identifies this boot of the host, where the platform can. File data
+/// cached by an earlier boot is gone.
+#[cfg(unix)]
+fn boot_id() -> Option<String> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let id = id.trim();
+        (!id.is_empty() && !id.contains(char::is_whitespace)).then(|| id.to_owned())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        None
+    }
+}
+
+/// The text of a failure note. A reader needs only the `boot` and `data` lines.
+#[cfg(unix)]
+fn failure_note(boot: Option<&str>, device: u64, inode: u64) -> String {
+    format!(
+        "Alder stopped using this database after a failed write or flush.\n\
+         Resolve the storage fault and restart the host before opening it again.\n\
+         boot {}\n\
+         data {device} {inode}\n",
+        boot.unwrap_or("unknown")
+    )
+}
+
+/// Whether a note still describes cached data of these files. An unknown
+/// boot never expires, and a note that cannot be read in full still applies.
+/// A field counts only with its line ending, so a cut cannot shorten it.
+#[cfg(unix)]
+fn failure_applies(note: &str, boot: Option<&str>, device: u64, inode: u64) -> bool {
+    let field = |name: &str| {
+        note.split_inclusive('\n').find_map(|line| {
+            line.strip_suffix('\n')?
+                .strip_prefix(name)?
+                .strip_prefix(' ')
+        })
+    };
+    let (Some(noted_boot), Some(noted_data)) = (field("boot"), field("data")) else {
+        return true;
+    };
+    if noted_data != format!("{device} {inode}") {
+        return false;
+    }
+    noted_boot == "unknown" || boot.is_none_or(|current| current == noted_boot)
+}
 
 /// Largest length or end offset accepted; host APIs take signed 64-bit offsets.
 const MAX_LEN: u64 = i64::MAX as u64;
@@ -202,19 +273,22 @@ impl Files {
 
     /// Opens an existing database directory at `path`, exclusively.
     ///
-    /// Never creates, truncates or otherwise modifies anything. Fails with
-    /// [`io::ErrorKind::WouldBlock`] if another instance owns the database.
-    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+    /// Never creates or truncates anything. Fails with
+    /// [`io::ErrorKind::WouldBlock`] if another instance owns the database,
+    /// and with [`Unverified`] while a failure note applies, unless
+    /// `accept_failure` is set. A stale or accepted note is removed.
+    pub(crate) fn open(path: &Path, accept_failure: bool) -> io::Result<Self> {
         split_path(path)?;
-        Self::from_opened(sys::open(path)?)
+        Self::from_opened(sys::open(path, accept_failure)?)
     }
 
     /// Lock a physical archive without acquiring write access. Recovery
     /// and every file change take place on a separate, unpublished pair.
+    /// A failure note is checked as for [`Self::open`] but never removed.
     #[cfg(target_os = "linux")]
-    pub(crate) fn archive(path: &Path) -> io::Result<Self> {
+    pub(crate) fn archive(path: &Path, accept_failure: bool) -> io::Result<Self> {
         split_path(path)?;
-        Self::from_opened(sys::archive(path)?)
+        Self::from_opened(sys::archive(path, accept_failure)?)
     }
 
     fn from_opened(opened: Opened) -> io::Result<Self> {
@@ -243,7 +317,12 @@ impl Files {
     }
 
     fn poison(&self) {
-        self.failed.store(true, Ordering::Release);
+        if !self.failed.swap(true, Ordering::AcqRel) {
+            #[cfg(unix)]
+            if let Some(directory) = &self._directory {
+                sys::note_failure(directory, &self.data.file);
+            }
+        }
     }
 
     /// Checks that `offset..offset + len` lies inside the provisioned length.
@@ -485,11 +564,11 @@ fn lock(file: &File) -> io::Result<()> {
 
 #[cfg(unix)]
 mod sys {
-    use super::{DATA_FILE_NAME, LOG_FILE_NAME, Opened, lock};
+    use super::{DATA_FILE_NAME, FAILURE_FILE_NAME, LOG_FILE_NAME, Opened, lock};
     use rustix::fs::{AtFlags, FileType, Mode, OFlags};
     use std::ffi::OsStr;
     use std::fs::File;
-    use std::io;
+    use std::io::{self, Read, Write};
     use std::os::unix::fs::FileExt;
     use std::path::Path;
 
@@ -555,7 +634,7 @@ mod sys {
                 Ok(value)
             }
             Err(e) => {
-                for f in [DATA_FILE_NAME, LOG_FILE_NAME] {
+                for f in [DATA_FILE_NAME, LOG_FILE_NAME, FAILURE_FILE_NAME] {
                     let _ = rustix::fs::unlinkat(dir, f, AtFlags::empty());
                 }
                 let _ = rustix::fs::unlinkat(&parent, temp, AtFlags::REMOVEDIR);
@@ -624,16 +703,17 @@ mod sys {
         Ok(file)
     }
 
-    pub(super) fn open(path: &Path) -> io::Result<Opened> {
-        open_pair(path, FILE_FLAGS)
+    pub(super) fn open(path: &Path, accept_failure: bool) -> io::Result<Opened> {
+        open_pair(path, FILE_FLAGS, accept_failure)
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn archive(path: &Path) -> io::Result<Opened> {
-        open_pair(path, (FILE_FLAGS - OFlags::RDWR) | OFlags::RDONLY)
+    pub(super) fn archive(path: &Path, accept_failure: bool) -> io::Result<Opened> {
+        let flags = (FILE_FLAGS - OFlags::RDWR) | OFlags::RDONLY;
+        open_pair(path, flags, accept_failure)
     }
 
-    fn open_pair(path: &Path, flags: OFlags) -> io::Result<Opened> {
+    fn open_pair(path: &Path, flags: OFlags, accept_failure: bool) -> io::Result<Opened> {
         let directory = open_dir(path)?;
         lock(&directory)?;
         let data = open_file(&directory, DATA_FILE_NAME, flags)?;
@@ -647,11 +727,62 @@ mod sys {
         }
         lock(&data)?;
         lock(&log)?;
+        if let Some(note) = read_note(&directory)? {
+            let (device, inode) = identity(&data_stat);
+            let applies = super::failure_applies(&note, super::boot_id().as_deref(), device, inode);
+            if applies && !accept_failure {
+                return Err(io::Error::other(super::Unverified));
+            }
+            if flags.contains(OFlags::RDWR) {
+                rustix::fs::unlinkat(&directory, FAILURE_FILE_NAME, AtFlags::empty())?;
+            }
+        }
         Ok(Opened {
             directory: Some(directory),
             data,
             log,
         })
+    }
+
+    /// The device and inode numbers of a file. Their widths vary by system.
+    #[allow(clippy::unnecessary_cast)]
+    fn identity(stat: &rustix::fs::Stat) -> (u64, u64) {
+        (stat.st_dev as u64, stat.st_ino as u64)
+    }
+
+    /// Leaves the note without a barrier. The device is failing, and the
+    /// note only has to last for as long as the cache it warns about.
+    pub(super) fn note_failure(directory: &File, data: &File) {
+        let Ok(stat) = rustix::fs::fstat(data) else {
+            return;
+        };
+        let boot = super::boot_id();
+        let (device, inode) = identity(&stat);
+        let note = super::failure_note(boot.as_deref(), device, inode);
+        let flags = OFlags::WRONLY
+            | OFlags::CREATE
+            | OFlags::TRUNC
+            | OFlags::NOFOLLOW
+            | OFlags::NOCTTY
+            | OFlags::CLOEXEC;
+        if let Ok(file) =
+            rustix::fs::openat(directory, FAILURE_FILE_NAME, flags, Mode::RUSR | Mode::WUSR)
+        {
+            let _ = File::from(file).write_all(note.as_bytes());
+        }
+    }
+
+    fn read_note(directory: &File) -> io::Result<Option<String>> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NOCTTY | OFlags::CLOEXEC;
+        let file = match rustix::fs::openat(directory, FAILURE_FILE_NAME, flags, Mode::empty()) {
+            Ok(file) => File::from(file),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        // Anything unexpected still counts as a note that applies.
+        let mut note = Vec::new();
+        file.take(4096).read_to_end(&mut note)?;
+        Ok(Some(String::from_utf8_lossy(&note).into_owned()))
     }
 
     fn open_file(directory: &File, name: &str, flags: OFlags) -> io::Result<File> {
@@ -765,7 +896,8 @@ mod sys {
         Ok(file)
     }
 
-    pub(super) fn open(path: &Path) -> io::Result<Opened> {
+    /// No failure note without a directory handle.
+    pub(super) fn open(path: &Path, _accept_failure: bool) -> io::Result<Opened> {
         let data = open_file(path, DATA_FILE_NAME)?;
         let log = open_file(path, LOG_FILE_NAME)?;
         lock(&data)?;
@@ -982,7 +1114,10 @@ mod tests {
     fn invalid_paths_are_rejected() {
         for path in ["", "/", "..", "a/.."] {
             assert_kind(Files::create(Path::new(path)), io::ErrorKind::InvalidInput);
-            assert_kind(Files::open(Path::new(path)), io::ErrorKind::InvalidInput);
+            assert_kind(
+                Files::open(Path::new(path), false),
+                io::ErrorKind::InvalidInput,
+            );
         }
     }
 
@@ -1013,15 +1148,15 @@ mod tests {
     fn open_never_creates() {
         let dir = scratch();
         let path = dir.path().join("db");
-        assert_kind(Files::open(&path), io::ErrorKind::NotFound);
+        assert_kind(Files::open(&path, false), io::ErrorKind::NotFound);
         assert!(!path.exists());
 
         std::fs::create_dir(&path).unwrap();
-        assert_kind(Files::open(&path), io::ErrorKind::NotFound);
+        assert_kind(Files::open(&path, false), io::ErrorKind::NotFound);
         assert!(entries(&path).is_empty());
 
         std::fs::write(path.join(DATA_FILE_NAME), b"").unwrap();
-        assert_kind(Files::open(&path), io::ErrorKind::NotFound);
+        assert_kind(Files::open(&path, false), io::ErrorKind::NotFound);
         assert_eq!(entries(&path), [DATA_FILE_NAME]);
     }
 
@@ -1030,7 +1165,7 @@ mod tests {
         let dir = scratch();
         let path = dir.path().join("db");
         std::fs::write(&path, b"").unwrap();
-        assert!(Files::open(&path).is_err());
+        assert!(Files::open(&path, false).is_err());
     }
 
     #[test]
@@ -1038,12 +1173,12 @@ mod tests {
         let dir = scratch();
         let path = dir.path().join("db");
         let first = Files::create(&path).unwrap();
-        assert_kind(Files::open(&path), io::ErrorKind::WouldBlock);
+        assert_kind(Files::open(&path, false), io::ErrorKind::WouldBlock);
         drop(first);
-        let second = Files::open(&path).unwrap();
-        assert_kind(Files::open(&path), io::ErrorKind::WouldBlock);
+        let second = Files::open(&path, false).unwrap();
+        assert_kind(Files::open(&path, false), io::ErrorKind::WouldBlock);
         drop(second);
-        Files::open(&path).unwrap();
+        Files::open(&path, false).unwrap();
     }
 
     #[test]
@@ -1051,7 +1186,7 @@ mod tests {
         let dir = scratch();
         let path = dir.path().join("db");
         let _owner = Files::create(&path).unwrap();
-        let result = thread::spawn(move || Files::open(&path).map(drop))
+        let result = thread::spawn(move || Files::open(&path, false).map(drop))
             .join()
             .unwrap();
         assert_kind(result, io::ErrorKind::WouldBlock);
@@ -1064,18 +1199,18 @@ mod tests {
         let _owner = Files::create(&path).unwrap();
 
         let spelled = dir.path().join("db/../db/./");
-        assert_kind(Files::open(&spelled), io::ErrorKind::WouldBlock);
+        assert_kind(Files::open(&spelled, false), io::ErrorKind::WouldBlock);
 
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert_kind(Files::open(&link), io::ErrorKind::WouldBlock);
+        assert_kind(Files::open(&link, false), io::ErrorKind::WouldBlock);
 
         // A second directory whose internal files are hard links.
         let twin = dir.path().join("twin");
         std::fs::create_dir(&twin).unwrap();
         std::fs::hard_link(path.join(DATA_FILE_NAME), twin.join(DATA_FILE_NAME)).unwrap();
         std::fs::write(twin.join(LOG_FILE_NAME), b"").unwrap();
-        assert_kind(Files::open(&twin), io::ErrorKind::WouldBlock);
+        assert_kind(Files::open(&twin, false), io::ErrorKind::WouldBlock);
     }
 
     #[test]
@@ -1086,7 +1221,7 @@ mod tests {
         let real = dir.path().join("real-wal");
         std::fs::rename(path.join(LOG_FILE_NAME), &real).unwrap();
         std::os::unix::fs::symlink(&real, path.join(LOG_FILE_NAME)).unwrap();
-        let error = Files::open(&path).unwrap_err();
+        let error = Files::open(&path, false).unwrap_err();
         assert_ne!(error.kind(), io::ErrorKind::WouldBlock);
         assert_ne!(error.kind(), io::ErrorKind::NotFound);
     }
@@ -1118,7 +1253,7 @@ mod tests {
         drop(Files::create(&path).unwrap());
         std::fs::remove_file(path.join(LOG_FILE_NAME)).unwrap();
         std::fs::create_dir(path.join(LOG_FILE_NAME)).unwrap();
-        assert!(Files::open(&path).is_err());
+        assert!(Files::open(&path, false).is_err());
     }
 
     #[test]
@@ -1128,7 +1263,7 @@ mod tests {
         drop(Files::create(&path).unwrap());
         std::fs::remove_file(path.join(LOG_FILE_NAME)).unwrap();
         std::fs::hard_link(path.join(DATA_FILE_NAME), path.join(LOG_FILE_NAME)).unwrap();
-        assert_kind(Files::open(&path), io::ErrorKind::InvalidData);
+        assert_kind(Files::open(&path, false), io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -1198,7 +1333,7 @@ mod tests {
         files.sync(FileId::Log).unwrap();
         drop(files);
 
-        let files = Files::open(&path).unwrap();
+        let files = Files::open(&path, false).unwrap();
         assert_eq!(files.len(FileId::Data).unwrap(), 8192);
         files.read(FileId::Data, 4090, &mut buf).unwrap();
         assert_eq!(&buf, b"across-a-page");
@@ -1295,6 +1430,173 @@ mod tests {
         assert_eq!(files.len(FileId::Data).unwrap(), 10);
     }
 
+    #[cfg(unix)]
+    fn unverified<T: fmt::Debug>(result: io::Result<T>) {
+        let error = result.unwrap_err();
+        assert!(
+            error.get_ref().is_some_and(|e| e.is::<Unverified>()),
+            "{error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn identity(path: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let stat = std::fs::metadata(path.join(DATA_FILE_NAME)).unwrap();
+        (stat.dev(), stat.ino())
+    }
+
+    #[cfg(unix)]
+    const NOTED: [&str; 3] = [DATA_FILE_NAME, FAILURE_FILE_NAME, LOG_FILE_NAME];
+
+    #[test]
+    #[cfg(unix)]
+    fn a_failure_is_noted_and_refuses_the_next_open_until_accepted() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        let files = Files::create(&path).unwrap();
+        files.grow(FileId::Data, 10).unwrap();
+        files.poison();
+        assert_eq!(entries(&path), NOTED);
+        let note = std::fs::read(path.join(FAILURE_FILE_NAME)).unwrap();
+        // Later failures of the same instance leave the first note alone.
+        std::fs::write(path.join(FAILURE_FILE_NAME), b"").unwrap();
+        files.poison();
+        assert!(
+            std::fs::read(path.join(FAILURE_FILE_NAME))
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::write(path.join(FAILURE_FILE_NAME), &note).unwrap();
+        drop(files);
+
+        for _ in 0..2 {
+            unverified(Files::open(&path, false));
+            assert_eq!(entries(&path), NOTED);
+        }
+        drop(Files::open(&path, true).unwrap());
+        assert_eq!(entries(&path), [DATA_FILE_NAME, LOG_FILE_NAME]);
+        drop(Files::open(&path, false).unwrap());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_archive_checks_a_failure_note_and_leaves_it() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        let files = Files::create(&path).unwrap();
+        files.poison();
+        drop(files);
+        unverified(Files::archive(&path, false));
+        drop(Files::archive(&path, true).unwrap());
+        assert_eq!(entries(&path), NOTED);
+        unverified(Files::archive(&path, false));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_failure_note_about_other_files_is_stale() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        let files = Files::create(&path).unwrap();
+        files.grow(FileId::Data, 4).unwrap();
+        files.write(FileId::Data, 0, b"kept").unwrap();
+        files.poison();
+        drop(files);
+
+        // A copy holds new files. Nothing the system still caches for the
+        // failed ones can reach it.
+        let copy = dir.path().join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        for name in NOTED {
+            std::fs::copy(path.join(name), copy.join(name)).unwrap();
+        }
+        drop(Files::open(&copy, false).unwrap());
+        assert_eq!(entries(&copy), [DATA_FILE_NAME, LOG_FILE_NAME]);
+        unverified(Files::open(&path, false));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_failure_note_from_another_boot_is_stale() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        drop(Files::create(&path).unwrap());
+        let (device, inode) = identity(&path);
+        let current = boot_id().expect("boot identifier");
+
+        let earlier = failure_note(Some("00000000-0000-0000-0000-000000000000"), device, inode);
+        std::fs::write(path.join(FAILURE_FILE_NAME), earlier).unwrap();
+        drop(Files::open(&path, false).unwrap());
+        assert_eq!(entries(&path), [DATA_FILE_NAME, LOG_FILE_NAME]);
+
+        let same = failure_note(Some(&current), device, inode);
+        std::fs::write(path.join(FAILURE_FILE_NAME), same).unwrap();
+        unverified(Files::open(&path, false));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_failure_note_that_cannot_be_read_in_full_still_applies() {
+        let dir = scratch();
+        let path = dir.path().join("db");
+        drop(Files::create(&path).unwrap());
+        let (device, inode) = identity(&path);
+        let whole = failure_note(None, device, inode);
+        // Another boot, so only a cut can make these apply.
+        let earlier = failure_note(Some("earlier"), device, inode);
+        let (boot, data) = (
+            earlier.find("\nboot ").unwrap(),
+            earlier.find("\ndata ").unwrap(),
+        );
+        let notes: [&[u8]; 8] = [
+            b"",
+            b"\xff\xfe not text",
+            &earlier.as_bytes()[..boot],
+            &earlier.as_bytes()[..boot + 8],
+            &earlier.as_bytes()[..data],
+            // Fewer digits would name another file.
+            &earlier.as_bytes()[..earlier.len() - 2],
+            &earlier.as_bytes()[..earlier.len() - 1],
+            // A boot that was never identified cannot be told from this one.
+            whole.as_bytes(),
+        ];
+        for note in notes {
+            std::fs::write(path.join(FAILURE_FILE_NAME), note).unwrap();
+            unverified(Files::open(&path, false));
+            assert_eq!(entries(&path), NOTED);
+        }
+        drop(Files::open(&path, true).unwrap());
+        assert_eq!(entries(&path), [DATA_FILE_NAME, LOG_FILE_NAME]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failure_note_matching() {
+        let note = failure_note(Some("a"), 7, 9);
+        assert!(failure_applies(&note, Some("a"), 7, 9));
+        assert!(failure_applies(&note, None, 7, 9));
+        assert!(!failure_applies(&note, Some("b"), 7, 9));
+        assert!(!failure_applies(&note, Some("a"), 7, 8));
+        assert!(!failure_applies(&note, Some("a"), 6, 9));
+        // Digits must match as written: `7 9` is not a prefix match of `7 90`.
+        assert!(!failure_applies(
+            &failure_note(Some("a"), 7, 90),
+            Some("a"),
+            7,
+            9
+        ));
+        let unknown = failure_note(None, 7, 9);
+        assert!(failure_applies(&unknown, Some("a"), 7, 9));
+        assert!(!failure_applies(&unknown, Some("a"), 7, 8));
+        // A cut note applies whatever the part that is left says.
+        let other = failure_note(Some("b"), 7, 90);
+        assert!(!failure_applies(&other, Some("a"), 7, 9));
+        for cut in 0..other.len() {
+            assert!(failure_applies(&other[..cut], Some("a"), 7, 9), "{cut}");
+        }
+    }
+
     #[test]
     fn concurrent_disjoint_io() {
         const THREADS: u64 = 8;
@@ -1376,7 +1678,7 @@ mod tests {
         let Some(path) = std::env::var_os(HELPER_ENV) else {
             return;
         };
-        match Files::open(&PathBuf::from(path)) {
+        match Files::open(&PathBuf::from(path), false) {
             Ok(_) => std::process::exit(0),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 std::process::exit(HELPER_CONTENDED)

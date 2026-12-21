@@ -24,6 +24,7 @@ META = "alder/src/storage/meta.rs"
 PRIVATE = "alder/src/storage/private.rs"
 ENGINE = "alder/src/engine.rs"
 COMMIT = "alder/src/commit.rs"
+DEVICE = "alder/src/device.rs"
 
 
 @dataclass(frozen=True)
@@ -221,6 +222,28 @@ CONTROLS = [
         COMMIT,
         ("        if let Some(bank) = prior {\n            self.pager.drain(bank);\n        }\n",
          "        let _ = prior;\n"),
+    ),
+    # After a failed write or flush, the same boot must not recover from the cached file data.
+    control(
+        "failure-not-noted",
+        "a failed write or flush leaves nothing to warn the next open",
+        DEVICE,
+        ("                sys::note_failure(directory, &self.data.file);\n",
+         "                let _ = (directory, &self.data.file);\n"),
+    ),
+    control(
+        "open-ignores-failure-note",
+        "a database opens over the note of an unresolved failure",
+        DEVICE,
+        ("            if applies && !accept_failure {\n",
+         "            if applies && !accept_failure && false {\n"),
+    ),
+    control(
+        "failure-note-ignores-unknown",
+        "a failure note that cannot be read in full is treated as stale",
+        DEVICE,
+        (" else {\n        return true;\n    };\n    if noted_data !=",
+         " else {\n        return false;\n    };\n    if noted_data !="),
     ),
 ]
 

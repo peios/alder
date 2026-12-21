@@ -156,6 +156,13 @@ pub enum Error {
     /// An earlier error stopped this instance. Verify storage before attempting recovery.
     #[error("database stopped after a storage failure")]
     Stopped,
+    /// An earlier opening stopped after a failed write or flush, and the host has not
+    /// restarted since. The operating system can still hold file data that never reached
+    /// storage, and recovery would read it as if it had. Restart the host. Or resolve the
+    /// fault, discard that cached data, and open with
+    /// [`crate::Options::accept_storage_failure`].
+    #[error("database stopped after a storage failure and has not been verified since")]
+    Unverified,
     /// No success or rollback can be promised. Check the recovered state using an
     /// application-level request identifier before repeating a non-idempotent operation.
     #[error("commit outcome is unknown: {0}")]
@@ -167,6 +174,11 @@ pub enum Error {
 
 impl Error {
     pub(crate) fn opening(e: io::Error) -> Self {
+        if e.get_ref()
+            .is_some_and(|inner| inner.is::<crate::device::Unverified>())
+        {
+            return Self::Unverified;
+        }
         match e.kind() {
             io::ErrorKind::WouldBlock => Self::Busy,
             io::ErrorKind::AlreadyExists => Self::AlreadyExists,

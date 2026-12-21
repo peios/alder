@@ -243,7 +243,8 @@ impl Database {
                 Self::from_device(options, Some((device, true)))
             }),
             Some((path, false)) => {
-                let device = Arc::new(Files::open(path).map_err(Error::opening)?);
+                let accept = options.accept_storage_failure;
+                let device = Arc::new(Files::open(path, accept).map_err(Error::opening)?);
                 Self::from_device(options, Some((device, false)))
             }
             None => Self::from_device(options, None),
