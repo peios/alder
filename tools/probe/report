@@ -18,14 +18,15 @@ import sys
 
 
 SEAL = ("reset", "pages", "emit", "write", "write_calls", "release", "log", "data",
-        "anchor0", "anchor1", "log_cache", "map", "seal_total")
+        "anchor0", "anchor1", "log_cache", "map", "seal_total", "log_job")
 # Printed phases of the hold, in order. `build` is `emit` less the time in write calls.
 PHASES = (
     ("hold", "Whole writer hold"),
     ("emit", "Build, hash and write pages"),
     ("build", "of which outside write calls"),
     ("write", "of which in write calls"),
-    ("log", "Confirm the weak log tail"),
+    ("log", "Confirm the weak log tail, or wait for it"),
+    ("log_job", "Confirmation on its own thread, beside the above"),
     ("data", "Data barrier"),
     ("anchor0", "First anchor and barrier"),
     ("anchor1", "Second anchor and barrier"),
@@ -91,7 +92,7 @@ def load(path: Path, name: str, rate: int) -> Run:
             pending.update(switch=int(f[1]), drop=int(f[2]), drain=int(f[3]))
         elif kind == "cp":
             row = {"run": name, "began": int(f[0]), "hold": int(f[2]), "cause": f[3],
-                   "helper": 0, **pending}
+                   "helper": 0, "log_job": 0, **pending}
             pending = {}
             if "pages" in row:  # Otherwise nothing was pending and nothing was sealed.
                 row["build"] = row["emit"] - row["write"]
@@ -179,7 +180,7 @@ def describe(case: str, build: str, runs: list[Run], rows: list[dict]) -> None:
         body = []
         for key, title in PHASES:
             values = [c[key] for c in checkpoints]
-            share = "" if key in ("build", "write") else f"{100 * sum(values) / total:.0f}%"
+            share = "" if key in ("build", "write", "log_job") else f"{100 * sum(values) / total:.0f}%"
             body.append([title, *spread(values, 1e6), share])
         table(["Phase, ms", "p50", "p95", "p99", "p99.9", "max", "Share of hold time"], body)
         discarded = [c["discarded"] for c in checkpoints if "discarded" in c]

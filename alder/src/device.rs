@@ -192,6 +192,12 @@ pub(crate) trait Device: Send + Sync {
     /// A complete checkpoint has retired the old log. This is only a hint
     /// about the OS cache. Correctness never depends on its effect.
     fn release_log_cache(&self) {}
+
+    /// Whether calls on different files may be in flight at once. A device
+    /// that records a single ordered trace of its calls must refuse.
+    fn concurrent(&self) -> bool {
+        false
+    }
 }
 
 /// The two files of a database directory, exclusively owned while this value
@@ -476,6 +482,10 @@ impl Device for Files {
         // here and we only need to read them on a subsequent open.
         use rustix::fs::{Advice, fadvise};
         let _ = fadvise(&self.log.file, 0, None, Advice::DontNeed);
+    }
+
+    fn concurrent(&self) -> bool {
+        true
     }
 }
 

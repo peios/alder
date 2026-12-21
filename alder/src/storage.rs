@@ -27,7 +27,9 @@ use crate::format::{BLOCK_SIZE, Changes, Id, fresh_id};
 use crate::pager::Pager;
 use crate::tree::{Plan, Prewrite, Tree};
 use crate::{Error, LogLayout, PageChecks, Result, SpaceReserve, redo};
+use std::panic::resume_unwind;
 use std::sync::{Arc, Weak};
+use std::{io, thread};
 
 pub(crate) const BLOCK: u64 = BLOCK_SIZE as u64;
 pub(crate) const DATA_START: u64 = 2 * BLOCK;
@@ -679,15 +681,44 @@ impl Storage {
             Some(pager) if reset => arena::Seal::Checkpoint(pager, batch.as_deref_mut()),
             _ => arena::Seal::Replay,
         };
-        let root = self.arena.seal(d, self.log.slots(), tree, mode)?;
+        let slots = self.log.slots();
+        // A weak tail costs two log barriers. Neither depends on the pages,
+        // which go to free slots that no anchor names, nor do the pages
+        // depend on the log. Confirm the tail beside them where the device
+        // takes calls from two threads. A device that records one ordered
+        // trace confirms it below, at the point where the thread is joined.
+        let overlap = reset && self.log.unconfirmed() && d.concurrent();
+        let (pages, confirmed) = thread::scope(|scope| {
+            let worker = overlap
+                .then(|| thread::Builder::new().spawn_scoped(scope, || self.log.flush(d)))
+                .and_then(io::Result::ok);
+            let pages = (|| {
+                let root = self.arena.seal(d, slots, tree, mode)?;
+                // All allocations are complete. Both old anchors stay protected
+                // on disk until the switch. A failed switch stops the publisher.
+                self.arena.release(&self.retired)?;
+                // All pages fit in the reservation already synced at growth or
+                // open. Even conversion of unwritten extents must be durable
+                // before the first anchor.
+                d.sync_contents(FileId::Data)?;
+                Ok::<_, Error>(root)
+            })();
+            let confirmed = worker.map(|w| w.join().unwrap_or_else(|e| resume_unwind(e)));
+            (pages, confirmed)
+        });
+        let root = pages?;
         self.skip_prewrite = if batch.as_ref().is_some_and(|b| b.wasteful()) {
             4
         } else {
             self.skip_prewrite.saturating_sub(1)
         };
-        // All allocations are complete. Both old anchors stay protected
-        // on disk until the switch. A failed switch stops the publisher.
-        self.arena.release(&self.retired)?;
+        // The witness is never behind a durable anchor. A cut between them
+        // would leave a stale pair of anchors undetectable until the next
+        // open, and a failed confirmation must not be followed by a switch.
+        match confirmed {
+            Some(done) => done?,
+            None => self.log.flush(d)?,
+        }
         let live = self.arena.live;
         let mut next = Anchor {
             db: self.anchor.db,
@@ -701,11 +732,7 @@ impl Storage {
         } else {
             None
         };
-        self.log.flush(d)?;
-        // All pages fit in the reservation already synced at growth or open.
-        // Even conversion of unwritten extents must be durable before the
-        // first anchor, and each anchor needs its own barrier before reuse.
-        d.sync_contents(FileId::Data)?;
+        // Each anchor needs its own barrier before reuse.
         let header = next.bytes();
         for offset in [0, BLOCK] {
             d.write(FileId::Data, offset, &header)?;

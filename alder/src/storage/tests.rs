@@ -7,6 +7,7 @@ mod campaign;
 mod compact;
 mod extended;
 mod index;
+mod overlap;
 mod packing;
 mod prewrite;
 #[cfg(target_os = "linux")]

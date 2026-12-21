@@ -54,18 +54,45 @@ EDITS: list[tuple[str, str, str]] = [
      f"        let probe_began = {NOW};\n"
      "        let probe_pages = tree.dirty_count();\n"
      "        let probe_before = crate::probe::writes();\n"
+     "        let mut probe_after = probe_before;\n"
+     "        let (mut probe_emitted, mut probe_released, mut probe_synced) = (0, 0, 0);\n"
+     "        let probe_job = std::sync::atomic::AtomicU64::new(0);\n"
      "        let mut batch = self.prewrite.take();\n        self.groups = 0;\n"),
+    # The log confirmation where it runs on its own thread, beside the pages.
     (STORAGE,
-     "        let root = self.arena.seal(d, self.log.slots(), tree, mode)?;\n",
-     "        let root = self.arena.seal(d, self.log.slots(), tree, mode)?;\n"
-     f"        let probe_emitted = {NOW};\n"
-     "        let probe_after = crate::probe::writes();\n"),
+     "                .then(|| thread::Builder::new().spawn_scoped(scope, || self.log.flush(d)))\n",
+     "                .then(|| {\n"
+     "                    thread::Builder::new().spawn_scoped(scope, || {\n"
+     f"                        let began = {NOW};\n"
+     "                        let result = self.log.flush(d);\n"
+     f"                        let spent = {NOW} - began;\n"
+     "                        probe_job.store(spent, std::sync::atomic::Ordering::Relaxed);\n"
+     "                        result\n"
+     "                    })\n"
+     "                })\n"),
     (STORAGE,
-     "        self.log.flush(d)?;\n"
-     "        // All pages fit in the reservation already synced at growth or open.\n"
-     "        // Even conversion of unwritten extents must be durable before the\n"
-     "        // first anchor, and each anchor needs its own barrier before reuse.\n"
-     "        d.sync_contents(FileId::Data)?;\n"
+     "                let root = self.arena.seal(d, slots, tree, mode)?;\n",
+     "                let root = self.arena.seal(d, slots, tree, mode)?;\n"
+     f"                probe_emitted = {NOW};\n"
+     "                probe_after = crate::probe::writes();\n"),
+    (STORAGE,
+     "                self.arena.release(&self.retired)?;\n",
+     "                self.arena.release(&self.retired)?;\n"
+     f"                probe_released = {NOW};\n"),
+    (STORAGE,
+     "                d.sync_contents(FileId::Data)?;\n"
+     "                Ok::<_, Error>(root)\n",
+     "                d.sync_contents(FileId::Data)?;\n"
+     f"                probe_synced = {NOW};\n"
+     "                Ok::<_, Error>(root)\n"),
+    # Either the confirmation itself or the wait for its thread.
+    (STORAGE,
+     "            None => self.log.flush(d)?,\n"
+     "        }\n",
+     "            None => self.log.flush(d)?,\n"
+     "        }\n"
+     f"        let probe_logged = {NOW};\n"),
+    (STORAGE,
      "        let header = next.bytes();\n"
      "        for offset in [0, BLOCK] {\n"
      "            d.write(FileId::Data, offset, &header)?;\n"
@@ -75,11 +102,6 @@ EDITS: list[tuple[str, str, str]] = [
      "            d.release_log_cache();\n"
      "            arena::index::Index::write(index, d)?;\n"
      "        }\n",
-     f"        let probe_released = {NOW};\n"
-     "        self.log.flush(d)?;\n"
-     f"        let probe_logged = {NOW};\n"
-     "        d.sync_contents(FileId::Data)?;\n"
-     f"        let probe_synced = {NOW};\n"
      "        let header = next.bytes();\n"
      "        let mut probe_anchor = [0; 2];\n"
      "        for (i, offset) in [0, BLOCK].into_iter().enumerate() {\n"
@@ -95,18 +117,19 @@ EDITS: list[tuple[str, str, str]] = [
      "        }\n"
      f"        let probe_end = {NOW};\n"
      "        crate::probe::record(format_args!(\n"
-     "            \"seal,{probe_began},{reset},{probe_pages},{},{},{},{},{},{},{},{},{},{},{}\",\n"
+     "            \"seal,{probe_began},{reset},{probe_pages},{},{},{},{},{},{},{},{},{},{},{},{}\",\n"
      "            probe_emitted - probe_began,\n"
      "            probe_after.0 - probe_before.0,\n"
      "            probe_after.1 - probe_before.1,\n"
      "            probe_released - probe_emitted,\n"
-     "            probe_logged - probe_released,\n"
-     "            probe_synced - probe_logged,\n"
-     "            probe_anchor[0] - probe_synced,\n"
+     "            probe_logged - probe_synced,\n"
+     "            probe_synced - probe_released,\n"
+     "            probe_anchor[0] - probe_logged,\n"
      "            probe_anchor[1] - probe_anchor[0],\n"
      "            probe_cache - probe_anchor[1],\n"
      "            probe_end - probe_cache,\n"
      "            probe_end - probe_began,\n"
+     "            probe_job.load(std::sync::atomic::Ordering::Relaxed),\n"
      "        ));\n"),
     (ARENA,
      "                pipeline::run(device, coalesce(pages), emit)?\n",

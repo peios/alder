@@ -75,13 +75,13 @@ CONTROLS = [
         ("                d.recover_length(file, end)?;\n                d.sync(file)?;",
          "                d.recover_length(file, end)?;\n                d.sync_contents(file)?;"),
     ),
-    # Checkpoint order: log, pages, first anchor, second anchor.
+    # Checkpoint order: pages and log confirmation, first anchor, second anchor.
     control(
         "checkpoint-no-page-barrier",
         "the first anchor is written before the pages it names are durable",
         STORAGE,
-        ("        d.sync_contents(FileId::Data)?;\n        let header = next.bytes();",
-         "        let header = next.bytes();"),
+        ("                d.sync_contents(FileId::Data)?;\n                Ok::<_, Error>(root)",
+         "                Ok::<_, Error>(root)"),
     ),
     control(
         "checkpoint-no-anchor-barriers",
@@ -117,19 +117,35 @@ CONTROLS = [
         "checkpoint-no-log-confirmation",
         "the log is reset before a witness records the sequence being sealed",
         STORAGE,
-        ("        self.log.flush(d)?;\n        // All pages fit in the reservation",
-         "        // All pages fit in the reservation"),
+        ("            None => self.log.flush(d)?,\n",
+         "            None => (),\n"),
+    ),
+    control(
+        "checkpoint-anchor-before-log-confirmation",
+        "both anchors are written before the log confirmation is known to have succeeded",
+        STORAGE,
+        ("        match confirmed {\n"
+         "            Some(done) => done?,\n"
+         "            None => self.log.flush(d)?,\n"
+         "        }\n",
+         ""),
+        ("        if reset {\n            d.release_log_cache();\n",
+         "        match confirmed {\n"
+         "            Some(done) => done?,\n"
+         "            None => self.log.flush(d)?,\n"
+         "        }\n"
+         "        if reset {\n            d.release_log_cache();\n"),
     ),
     control(
         "checkpoint-reuses-retired-pages",
         "pages of the tree being replaced are released before the new pages are allocated",
         STORAGE,
-        ("        let root = self.arena.seal(d, self.log.slots(), tree, mode)?;\n",
-         "        self.arena.release(&self.retired)?;\n"
-         "        let root = self.arena.seal(d, self.log.slots(), tree, mode)?;\n"),
-        ("        // on disk until the switch. A failed switch stops the publisher.\n"
-         "        self.arena.release(&self.retired)?;\n",
-         "        // on disk until the switch. A failed switch stops the publisher.\n"),
+        ("                let root = self.arena.seal(d, slots, tree, mode)?;\n",
+         "                self.arena.release(&self.retired)?;\n"
+         "                let root = self.arena.seal(d, slots, tree, mode)?;\n"),
+        ("                // on disk until the switch. A failed switch stops the publisher.\n"
+         "                self.arena.release(&self.retired)?;\n",
+         "                // on disk until the switch. A failed switch stops the publisher.\n"),
     ),
     # Durable commits.
     control(

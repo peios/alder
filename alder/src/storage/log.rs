@@ -279,8 +279,14 @@ impl Log {
         self.install(d, Witness { tip, ..self.proof }, Update::Contents(None))
     }
 
+    /// The witness does not yet name the last frame. Only weak commits
+    /// and a recovered weak tail leave the log in this state.
+    pub(super) fn unconfirmed(&self) -> bool {
+        self.proof.tip.seq < self.tip.seq
+    }
+
     fn confirm(&mut self, d: &dyn Device, copy: Option<&[u8]>) -> Result<()> {
-        if self.proof.tip.seq < self.tip.seq {
+        if self.unconfirmed() {
             if copy.is_none() {
                 d.sync_contents(FileId::Log)?;
             }
