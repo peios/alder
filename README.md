@@ -54,6 +54,14 @@ cargo test --locked --release -p alder --test bulk -- --include-ignored --test-t
 cargo test --locked --release -p alder --lib storage::tests::witness -- --include-ignored
 ```
 
+The [storage controls](tools/controls/README.md) check that the tests notice
+a missing barrier. Run them after changing storage, recovery or the tests
+themselves.
+
+```sh
+tools/controls/run
+```
+
 The [comparison harness](bench/README.md) is a separate workspace.
 The [endurance kit](tools/endurance/README.md) runs bounded, seeded checks
 on an x86-64 Linux guest without a compiler.

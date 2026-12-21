@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Check that the storage tests notice a missing or misplaced barrier.
+
+Each control makes one deliberate, unsafe change to a private copy of the working tree and runs
+the Alder library tests against it. A control passes when at least one test fails. A control
+whose tests all pass has found a gap in the tests, and this command then exits with an error.
+The working tree itself is never changed. Run from any working directory.
+"""
+
+import argparse
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[2]
+WORK = ROOT / "target" / "controls"
+STORAGE = "alder/src/storage.rs"
+LOG = "alder/src/storage/log.rs"
+META = "alder/src/storage/meta.rs"
+PRIVATE = "alder/src/storage/private.rs"
+ENGINE = "alder/src/engine.rs"
+COMMIT = "alder/src/commit.rs"
+
+
+@dataclass(frozen=True)
+class Control:
+    """One unsafe change. Each `old` text must occur exactly once in its file."""
+
+    name: str
+    reason: str
+    path: str
+    edits: tuple[tuple[str, str], ...]
+
+
+def control(name: str, reason: str, path: str, *edits: tuple[str, str]) -> Control:
+    return Control(name, reason, path, edits)
+
+
+CONTROLS = [
+    # Overwrites confirmed by a data-only barrier must lie in space that a full sync provisioned.
+    control(
+        "growth-data-only",
+        "growth is confirmed by a barrier that does not cover the new length",
+        LOG,
+        ("                d.sync(file)?;\n                return Ok(n);",
+         "                d.sync_contents(file)?;\n                return Ok(n);"),
+    ),
+    control(
+        "growth-unconfirmed",
+        "growth has no barrier before the reservation is recorded",
+        LOG,
+        ("                d.sync(file)?;\n                return Ok(n);",
+         "                return Ok(n);"),
+    ),
+    control(
+        "recovered-length-data-only",
+        "recovery confirms a restored length with a barrier that does not cover it",
+        STORAGE,
+        ("        d.recover_length(FileId::Data, proof.data_len)?;\n"
+         "        d.sync(FileId::Log)?;\n"
+         "        d.sync(FileId::Data)?;\n",
+         "        d.recover_length(FileId::Data, proof.data_len)?;\n"
+         "        d.sync_contents(FileId::Log)?;\n"
+         "        d.sync_contents(FileId::Data)?;\n"),
+    ),
+    control(
+        "trim-data-only",
+        "an explicit trim confirms the shorter files with a barrier that does not cover length",
+        LOG,
+        ("                d.recover_length(file, end)?;\n                d.sync(file)?;",
+         "                d.recover_length(file, end)?;\n                d.sync_contents(file)?;"),
+    ),
+    # Checkpoint order: log, pages, first anchor, second anchor.
+    control(
+        "checkpoint-no-page-barrier",
+        "the first anchor is written before the pages it names are durable",
+        STORAGE,
+        ("        d.sync_contents(FileId::Data)?;\n        let header = next.bytes();",
+         "        let header = next.bytes();"),
+    ),
+    control(
+        "checkpoint-no-anchor-barriers",
+        "neither anchor is confirmed before retired pages can be reused",
+        STORAGE,
+        ("            d.write(FileId::Data, offset, &header)?;\n"
+         "            d.sync_contents(FileId::Data)?;\n",
+         "            d.write(FileId::Data, offset, &header)?;\n"),
+    ),
+    control(
+        "checkpoint-no-first-anchor-barrier",
+        "the second anchor is overwritten while the first may still be torn",
+        STORAGE,
+        ("            d.write(FileId::Data, offset, &header)?;\n"
+         "            d.sync_contents(FileId::Data)?;\n",
+         "            d.write(FileId::Data, offset, &header)?;\n"
+         "            if offset != 0 {\n"
+         "                d.sync_contents(FileId::Data)?;\n"
+         "            }\n"),
+    ),
+    control(
+        "checkpoint-no-second-anchor-barrier",
+        "retired pages can be reused while only one anchor names the new tree",
+        STORAGE,
+        ("            d.write(FileId::Data, offset, &header)?;\n"
+         "            d.sync_contents(FileId::Data)?;\n",
+         "            d.write(FileId::Data, offset, &header)?;\n"
+         "            if offset == 0 {\n"
+         "                d.sync_contents(FileId::Data)?;\n"
+         "            }\n"),
+    ),
+    control(
+        "checkpoint-no-log-confirmation",
+        "the log is reset before a witness records the sequence being sealed",
+        STORAGE,
+        ("        self.log.flush(d)?;\n        // All pages fit in the reservation",
+         "        // All pages fit in the reservation"),
+    ),
+    control(
+        "checkpoint-reuses-retired-pages",
+        "pages of the tree being replaced are released before the new pages are allocated",
+        STORAGE,
+        ("        let root = self.arena.seal(d, self.log.slots(), tree, mode)?;\n",
+         "        self.arena.release(&self.retired)?;\n"
+         "        let root = self.arena.seal(d, self.log.slots(), tree, mode)?;\n"),
+        ("        // on disk until the switch. A failed switch stops the publisher.\n"
+         "        self.arena.release(&self.retired)?;\n",
+         "        // on disk until the switch. A failed switch stops the publisher.\n"),
+    ),
+    # Durable commits.
+    control(
+        "commit-no-frame-barrier",
+        "a witness can become durable before the frames it names",
+        LOG,
+        ("            if copy.is_none() {\n                d.sync_contents(FileId::Log)?;\n            }\n",
+         ""),
+    ),
+    control(
+        "commit-no-witness-barrier",
+        "a durable receipt is issued before the witness is confirmed",
+        LOG,
+        ("                    d.write(FileId::Log, slot as u64 * BLOCK, &next.bytes())?;\n"
+         "                }\n"
+         "                d.sync_contents(FileId::Log)?;\n",
+         "                    d.write(FileId::Log, slot as u64 * BLOCK, &next.bytes())?;\n"
+         "                }\n"),
+    ),
+    control(
+        "commit-copy-after-weak-prefix",
+        "a single barrier confirms a frame whose predecessors were never confirmed",
+        LOG,
+        ("            && (self.tip.offset == self.tip.layout.start() || self.tip == self.proof.tip)\n",
+         ""),
+    ),
+    # Recovery.
+    control(
+        "open-no-log-barrier-before-witnesses",
+        "recovery rewrites a witness while the chain it read exists only in the cache",
+        STORAGE,
+        ("        d.sync(FileId::Log)?;\n        witnesses.restore_pair(d)?;",
+         "        witnesses.restore_pair(d)?;"),
+    ),
+    control(
+        "open-no-barrier-after-truncation",
+        "recovery rewrites the other anchor before the restored lengths are durable",
+        STORAGE,
+        ("        d.recover_length(FileId::Data, proof.data_len)?;\n"
+         "        d.sync(FileId::Log)?;\n"
+         "        d.sync(FileId::Data)?;\n",
+         "        d.recover_length(FileId::Data, proof.data_len)?;\n"),
+    ),
+    control(
+        "record-no-barrier",
+        "an anchor or reservation is rewritten without its own barrier",
+        META,
+        ("        device.write(Self::FILE, slot as u64 * BLOCK, &self.bytes())?;\n"
+         "        device.sync(Self::FILE)?;\n",
+         "        device.write(Self::FILE, slot as u64 * BLOCK, &self.bytes())?;\n"),
+    ),
+    # Maintenance publication.
+    control(
+        "maintenance-no-page-barrier",
+        "a maintenance anchor is written before the private tree is durable",
+        PRIVATE,
+        ("        d.sync(FileId::Data).inspect_err(|_| self.stopped = true)?;\n", ""),
+    ),
+    control(
+        "maintenance-no-witness",
+        "a maintenance publication leaves the log witness at the earlier sequence",
+        PRIVATE,
+        ("            .and_then(|()| self.log.advance(d, anchor.tip))\n", ""),
+        ("        self.anchor = anchor;\n        self.peak = anchor.live;",
+         "        self.anchor = anchor;\n        self.log.tip = anchor.tip;\n"
+         "        self.peak = anchor.live;"),
+    ),
+    control(
+        "maintenance-witness-first",
+        "the log witness names a maintenance publication before any anchor does",
+        PRIVATE,
+        ("        if let Err(e) = anchor\n            .write(d, 0)\n"
+         "            .and_then(|()| anchor.write(d, 1))\n"
+         "            .and_then(|()| self.log.advance(d, anchor.tip))\n",
+         "        if let Err(e) = self\n            .log\n            .advance(d, anchor.tip)\n"
+         "            .and_then(|()| anchor.write(d, 0))\n"
+         "            .and_then(|()| anchor.write(d, 1))\n"),
+    ),
+    # Readers of a replaced tree must finish before its pages can be reused.
+    control(
+        "checkpoint-no-reader-wait",
+        "a checkpoint returns while a reader is still inside a page of the replaced tree",
+        ENGINE,
+        ("        drop((old, history));\n        self.pager.drain(prior);\n",
+         "        drop((old, history));\n        let _ = prior;\n"),
+    ),
+    control(
+        "rotation-no-reader-wait",
+        "the page cache changes banks while a reader still holds a pin on the old one",
+        COMMIT,
+        ("        if let Some(bank) = prior {\n            self.pager.drain(bank);\n        }\n",
+         "        let _ = prior;\n"),
+    ),
+]
+
+
+def run(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run a command and keep its combined output. An unsafe change must not hang the tests."""
+    try:
+        return subprocess.run(args, cwd=cwd, text=True, check=False, timeout=1800,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except subprocess.TimeoutExpired as error:
+        raise SystemExit(f"{' '.join(args)} did not finish within {error.timeout:.0f} s")
+
+
+def copy_tree(tree: Path) -> None:
+    """Mirror the tracked and untracked source files, leaving unchanged files alone."""
+    listed = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT)
+    wanted = {name for name in listed.decode().split("\0") if name and not name.startswith("bench/")}
+    for name in sorted(wanted):
+        source, dest = ROOT / name, tree / name
+        if not source.is_file():
+            continue
+        if not dest.exists() or source.read_bytes() != dest.read_bytes():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, dest)
+    for dest in tree.rglob("*"):
+        if dest.is_file() and str(dest.relative_to(tree)) not in wanted:
+            dest.unlink()
+
+
+def cargo_test(tree: Path, profile: list[str], *extra: str) -> subprocess.CompletedProcess[str]:
+    return run("cargo", "test", "--locked", *profile, "--target-dir", str(WORK / "build"),
+               "-p", "alder", "--lib", *extra, cwd=tree)
+
+
+def failed_tests(output: str) -> list[str]:
+    return sorted(set(re.findall(r"^test (\S+) \.\.\. FAILED$", output, flags=re.MULTILINE)))
+
+
+def apply(control: Control, tree: Path) -> None:
+    path = tree / control.path
+    text = path.read_text()
+    for old, new in control.edits:
+        if text.count(old) != 1:
+            raise SystemExit(f"{control.name}: the text to change occurs {text.count(old)} times "
+                             f"in {control.path}; update this control")
+        text = text.replace(old, new)
+    path.write_text(text)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("names", nargs="*", help="controls to run; all by default")
+    parser.add_argument("--list", action="store_true", help="list the controls and exit")
+    parser.add_argument("--release", action="store_true", help="test optimised builds")
+    args = parser.parse_args()
+    known = {control.name: control for control in CONTROLS}
+    if args.list:
+        for item in CONTROLS:
+            print(f"{item.name}: {item.reason}")
+        return 0
+    if unknown := [name for name in args.names if name not in known]:
+        raise SystemExit(f"unknown control: {', '.join(unknown)}")
+    selected = [known[name] for name in args.names] or CONTROLS
+    profile = ["--release"] if args.release else []
+
+    tree = WORK / "tree"
+    tree.mkdir(parents=True, exist_ok=True)
+    copy_tree(tree)
+    baseline = cargo_test(tree, profile)
+    if baseline.returncode != 0:
+        print(baseline.stdout[-4000:])
+        raise SystemExit("the unchanged tests fail; fix them before running controls")
+
+    survivors = []
+    for item in selected:
+        apply(item, tree)
+        try:
+            built = cargo_test(tree, profile, "--no-run")
+            if built.returncode != 0:
+                print(built.stdout[-4000:])
+                raise SystemExit(f"{item.name}: the changed source does not build")
+            result = cargo_test(tree, profile)
+        finally:
+            shutil.copyfile(ROOT / item.path, tree / item.path)
+        failures = failed_tests(result.stdout)
+        if result.returncode != 0 and not failures:
+            print(result.stdout[-4000:])
+            raise SystemExit(f"{item.name}: the tests stopped without reporting a failure")
+        if failures:
+            print(f"caught    {item.name}: {len(failures)} tests, such as {failures[0]}")
+        else:
+            print(f"MISSED    {item.name}: {item.reason}")
+            survivors.append(item.name)
+        sys.stdout.flush()
+    if survivors:
+        print(f"{len(survivors)} of {len(selected)} unsafe changes passed every test")
+        return 1
+    print(f"all {len(selected)} unsafe changes were caught")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
