@@ -213,8 +213,8 @@ CONTROLS = [
         "checkpoint-no-reader-wait",
         "a checkpoint returns while a reader is still inside a page of the replaced tree",
         ENGINE,
-        ("        drop((old, history));\n        self.pager.drain(prior);\n",
-         "        drop((old, history));\n        let _ = prior;\n"),
+        ("            .push((old, history));\n        self.pager.drain(prior);\n",
+         "            .push((old, history));\n        let _ = prior;\n"),
     ),
     control(
         "rotation-no-reader-wait",
