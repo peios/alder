@@ -452,9 +452,10 @@ impl Run {
         assert_eq!(stats.log_layout, Some(layout(&self.options)), "{point:?}");
         let sequence = stats.sequence;
         let durable = latest(&self.durable, point.cut).unwrap();
+        // Pages dropped after a failed flush can take a weak commit with them, like a power loss.
         let low = match point.interruption {
-            Interruption::Power(_) => durable,
-            _ => latest(&self.accepted, point.cut).unwrap(),
+            Interruption::Power(_) | Interruption::ProcessEvicted { .. } => durable,
+            Interruption::Process { .. } => latest(&self.accepted, point.cut).unwrap(),
         };
         let high = latest(&self.begun, point.cut).unwrap();
         let mut possible: BTreeMap<_, _> = self
@@ -539,6 +540,23 @@ impl Run {
                 interruption: Interruption::Power(survivors),
             };
             each(self.recover(point, image.after_power_loss(survivors)));
+        }
+    }
+
+    /// Reopens what a restarted process might read after the operating system has dropped the
+    /// pages of a failed flush. An open that accepts the failure without a restart of the host
+    /// can find this. Other cached changes are still unsynced, so the reopened files lose power
+    /// as well.
+    fn after_discarded_cache(&self, mut each: impl FnMut(Self)) {
+        let trace = self.device.trace();
+        for seed in 0..4 {
+            let point = CrashPoint {
+                cut: self.device.position(),
+                interruption: Interruption::ProcessEvicted { seed },
+            };
+            let next = self.recover(point, trace.replay(point));
+            next.after_power_loss(|_| ());
+            each(next);
         }
     }
 
@@ -736,6 +754,9 @@ fn replay_fault(
                     seen.kept += usize::from(next.last > last);
                     seen.lost += usize::from(next.last == last);
                 }
+                next.apply(Op::Commit(200, Durable)).unwrap();
+            });
+            run.after_discarded_cache(|mut next| {
                 next.apply(Op::Commit(200, Durable)).unwrap();
             });
             if unknown {
