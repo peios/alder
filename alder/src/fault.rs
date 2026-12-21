@@ -28,6 +28,11 @@
 //!
 //! * Reads see all earlier writes. Only a successful `sync` makes that file's earlier writes and
 //!   growth durable. It says nothing about the other file.
+//! * A successful `sync_contents` covers less. It makes durable only the sectors that lie inside
+//!   every length the file has had since its length was last durable. Growth and truncation stay
+//!   at risk, and so does anything written past them. This is the contract of
+//!   [`Device::sync_contents`], which is narrower than `fdatasync` on Linux, so that an overwrite
+//!   outside provisioned and synced space fails here first. A failed one counts as a failed `sync`.
 //! * A power loss keeps, for each 512-byte sector, any one of the contents it held since it was
 //!   last durable. Sectors are independent, which covers reordering within and between files. Torn
 //!   cases also splice two of those contents at an arbitrary byte.
@@ -311,6 +316,26 @@ impl FileState {
             .map(|(sector, _)| *sector)
     }
 
+    /// Makes durable only the sectors inside every length since the last durable one.
+    fn sync_contents(&mut self) {
+        let settled = self
+            .lengths
+            .iter()
+            .fold(self.durable_len, |settled, (_, len)| settled.min(*len));
+        let durable = &mut self.durable;
+        Arc::make_mut(&mut self.sectors).retain(|sector, unsynced| {
+            let covered = unsynced.dirty && (sector + 1) * SECTOR as u64 <= settled;
+            if covered {
+                let (_, bytes) = unsynced
+                    .versions
+                    .last()
+                    .expect("unsynced sector has a version");
+                durable.write(sector * SECTOR as u64, &bytes[..]);
+            }
+            !covered
+        });
+    }
+
     fn sync(&mut self, succeeded: bool) {
         let truncations = self.truncations(self.lengths.len());
         let sectors = Arc::make_mut(&mut self.sectors);
@@ -512,7 +537,18 @@ impl Image {
                 state.len_dirty = true;
             }
             Change::Truncate { file, len } => self.files[file_index(*file)].shorten(op, *len),
-            Change::Sync { file, succeeded } => self.files[file_index(*file)].sync(*succeeded),
+            Change::Sync {
+                file,
+                succeeded,
+                contents,
+            } => {
+                let state = &mut self.files[file_index(*file)];
+                if *contents && *succeeded {
+                    state.sync_contents();
+                } else {
+                    state.sync(*succeeded);
+                }
+            }
         }
     }
 
@@ -711,6 +747,8 @@ enum Change {
     Sync {
         file: FileId,
         succeeded: bool,
+        /// A contents-only barrier, which leaves changes of length at risk.
+        contents: bool,
     },
 }
 
@@ -1116,6 +1154,18 @@ impl FaultDevice {
     pub(crate) fn set_capacity(&self, bytes: u64) {
         self.state().capacity = bytes;
     }
+
+    /// Both barriers are a [`Call::Sync`], so a fault or a count covers either.
+    fn barrier(&self, file: FileId, contents: bool) -> Result<()> {
+        let mut state = self.state();
+        let fault = state.begin(Call::Sync, file);
+        state.record(Change::Sync {
+            file,
+            succeeded: fault.is_none(),
+            contents,
+        });
+        fault.map_or(Ok(()), |(error, _)| Err(error))
+    }
 }
 
 impl Device for FaultDevice {
@@ -1218,13 +1268,11 @@ impl Device for FaultDevice {
     }
 
     fn sync(&self, file: FileId) -> Result<()> {
-        let mut state = self.state();
-        let fault = state.begin(Call::Sync, file);
-        state.record(Change::Sync {
-            file,
-            succeeded: fault.is_none(),
-        });
-        fault.map_or(Ok(()), |(error, _)| Err(error))
+        self.barrier(file, false)
+    }
+
+    fn sync_contents(&self, file: FileId) -> Result<()> {
+        self.barrier(file, true)
     }
 }
 

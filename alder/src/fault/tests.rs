@@ -87,6 +87,62 @@ fn sync_covers_only_its_own_file() {
 }
 
 #[test]
+fn contents_sync_covers_overwrites_but_not_growth_or_what_lies_past_it() {
+    let device = provisioned(1024);
+    device.write(Data, 0, b"old").unwrap();
+    device.grow(Data, 2048).unwrap();
+    device.write(Data, 1024, b"new").unwrap();
+    device.sync_contents(Data).unwrap();
+
+    let survived = lost(&device);
+    assert_eq!(survived.len(Data), 1024);
+    assert_eq!(survived.read(Data, 0, 3), b"old");
+    assert!(device.image().has_unsynced(Data));
+    // The growth can still survive on its own, with or without the bytes written into it.
+    let kept = device.image().after_power_loss(Survivors::Everything);
+    assert_eq!(kept.read(Data, 1024, 3), b"new");
+
+    device.sync(Data).unwrap();
+    assert_eq!(lost(&device).read(Data, 1024, 3), b"new");
+    assert!(!device.image().has_unsynced(Data));
+}
+
+#[test]
+fn contents_sync_leaves_a_truncation_and_the_space_it_hid_at_risk() {
+    let device = provisioned(2048);
+    device.write(Data, 1024, b"hidden").unwrap();
+    device.sync(Data).unwrap();
+    device.recover_length(Data, 1024).unwrap();
+    device.grow(Data, 2048).unwrap();
+    device.write(Data, 512, b"below").unwrap();
+    device.write(Data, 1024, b"regrown").unwrap();
+    device.sync_contents(Data).unwrap();
+
+    let survived = lost(&device);
+    assert_eq!(survived.read(Data, 512, 5), b"below");
+    assert_eq!(survived.len(Data), 2048);
+    assert_eq!(survived.read(Data, 1024, 6), b"hidden");
+}
+
+#[test]
+fn a_failed_contents_sync_leaves_its_writes_uncertain_like_a_failed_sync() {
+    let device = provisioned(1024);
+    device.write(Data, 0, b"lost").unwrap();
+    device.inject(Fault::on(Call::Sync));
+    device.sync_contents(Data).unwrap_err();
+    device.sync_contents(Data).unwrap();
+    device.sync(Data).unwrap();
+    assert_eq!(lost(&device).read(Data, 0, 4), [0; 4]);
+    assert_eq!(
+        device
+            .image()
+            .after_power_loss(Survivors::Everything)
+            .read(Data, 0, 4),
+        b"lost"
+    );
+}
+
+#[test]
 fn unsynced_writes_can_reach_storage_in_any_combination() {
     let device = provisioned(4096);
     for (file, offset) in [(Data, 0), (Log, 0), (Data, 2048)] {
