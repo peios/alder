@@ -347,3 +347,36 @@ fn returning_miss_can_displace_hot_entries_without_bypassing_validation() {
     assert!(!admitted.resident.load(Relaxed));
     assert_eq!(pager.stats().0, 0);
 }
+
+/// On Linux a new reader of a lock waits behind a queued writer. A drain
+/// queues as a writer behind any read still in flight. A reader that
+/// brought a stale root to the same stripe then waited for a read it had
+/// no part in, although it could never use the pin.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_stale_root_does_not_wait_behind_a_drain() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let epoch = epoch::Epoch::default();
+    let stripe = RwLock::new(());
+    let root = epoch.current();
+    let in_flight = epoch.pin(&stripe, root).unwrap();
+    thread::scope(|s| {
+        let drain = s.spawn(|| epoch.drain(std::iter::once(&stripe), true));
+        while epoch.current() == root {
+            thread::yield_now();
+        }
+        // Let the drain reach the stripe. The result is the same if it
+        // has not: only a missing early check can then pass by luck.
+        thread::sleep(Duration::from_millis(50));
+        let (answer, answered) = channel();
+        let (epoch, stripe) = (&epoch, &stripe);
+        s.spawn(move || answer.send(epoch.pin(stripe, root).is_none()));
+        let refused = answered.recv_timeout(Duration::from_secs(5));
+        drop(in_flight);
+        assert_eq!(refused, Ok(true), "the reader waited for the drain");
+        assert!(drain.join().unwrap());
+        assert!(epoch.pin(stripe, epoch.current()).is_some());
+    });
+}

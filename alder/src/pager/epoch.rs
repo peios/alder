@@ -16,11 +16,18 @@ impl Epoch {
         stripe: &'a RwLock<()>,
         epoch: u64,
     ) -> Option<RwLockReadGuard<'a, ()>> {
+        // A root that is already stale needs no pin. Refuse it without
+        // touching the stripe: a drain may be queued there behind a slow
+        // read, and new readers of that lock wait behind a queued writer.
+        // Passing this check proves nothing. The one below decides.
+        if epoch == u64::MAX || self.current() != epoch {
+            return None;
+        }
         // Either the drain waits for this pin, or the exclusive unlock
         // has made its earlier invalidation visible on this stripe.
         // Always take the pin *before* checking. Never wrap to an old ID.
         let guard = stripe.read().unwrap();
-        (epoch != u64::MAX && self.current() == epoch).then_some(guard)
+        (self.current() == epoch).then_some(guard)
     }
 
     pub(super) fn drain<'a>(

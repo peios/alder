@@ -58,3 +58,24 @@ fn maintenance_retries_instead_of_reusing_a_pinned_page() {
 fn stale_check_is_detected() {
     race(true, true);
 }
+
+/// A reader whose root is already stale must not queue on the stripe. A
+/// drain can hold or await it for as long as another reader's I/O takes.
+/// Here the stripe stays locked until the reader has returned, so a
+/// reader that touched it would deadlock the model.
+#[test]
+fn a_stale_root_is_refused_without_touching_its_stripe() {
+    loom::model(|| {
+        let m = Arc::new(Model::default());
+        let root = m.epoch.current();
+        // Invalidate the root as a drain does, before it reaches a stripe.
+        assert!(m.epoch.drain(std::iter::empty(), true));
+        let held = m.stripes[1].write().unwrap();
+        let other = m.clone();
+        let reader = thread::spawn(move || other.epoch.pin(&other.stripes[1], root).is_none());
+        assert!(reader.join().unwrap());
+        drop(held);
+        // The current root still pins once the stripe is free.
+        assert!(m.epoch.pin(&m.stripes[1], m.epoch.current()).is_some());
+    });
+}
