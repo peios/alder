@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Summarise the records that `tools/probe/run` collected.
+
+For each workload and build this prints pooled percentiles over every checkpoint and request
+in the timed windows of all its runs. Percentiles are nearest-rank. A column is left empty
+when the sample is too small to support it: p99 needs 100 values and p99.9 needs 1,000.
+With `--compare A B` it also pairs the runs of two builds round by round.
+"""
+
+import argparse
+import bisect
+import csv
+from dataclasses import dataclass, field
+import math
+from pathlib import Path
+import statistics
+import sys
+
+
+SEAL = ("reset", "pages", "emit", "write", "write_calls", "release", "log", "data",
+        "anchor0", "anchor1", "log_cache", "map", "seal_total")
+# Printed phases of the hold, in order. `build` is `emit` less the time in write calls.
+PHASES = (
+    ("hold", "Whole writer hold"),
+    ("emit", "Build, hash and write pages"),
+    ("build", "of which outside write calls"),
+    ("write", "of which in write calls"),
+    ("log", "Confirm the weak log tail"),
+    ("data", "Data barrier"),
+    ("anchor0", "First anchor and barrier"),
+    ("anchor1", "Second anchor and barrier"),
+    ("log_cache", "Release log cache"),
+    ("map", "Write the allocation map"),
+    ("drop", "Drop the old tree and history"),
+    ("drain", "Wait for readers of the old bank"),
+    ("other", "Everything else"),
+)
+
+
+@dataclass
+class Run:
+    """The records of one timed window."""
+
+    name: str
+    rate: int
+    start: int = 0
+    end: int = 0
+    checkpoints: list[dict] = field(default_factory=list)
+    rotations: list[int] = field(default_factory=list)
+    appends: list[int] = field(default_factory=list)
+    weak_appends: list[int] = field(default_factory=list)
+    writes: list[tuple[int, int, int]] = field(default_factory=list)
+    slow_reads: list[tuple[int, int, int]] = field(default_factory=list)
+    reads: dict[str, dict[int, int]] = field(default_factory=lambda: {"e": {}, "s": {}})
+
+    def crossing(self) -> list[bool]:
+        """Whether each write was outstanding during any part of a checkpoint hold."""
+        holds = sorted((c["began"], c["began"] + c["hold"]) for c in self.checkpoints)
+        starts = [h[0] for h in holds]
+        out = []
+        for index, _wait, elapsed in self.writes:
+            due = self.start + (index * 1_000_000_000 // self.rate if self.rate else 0)
+            if not self.rate:
+                out.append(False)
+                continue
+            at = bisect.bisect_right(starts, due + elapsed) - 1
+            out.append(at >= 0 and holds[at][1] > due)
+        return out
+
+
+def load(path: Path, name: str, rate: int) -> Run:
+    run = Run(name, rate)
+    pending: dict = {}
+    for line in path.read_text().splitlines():
+        kind, *f = line.split(",")
+        if kind == "window":
+            run.start = int(f[0])
+        elif kind == "end":
+            run.end = int(f[0])
+        elif kind in ("w", "r"):
+            (run.writes if kind == "w" else run.slow_reads).append(tuple(map(int, f)))
+        elif kind == "rh":
+            run.reads[f[0]][int(f[1])] = int(f[2])
+        elif run.end:
+            continue  # The final drain follows the timed window.
+        elif kind == "helper":
+            pending["helper"] = 1
+        elif kind == "seal":
+            pending.update(zip(SEAL, (f[1] == "true", *map(int, f[2:]))))
+        elif kind == "switch":
+            pending.update(switch=int(f[1]), drop=int(f[2]), drain=int(f[3]))
+        elif kind == "cp":
+            row = {"run": name, "began": int(f[0]), "hold": int(f[2]), "cause": f[3],
+                   "helper": 0, **pending}
+            pending = {}
+            if "pages" in row:  # Otherwise nothing was pending and nothing was sealed.
+                row["build"] = row["emit"] - row["write"]
+                named = sum(row[k] for k in ("emit", "log", "data", "anchor0", "anchor1",
+                                             "log_cache", "map", "drop", "drain"))
+                row["other"] = row["hold"] - named
+                run.checkpoints.append(row)
+        elif kind == "pressure" and run.checkpoints:
+            run.checkpoints[-1].update(discarded=int(f[1]), retry=int(f[3]), reason=f[5])
+        elif kind == "rotate":
+            run.rotations.append(int(f[1]))
+        elif kind == "append":
+            (run.appends if f[2] == "true" else run.weak_appends).append(int(f[1]))
+    if not run.start or not run.end:
+        raise SystemExit(f"{path}: no timed window")
+    return run
+
+
+def rank(values: list[float], q: float, need: int = 1) -> float | None:
+    """Nearest-rank percentile, or nothing when the sample cannot support it."""
+    if len(values) < need:
+        return None
+    ordered = sorted(values)
+    return ordered[max(math.ceil(len(ordered) * q) - 1, 0)]
+
+
+def histogram_rank(counts: dict[int, int], q: float, need: int) -> float | None:
+    """Upper edge of the bucket holding a percentile. Buckets are 1/16 of a doubling wide."""
+    total = sum(counts.values())
+    if total < need:
+        return None
+    target, seen = math.ceil(total * q), 0
+    for bucket in sorted(counts):
+        seen += counts[bucket]
+        if seen >= target:
+            high, part = divmod(bucket, 16)
+            return (16 + part + 1) << (high - 4)
+    return None
+
+
+def cell(value: float | None, scale: float, digits: int = 2) -> str:
+    return "" if value is None else f"{value / scale:.{digits}f}"
+
+
+def spread(values: list[float], scale: float, digits: int = 2) -> list[str]:
+    return [cell(rank(values, 0.5), scale, digits), cell(rank(values, 0.95, 20), scale, digits),
+            cell(rank(values, 0.99, 100), scale, digits),
+            cell(rank(values, 0.999, 1000), scale, digits),
+            cell(rank(values, 1.0), scale, digits)]
+
+
+def table(header: list[str], rows: list[list[str]]) -> None:
+    print("| " + " | ".join(header) + " |")
+    print("|" + "|".join("---" if i == 0 else "---:" for i in range(len(header))) + "|")
+    for row in rows:
+        print("| " + " | ".join(row) + " |")
+    print()
+
+
+def describe(case: str, build: str, runs: list[Run], rows: list[dict]) -> None:
+    checkpoints = [c for run in runs for c in run.checkpoints]
+    print(f"## {case}, build {build}\n")
+    seconds = sum(run.end - run.start for run in runs) / 1e9
+    causes: dict[str, int] = {}
+    for c in checkpoints:
+        label = c["cause"] + (":" + c["reason"] if c.get("reason") else "")
+        causes[label] = causes.get(label, 0) + 1
+    print(f"- {len(runs)} runs, {seconds:.0f} s of timed windows, {len(checkpoints)} checkpoints "
+          f"({', '.join(f'{n} {k}' for k, n in sorted(causes.items())) or 'none'}).")
+    if not checkpoints:
+        print("- No checkpoint fell in a timed window, so nothing below describes one.\n")
+    else:
+        pages = [c["pages"] for c in checkpoints]
+        helped = sum(c["helper"] for c in checkpoints)
+        per_run = sorted(len(run.checkpoints) for run in runs)
+        print(f"- Dirty pages per checkpoint: median {rank(pages, 0.5)}, "
+              f"range {min(pages)} to {max(pages)}. The helper thread wrote {helped} of them. "
+              f"Checkpoints per run: {per_run[0]} to {per_run[-1]}.")
+        load_values = [float(r["load_before"]) for r in rows]
+        io_values = [float(r["io_some_pct"]) for r in rows]
+        print(f"- Host: load average {min(load_values)} to {max(load_values)} at the start of "
+              f"a run; some task stalled on I/O for {min(io_values)}% to {max(io_values)}% of "
+              f"a run.\n")
+        total = sum(c["hold"] for c in checkpoints)
+        body = []
+        for key, title in PHASES:
+            values = [c[key] for c in checkpoints]
+            share = "" if key in ("build", "write") else f"{100 * sum(values) / total:.0f}%"
+            body.append([title, *spread(values, 1e6), share])
+        table(["Phase, ms", "p50", "p95", "p99", "p99.9", "max", "Share of hold time"], body)
+        discarded = [c["discarded"] for c in checkpoints if "discarded" in c]
+        retried = [c["retry"] for c in checkpoints if "retry" in c]
+        extra = [["Attempt discarded before a pressure checkpoint", str(len(discarded)),
+                  *spread(discarded, 1e3, 1)],
+                 ["Attempt repeated after it", str(len(retried)), *spread(retried, 1e3, 1)]]
+    if not checkpoints:
+        extra = []
+    rotations = [ns for run in runs for ns in run.rotations]
+    appends = [ns for run in runs for ns in run.appends]
+    weak = [ns for run in runs for ns in run.weak_appends]
+    extra += [["Wait for readers at a bank rotation", str(len(rotations)),
+               *spread(rotations, 1e3, 1)],
+              ["Log write and barriers of a durable group", str(len(appends)),
+               *spread(appends, 1e3, 1)],
+              ["Log write of a weak group", str(len(weak)), *spread(weak, 1e3, 1)]]
+    table(["Other costs, µs", "n", "p50", "p95", "p99", "p99.9", "max"], extra)
+
+    writes = [w[2] for run in runs for w in run.writes]
+    crossing = [flag for run in runs for flag in run.crossing()]
+    hit = [w for w, flag in zip(writes, crossing) if flag]
+    clear = [w for w, flag in zip(writes, crossing) if not flag]
+    body = [["Writes, all", str(len(writes)), *spread(writes, 1e6),
+             str(sum(w > 10_000_000 for w in writes))],
+            ["Writes outstanding during a checkpoint", str(len(hit)), *spread(hit, 1e6),
+             str(sum(w > 10_000_000 for w in hit))],
+            ["Writes clear of every checkpoint", str(len(clear)), *spread(clear, 1e6),
+             str(sum(w > 10_000_000 for w in clear))]]
+    table(["Latency from planned arrival, ms", "n", "p50", "p95", "p99", "p99.9", "max",
+           "over 10 ms"], body)
+    whole: dict[int, int] = {}
+    service: dict[int, int] = {}
+    for run in runs:
+        for source, into in ((run.reads["e"], whole), (run.reads["s"], service)):
+            for bucket, count in source.items():
+                into[bucket] = into.get(bucket, 0) + count
+    slow = [r[2] for run in runs for r in run.slow_reads]
+    body = []
+    for title, counts in (("Reads, from planned arrival", whole), ("Reads, service only", service)):
+        body.append([title, str(sum(counts.values())),
+                     *(cell(histogram_rank(counts, q, need), 1e3, 0)
+                       for q, need in ((0.5, 1), (0.95, 20), (0.99, 100), (0.999, 1000))),
+                     cell(max(slow, default=None), 1e3, 0) if counts is whole else "",
+                     str(len(slow)) if counts is whole else ""])
+    table(["Latency, µs", "n", "p50", "p95", "p99", "p99.9", "max", "over 1 ms"], body)
+
+
+METRICS = (
+    ("median hold, ms", lambda run: rank([c["hold"] for c in run.checkpoints], 0.5), 1e6),
+    ("p95 hold, ms", lambda run: rank([c["hold"] for c in run.checkpoints], 0.95, 20), 1e6),
+    ("mean hold, ms", lambda run: (statistics.fmean(c["hold"] for c in run.checkpoints)
+                                   if run.checkpoints else None), 1e6),
+    ("checkpoints", lambda run: len(run.checkpoints), 1),
+    ("write p50, ms", lambda run: rank([w[2] for w in run.writes], 0.5), 1e6),
+    ("write p99, ms", lambda run: rank([w[2] for w in run.writes], 0.99, 100), 1e6),
+    ("write p99.9, ms", lambda run: rank([w[2] for w in run.writes], 0.999, 1000), 1e6),
+    ("write max, ms", lambda run: rank([w[2] for w in run.writes], 1.0), 1e6),
+    ("writes over 10 ms", lambda run: sum(w[2] > 10_000_000 for w in run.writes), 1),
+    ("read p99, µs", lambda run: histogram_rank(run.reads["e"], 0.99, 100), 1e3),
+    ("reads over 1 ms", lambda run: len(run.slow_reads), 1),
+)
+
+
+def compare(case: str, a: str, b: str, runs: dict, rows: dict) -> None:
+    """Pair runs of two builds by round. A ratio below one means `b` is lower."""
+    print(f"## {case}: {b} against {a}, paired by round\n")
+    rounds = sorted(set(runs[case, a]) & set(runs[case, b]))
+    body = []
+    for title, metric, scale in METRICS:
+        pairs = [(metric(runs[case, a][r]), metric(runs[case, b][r])) for r in rounds]
+        pairs = [(x, y) for x, y in pairs if x is not None and y is not None]
+        if not pairs:
+            continue
+        ratios = [y / x for x, y in pairs if x]
+        body.append([
+            title, str(len(pairs)),
+            cell(statistics.median(x for x, _ in pairs), scale),
+            cell(statistics.median(y for _, y in pairs), scale),
+            f"{statistics.median(ratios):.3f}" if ratios else "",
+            f"{min(ratios):.3f} to {max(ratios):.3f}" if ratios else "",
+            f"{sum(y < x for x, y in pairs)} of {len(pairs)}",
+        ])
+    table(["Per-run value", "pairs", f"median, {a}", f"median, {b}", "median ratio",
+           "ratio range", f"{b} lower"], body)
+    written = {}
+    for build in (a, b):
+        cells = [rows[case, build][r] for r in rounds]
+        written[build] = statistics.median(
+            int(c["write_bytes"]) for c in cells) if "write_bytes" in cells[0] else None
+    if all(written.values()):
+        print(f"- Median bytes written per run: {written[a] / 1e6:.1f} MB for {a}, "
+              f"{written[b] / 1e6:.1f} MB for {b}.\n")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("directory", type=Path, help="output directory of tools/probe/run")
+    parser.add_argument("--compare", nargs=2, metavar=("A", "B"), help="pair two builds")
+    parser.add_argument("--csv", type=Path, help="also write one row per checkpoint here")
+    args = parser.parse_args()
+    manifest = list(csv.DictReader((args.directory / "runs.csv").open()))
+    runs: dict[tuple[str, str], dict[int, Run]] = {}
+    rows: dict[tuple[str, str], dict[int, dict]] = {}
+    for row in manifest:
+        key = (row["case"], row["build"])
+        run = load(args.directory / (row["run"] + ".log"), row["run"], int(row["rate"]))
+        runs.setdefault(key, {})[int(row["round"])] = run
+        rows.setdefault(key, {})[int(row["round"])] = row
+    for (case, build), group in runs.items():
+        describe(case, build, list(group.values()), list(rows[case, build].values()))
+    if args.compare:
+        for case in dict.fromkeys(case for case, _ in runs):
+            compare(case, *args.compare, runs, rows)
+    if args.csv:
+        every = [c for group in runs.values() for run in group.values() for c in run.checkpoints]
+        names = list(dict.fromkeys(k for c in every for k in c))
+        with args.csv.open("w", newline="") as out:
+            writer = csv.DictWriter(out, fieldnames=names)
+            writer.writeheader()
+            writer.writerows(every)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

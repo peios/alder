@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Build the benchmark programs with checkpoint timing records added.
+
+The engine source carries no timers. This command copies the working tree to a private
+directory, adds a `probe` module and the calls that use it, and builds the benchmark programs
+there in release mode. With `ALDER_PROBE_OUT` set, `alder-bench` then writes one record per
+line to that file. `tools/probe/report` reads the records. The working tree is never changed.
+
+Give `--rev` to build another commit. That commit must contain this tool, because the
+changes have to match the source they apply to.
+"""
+
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[2]
+ENGINE = "alder/src/engine.rs"
+STORAGE = "alder/src/storage.rs"
+ARENA = "alder/src/storage/arena.rs"
+LOG = "alder/src/storage/log.rs"
+COMMIT = "alder/src/commit.rs"
+DEVICE = "alder/src/device.rs"
+LIB = "alder/src/lib.rs"
+WORKLOAD = "bench/src/workload.rs"
+MAIN = "bench/src/main.rs"
+
+NOW = "crate::probe::now()"
+
+# Each entry is a file, the text to find exactly once, and its replacement.
+EDITS: list[tuple[str, str, str]] = [
+    (LIB,
+     "pub const MAX_VALUE_SIZE: usize = format::MAX_VALUE;\n",
+     "pub const MAX_VALUE_SIZE: usize = format::MAX_VALUE;\n"
+     "#[doc(hidden)]\n#[allow(missing_docs, unreachable_pub)]\npub mod probe;\n"),
+    # Time in write calls to the data file, on the publisher or the helper thread.
+    (DEVICE,
+     "        self.check_range(handle, offset, buf.len(), io::ErrorKind::InvalidInput)?;\n"
+     "        sys::write_all_at(&handle.file, buf, offset).inspect_err(|_| self.poison())\n",
+     "        self.check_range(handle, offset, buf.len(), io::ErrorKind::InvalidInput)?;\n"
+     f"        let probe_began = {NOW};\n"
+     "        let result =\n"
+     "            sys::write_all_at(&handle.file, buf, offset).inspect_err(|_| self.poison());\n"
+     "        if file == FileId::Data {\n"
+     "            crate::probe::wrote(probe_began);\n"
+     "        }\n"
+     "        result\n"),
+    # The checkpoint itself: page construction and writes, then each barrier.
+    (STORAGE,
+     "        let mut batch = self.prewrite.take();\n        self.groups = 0;\n",
+     f"        let probe_began = {NOW};\n"
+     "        let probe_pages = tree.dirty_count();\n"
+     "        let probe_before = crate::probe::writes();\n"
+     "        let mut batch = self.prewrite.take();\n        self.groups = 0;\n"),
+    (STORAGE,
+     "        let root = self.arena.seal(d, self.log.slots(), tree, mode)?;\n",
+     "        let root = self.arena.seal(d, self.log.slots(), tree, mode)?;\n"
+     f"        let probe_emitted = {NOW};\n"
+     "        let probe_after = crate::probe::writes();\n"),
+    (STORAGE,
+     "        self.log.flush(d)?;\n"
+     "        // All pages fit in the reservation already synced at growth or open.\n"
+     "        // Even conversion of unwritten extents must be durable before the\n"
+     "        // first anchor, and each anchor needs its own barrier before reuse.\n"
+     "        d.sync_contents(FileId::Data)?;\n"
+     "        let header = next.bytes();\n"
+     "        for offset in [0, BLOCK] {\n"
+     "            d.write(FileId::Data, offset, &header)?;\n"
+     "            d.sync_contents(FileId::Data)?;\n"
+     "        }\n"
+     "        if reset {\n"
+     "            d.release_log_cache();\n"
+     "            arena::index::Index::write(index, d)?;\n"
+     "        }\n",
+     f"        let probe_released = {NOW};\n"
+     "        self.log.flush(d)?;\n"
+     f"        let probe_logged = {NOW};\n"
+     "        d.sync_contents(FileId::Data)?;\n"
+     f"        let probe_synced = {NOW};\n"
+     "        let header = next.bytes();\n"
+     "        let mut probe_anchor = [0; 2];\n"
+     "        for (i, offset) in [0, BLOCK].into_iter().enumerate() {\n"
+     "            d.write(FileId::Data, offset, &header)?;\n"
+     "            d.sync_contents(FileId::Data)?;\n"
+     f"            probe_anchor[i] = {NOW};\n"
+     "        }\n"
+     "        let mut probe_cache = probe_anchor[1];\n"
+     "        if reset {\n"
+     "            d.release_log_cache();\n"
+     f"            probe_cache = {NOW};\n"
+     "            arena::index::Index::write(index, d)?;\n"
+     "        }\n"
+     f"        let probe_end = {NOW};\n"
+     "        crate::probe::record(format_args!(\n"
+     "            \"seal,{probe_began},{reset},{probe_pages},{},{},{},{},{},{},{},{},{},{},{}\",\n"
+     "            probe_emitted - probe_began,\n"
+     "            probe_after.0 - probe_before.0,\n"
+     "            probe_after.1 - probe_before.1,\n"
+     "            probe_released - probe_emitted,\n"
+     "            probe_logged - probe_released,\n"
+     "            probe_synced - probe_logged,\n"
+     "            probe_anchor[0] - probe_synced,\n"
+     "            probe_anchor[1] - probe_anchor[0],\n"
+     "            probe_cache - probe_anchor[1],\n"
+     "            probe_end - probe_cache,\n"
+     "            probe_end - probe_began,\n"
+     "        ));\n"),
+    (ARENA,
+     "                pipeline::run(device, coalesce(pages), emit)?\n",
+     "                crate::probe::record(format_args!(\"helper,{pages}\"));\n"
+     "                pipeline::run(device, coalesce(pages), emit)?\n"),
+    # The log barriers of each commit group.
+    (STORAGE,
+     "        if let Err(e) = storage\n"
+     "            .log\n"
+     "            .append(storage.device.as_ref(), last, changes, durable, encoded)\n"
+     "        {\n"
+     "            storage.stopped = true;\n"
+     "            return Err(e);\n"
+     "        }\n",
+     f"        let probe_began = {NOW};\n"
+     "        if let Err(e) = storage\n"
+     "            .log\n"
+     "            .append(storage.device.as_ref(), last, changes, durable, encoded)\n"
+     "        {\n"
+     "            storage.stopped = true;\n"
+     "            return Err(e);\n"
+     "        }\n"
+     "        crate::probe::record(format_args!(\n"
+     "            \"append,{probe_began},{},{durable}\",\n"
+     f"            {NOW} - probe_began\n"
+     "        ));\n"),
+    (LOG,
+     "        let slot = 1 - self.slot;\n        match update {\n",
+     "        let slot = 1 - self.slot;\n"
+     f"        let probe_began = {NOW};\n"
+     "        let probe_kind = match &update {\n"
+     "            Update::Reservation => \"reservation\",\n"
+     "            Update::Contents(Some(_)) => \"copy\",\n"
+     "            Update::Contents(None) => \"witness\",\n"
+     "        };\n"
+     "        match update {\n"),
+    (LOG,
+     "        self.slot = 1 - self.slot;\n        self.proof = next;\n",
+     "        self.slot = 1 - self.slot;\n"
+     "        crate::probe::record(format_args!(\n"
+     "            \"confirm,{probe_began},{},{probe_kind}\",\n"
+     f"            {NOW} - probe_began\n"
+     "        ));\n"
+     "        self.proof = next;\n"),
+    # The whole writer hold of a checkpoint and what follows the seal.
+    (ENGINE,
+     "        let next = storage\n"
+     "            .checkpoint(&self.pager)\n"
+     "            .inspect_err(|_| self.stop())?;\n"
+     "        self.publish_checkpoint(storage, next);\n",
+     "        let probe_cause = crate::probe::claim();\n"
+     f"        let probe_began = {NOW};\n"
+     "        let next = storage\n"
+     "            .checkpoint(&self.pager)\n"
+     "            .inspect_err(|_| self.stop())?;\n"
+     f"        let probe_sealed = {NOW};\n"
+     "        self.publish_checkpoint(storage, next);\n"
+     "        crate::probe::record(format_args!(\n"
+     "            \"cp,{probe_began},{},{},{probe_cause}\",\n"
+     "            probe_sealed - probe_began,\n"
+     f"            {NOW} - probe_began\n"
+     "        ));\n"),
+    (ENGINE,
+     "    fn publish_checkpoint(&self, storage: &Storage, next: Tree) {\n",
+     "    fn publish_checkpoint(&self, storage: &Storage, next: Tree) {\n"
+     f"        let probe_began = {NOW};\n"),
+    (ENGINE,
+     "        drop(view);\n        drop((old, history));\n        self.pager.drain(prior);\n",
+     "        drop(view);\n"
+     f"        let probe_switched = {NOW};\n"
+     "        drop((old, history));\n"
+     f"        let probe_dropped = {NOW};\n"
+     "        self.pager.drain(prior);\n"
+     "        crate::probe::record(format_args!(\n"
+     "            \"switch,{probe_began},{},{},{}\",\n"
+     "            probe_switched - probe_began,\n"
+     "            probe_dropped - probe_switched,\n"
+     f"            {NOW} - probe_dropped\n"
+     "        ));\n"),
+    # What a commit pays when its group meets a full budget, and each bank rotation.
+    (COMMIT,
+     "        let mut result = self.publish(jobs, disk, buffers, waiting, try_batch);\n",
+     f"        let probe_began = {NOW};\n"
+     "        let mut result = self.publish(jobs, disk, buffers, waiting, try_batch);\n"
+     f"        let probe_failed = {NOW};\n"
+     "        let probe_reason = match &result {\n"
+     "            Err(Error::Pressure(reason)) => format!(\"{reason:?}\"),\n"
+     "            _ => String::new(),\n"
+     "        };\n"),
+    (COMMIT,
+     "            result = self\n"
+     "                .checkpoint(storage)\n"
+     "                .and_then(|_| self.publish(jobs, disk, buffers, waiting, try_batch));\n",
+     "            crate::probe::cause(\"pressure\");\n"
+     "            result = self.checkpoint(storage).and_then(|_| {\n"
+     f"                let probe_resumed = {NOW};\n"
+     "                let result = self.publish(jobs, disk, buffers, waiting, try_batch);\n"
+     "                crate::probe::record(format_args!(\n"
+     "                    \"pressure,{probe_began},{},{},{},{},{}\",\n"
+     "                    probe_failed - probe_began,\n"
+     "                    probe_resumed - probe_failed,\n"
+     f"                    {NOW} - probe_resumed,\n"
+     "                    jobs.len(),\n"
+     "                    probe_reason.split([' ', '{']).next().unwrap_or_default(),\n"
+     "                ));\n"
+     "                result\n"
+     "            });\n"),
+    (COMMIT,
+     "                drop(view);\n"
+     "                drop(group);\n"
+     "                self.checkpoint(storage)?;\n",
+     "                drop(view);\n"
+     "                drop(group);\n"
+     "                crate::probe::cause(\"recycle\");\n"
+     "                self.checkpoint(storage)?;\n"),
+    (COMMIT,
+     "        if let Some(bank) = prior {\n            self.pager.drain(bank);\n        }\n",
+     "        if let Some(bank) = prior {\n"
+     f"            let probe_began = {NOW};\n"
+     "            self.pager.drain(bank);\n"
+     "            crate::probe::record(format_args!(\n"
+     "                \"rotate,{probe_began},{}\",\n"
+     f"                {NOW} - probe_began\n"
+     "            ));\n"
+     "        }\n"),
+    # The benchmark marks the timed window and reports every request in it.
+    (WORKLOAD,
+     "        let before = Counters::now(db, path);\n"
+     "        let start = Instant::now();\n"
+     "        for client in clients {\n",
+     "        let before = Counters::now(db, path);\n"
+     "        drop(alder::probe::take());\n"
+     "        let start = Instant::now();\n"
+     "        alder::probe::record(format_args!(\"window,{}\", alder::probe::now()));\n"
+     "        for client in clients {\n"),
+    (WORKLOAD,
+     "        let all: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();\n"
+     "        (all, start.elapsed(), before)\n",
+     "        let all: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();\n"
+     "        alder::probe::record(format_args!(\"end,{}\", alder::probe::now()));\n"
+     "        (all, start.elapsed(), before)\n"),
+    (WORKLOAD,
+     "    let finished = Counters::now(db, path);\n"
+     "    Measurements::new(timing, duration, draining, before, foreground, finished)\n",
+     "    let finished = Counters::now(db, path);\n"
+     "    probe_requests(cfg, &timing);\n"
+     "    Measurements::new(timing, duration, draining, before, foreground, finished)\n"),
+    (WORKLOAD,
+     "pub fn verify(db: &impl Engine, cfg: &Config, m: &Measurements) {\n",
+     "/// One line per write, and per read slower than 1 ms: its index, how late it started and\n"
+     "/// its whole latency from the planned arrival. All reads also go into two histograms\n"
+     "/// with sixteen buckets per doubling, by whole latency (`e`) and by service time (`s`).\n"
+     "fn probe_requests(cfg: &Config, timing: &[Timing]) {\n"
+     "    let bucket = |ns: u64| {\n"
+     "        let high = 63 - ns.max(16).leading_zeros() as u64;\n"
+     "        high * 16 + ((ns.max(16) >> (high - 4)) & 15)\n"
+     "    };\n"
+     "    let mut whole = std::collections::BTreeMap::new();\n"
+     "    let mut service = std::collections::BTreeMap::new();\n"
+     "    for (worker, t) in timing.iter().enumerate() {\n"
+     "        let (mut reads, mut writes) = (t.read.iter(), t.write.iter());\n"
+     "        let mut waits = t.wait.iter();\n"
+     "        for i in (worker..cfg.ops).step_by(cfg.clients) {\n"
+     "            let wait = waits.next().copied().unwrap_or(0);\n"
+     "            if Op::new(i + cfg.warmup, cfg).write {\n"
+     "                let elapsed = *writes.next().unwrap();\n"
+     "                alder::probe::record(format_args!(\"w,{i},{wait},{elapsed}\"));\n"
+     "            } else {\n"
+     "                let elapsed = *reads.next().unwrap();\n"
+     "                if elapsed > 1_000_000 {\n"
+     "                    alder::probe::record(format_args!(\"r,{i},{wait},{elapsed}\"));\n"
+     "                }\n"
+     "                *whole.entry(bucket(elapsed)).or_insert(0u64) += 1;\n"
+     "                *service.entry(bucket(elapsed.saturating_sub(wait))).or_insert(0u64) += 1;\n"
+     "            }\n"
+     "        }\n"
+     "        assert!(reads.next().is_none() && writes.next().is_none());\n"
+     "    }\n"
+     "    for (name, counts) in [(\"e\", whole), (\"s\", service)] {\n"
+     "        for (bucket, count) in counts {\n"
+     "            alder::probe::record(format_args!(\"rh,{name},{bucket},{count}\"));\n"
+     "        }\n"
+     "    }\n"
+     "}\n\n"
+     "pub fn verify(db: &impl Engine, cfg: &Config, m: &Measurements) {\n"),
+    (MAIN,
+     "    let mut result = run(&db, &config, &path);\n",
+     "    let mut result = run(&db, &config, &path);\n"
+     "    if let Some(out) = std::env::var_os(\"ALDER_PROBE_OUT\") {\n"
+     "        std::fs::write(out, alder::probe::take()).unwrap();\n"
+     "    }\n"),
+]
+
+
+def copy_tree(tree: Path) -> None:
+    """Mirror the tracked and untracked source files, leaving unchanged files alone."""
+    listed = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT)
+    wanted = {name for name in listed.decode().split("\0") if name}
+    for name in sorted(wanted):
+        source, dest = ROOT / name, tree / name
+        if not source.is_file():
+            continue
+        if not dest.exists() or source.read_bytes() != dest.read_bytes():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, dest)
+    for dest in tree.rglob("*"):
+        if dest.is_file() and str(dest.relative_to(tree)) not in wanted:
+            dest.unlink()
+
+
+def apply(tree: Path) -> None:
+    """Add the probe module and every call. Stops if any expected text has changed."""
+    shutil.copyfile(Path(__file__).with_name("probe.rs"), tree / "alder/src/probe.rs")
+    for path, old, new in EDITS:
+        text = (tree / path).read_text()
+        if text.count(old) != 1:
+            raise SystemExit(f"{path}: expected text occurs {text.count(old)} times; "
+                             f"update tools/probe/build\n{old}")
+        (tree / path).write_text(text.replace(old, new))
+
+
+def export(rev: str, work: Path) -> int:
+    """Build another commit with its own copy of this tool."""
+    source = work / "source"
+    if source.exists():
+        shutil.rmtree(source)
+    source.mkdir(parents=True)
+    archive = subprocess.run(["git", "archive", rev], cwd=ROOT, check=True, capture_output=True)
+    subprocess.run(["tar", "-x", "-C", str(source)], input=archive.stdout, check=True)
+    # `git ls-files` in the copy must describe the copy.
+    subprocess.run(["git", "init", "-q"], cwd=source, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=source, check=True)
+    tool = source / "tools/probe/build"
+    if not tool.exists():
+        raise SystemExit(f"{rev} does not contain tools/probe/build")
+    return subprocess.run([sys.executable, str(tool), "--out", str(work / "bin")]).returncode
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--out", type=Path, help="directory for the built programs")
+    parser.add_argument("--rev", help="build this commit in place of the working tree")
+    parser.add_argument("--name", help="name of the build under target/probe; default: tree")
+    args = parser.parse_args()
+    work = ROOT / "target" / "probe" / (args.name or args.rev or "tree")
+    if args.rev:
+        return export(subprocess.check_output(
+            ["git", "rev-parse", "--verify", f"{args.rev}^{{commit}}"], cwd=ROOT, text=True
+        ).strip(), work)
+
+    tree = work / "tree"
+    tree.mkdir(parents=True, exist_ok=True)
+    copy_tree(tree)
+    apply(tree)
+    built = subprocess.run(
+        ["cargo", "build", "--release", "--locked", "--manifest-path", "bench/Cargo.toml",
+         "--target-dir", str(work / "build"), "--bins"], cwd=tree)
+    if built.returncode != 0:
+        return built.returncode
+    out = args.out or work / "bin"
+    out.mkdir(parents=True, exist_ok=True)
+    for name in ("alder-bench", "balance", "catchup", "checkpoint", "footprint", "records"):
+        shutil.copy2(work / "build/release" / name, out / name)
+    print(f"built {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

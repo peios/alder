@@ -143,6 +143,7 @@ bench/target/release/catchup rows=32768 versions=3 batch=128 value=512 \
 bench/target/release/checkpoint rows=16384 cache=64 rounds=4
 bench/target/release/balance cache=4 dirty=4 share=true seed=47
 bench/target/release/footprint
+bench/target/release/barriers mode=overlap pages=3540 interval=1060 rate=1200
 ```
 
 - [Records](src/bin/records.rs) compares a typed collection with an
@@ -178,6 +179,14 @@ bench/target/release/footprint
   is the process high-water mark on Linux. Run each split in a fresh process.
 - [Footprint](src/bin/footprint.rs) reports managed charges and Linux
   process memory for idle databases, growth, and stalled snapshots.
+- [Barriers](src/bin/barriers.rs) uses no Alder code. It times a log write
+  and its barrier alone, taking turns with a checkpoint's data writes and
+  barriers, and beside them. `service_beside` covers the log barriers that
+  overlapped a checkpoint.
+
+To see where a checkpoint's writer hold goes, or to compare two commits, use
+the [timing probe](../tools/probe/README.md). It adds timers to a private
+copy of the source and builds these programs from it.
 
 Use the [endurance kit](../tools/endurance/README.md) for low-load
 correctness checks. Shared VM timing is unsuitable for comparing engines.

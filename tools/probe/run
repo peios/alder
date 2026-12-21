@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Run probed benchmark builds over a set of workloads, interleaved, and keep every record.
+
+Each round runs every combination of build and workload once, in a random order fixed by the
+seed. All builds use the same workload seed within a round, so their runs pair. For each run
+the command stores the benchmark's CSV row, the probe records, the command line and the load
+and pressure of the host around it. Use `tools/probe/report` on the output directory.
+
+    tools/probe/run OUT --build head=target/probe/tree/bin \\
+        --case d4="rows=65536 clients=8 read=pair writes=5 rate=24000 ops=360000 cache=4 dirty=4"
+
+Run nothing else on the host. Builds, tests and other benchmarks change the tails.
+"""
+
+import argparse
+import csv
+import io
+import os
+from pathlib import Path
+import random
+import subprocess
+import sys
+import time
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def pressure(resource: str) -> tuple[int, int]:
+    """Total microseconds in which some, and all, tasks stalled on a resource."""
+    totals = {}
+    for line in Path(f"/proc/pressure/{resource}").read_text().splitlines():
+        kind, *fields = line.split()
+        totals[kind] = int(dict(f.split("=") for f in fields)["total"])
+    return totals["some"], totals.get("full", 0)
+
+
+def pairs(values: list[str], what: str) -> dict[str, str]:
+    out = {}
+    for value in values:
+        name, _, rest = value.partition("=")
+        if not name or not rest or name in out:
+            raise SystemExit(f"--{what} needs unique NAME=VALUE entries, not {value!r}")
+        out[name] = rest
+    return out
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("out", type=Path, help="new directory for the records")
+    parser.add_argument("--build", action="append", default=[], metavar="NAME=DIR",
+                        help="a directory made by tools/probe/build; repeat to compare builds")
+    parser.add_argument("--case", action="append", default=[], metavar="NAME=OPTIONS",
+                        help="benchmark options for one workload; repeat for more")
+    parser.add_argument("--engine", default="alder", help="benchmark engine; default alder")
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=41001, help="workload seed of round one")
+    parser.add_argument("--memory-max", metavar="SIZE",
+                        help="run each benchmark in a systemd user scope with this memory limit "
+                             "and no swap, for example 256M")
+    parser.add_argument("--timeout", type=int, default=3600, help="seconds allowed per run")
+    args = parser.parse_args()
+    builds, cases = pairs(args.build, "build"), pairs(args.case, "case")
+    if not builds or not cases:
+        raise SystemExit("give at least one --build and one --case")
+    binaries = {name: (ROOT / path).resolve() / "alder-bench" for name, path in builds.items()}
+    for binary in binaries.values():
+        if not binary.is_file():
+            raise SystemExit(f"{binary} is missing; run tools/probe/build")
+    args.out.mkdir(parents=True)
+    out = args.out.resolve()
+    order = random.Random(args.seed)
+    manifest = (out / "runs.csv").open("w", newline="")
+    table = None
+
+    for round_ in range(args.rounds):
+        combos = [(case, build) for case in cases for build in builds]
+        order.shuffle(combos)
+        for case, build in combos:
+            name = f"{case}-{build}-{round_}"
+            command = [str(binaries[build]), args.engine, *cases[case].split(),
+                       f"seed={args.seed + round_}"]
+            if args.memory_max:
+                command = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                           "-p", f"MemoryMax={args.memory_max}", "-p", "MemorySwapMax=0",
+                           f"--setenv=ALDER_PROBE_OUT={out / (name + '.log')}", *command]
+            load = os.getloadavg()[0]
+            io_before, cpu_before = pressure("io"), pressure("cpu")
+            began = time.time()
+            # The benchmark keeps its databases under ./target of the working directory.
+            result = subprocess.run(
+                command, cwd=ROOT, capture_output=True, text=True, timeout=args.timeout,
+                env={**os.environ, "ALDER_PROBE_OUT": str(out / (name + ".log"))})
+            wall = time.time() - began
+            io_after, cpu_after = pressure("io"), pressure("cpu")
+            if result.returncode != 0:
+                print(result.stderr[-4000:], file=sys.stderr)
+                raise SystemExit(f"{name}: the benchmark failed with {result.returncode}")
+            rows = list(csv.DictReader(io.StringIO(result.stdout)))
+            if len(rows) != 1:
+                raise SystemExit(f"{name}: expected one CSV row")
+            row = {
+                "run": name, "case": case, "build": build, "round": round_,
+                "memory_max": args.memory_max or "", "wall_s": round(wall, 2),
+                "load_before": round(load, 2),
+                # Percentage of the run's wall time with at least one stalled task.
+                "io_some_pct": round((io_after[0] - io_before[0]) / wall / 1e4, 2),
+                "io_full_pct": round((io_after[1] - io_before[1]) / wall / 1e4, 2),
+                "cpu_some_pct": round((cpu_after[0] - cpu_before[0]) / wall / 1e4, 2),
+                "command": " ".join(command[-(len(cases[case].split()) + 3):]),
+                **rows[0],
+            }
+            if table is None:
+                table = csv.DictWriter(manifest, fieldnames=list(row))
+                table.writeheader()
+            table.writerow(row)
+            manifest.flush()
+            print(f"{name}: {wall:.0f} s, load {load:.1f}, io stall {row['io_some_pct']}%",
+                  flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
