@@ -108,20 +108,36 @@ fn contents_sync_covers_overwrites_but_not_growth_or_what_lies_past_it() {
 }
 
 #[test]
-fn contents_sync_leaves_a_truncation_and_the_space_it_hid_at_risk() {
+fn contents_sync_covers_nothing_until_a_sync_confirms_a_restored_reservation() {
     let device = provisioned(2048);
     device.write(Data, 1024, b"hidden").unwrap();
     device.sync(Data).unwrap();
+    // Even without a truncation the reservation may have been restored.
+    device.recover_length(Log, 2048).unwrap();
+    device.write(Log, 0, b"log").unwrap();
+    device.sync_contents(Log).unwrap();
+    assert_eq!(lost(&device).read(Log, 0, 3), [0; 3]);
+
     device.recover_length(Data, 1024).unwrap();
     device.grow(Data, 2048).unwrap();
     device.write(Data, 512, b"below").unwrap();
     device.write(Data, 1024, b"regrown").unwrap();
     device.sync_contents(Data).unwrap();
-
     let survived = lost(&device);
-    assert_eq!(survived.read(Data, 512, 5), b"below");
+    assert_eq!(survived.read(Data, 512, 5), [0; 5]);
     assert_eq!(survived.len(Data), 2048);
     assert_eq!(survived.read(Data, 1024, 6), b"hidden");
+
+    for file in [Data, Log] {
+        device.sync(file).unwrap();
+    }
+    device.write(Data, 512, b"after").unwrap();
+    device.write(Log, 0, b"new").unwrap();
+    device.sync_contents(Data).unwrap();
+    device.sync_contents(Log).unwrap();
+    assert_eq!(lost(&device).read(Data, 512, 5), b"after");
+    assert_eq!(lost(&device).read(Data, 1024, 7), b"regrown");
+    assert_eq!(lost(&device).read(Log, 0, 3), b"new");
 }
 
 #[test]
@@ -383,11 +399,15 @@ fn recover_length_checks_the_reservation_and_can_fail() {
     let before = device.position();
     let error = device.recover_length(Data, 4608).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+    assert_eq!(device.position(), before);
+    // Each successful call may have restored the reservation, even at the same length.
     device.recover_length(Data, 4096).unwrap();
     device.fail_recover_length(Data, false);
     device.recover_length(Log, 4096).unwrap();
+    let restored = device.position();
+    assert_eq!(restored, before + 2);
     device.recover_length(Data, 1024).unwrap_err();
-    assert_eq!(device.position(), before);
+    assert_eq!(device.position(), restored);
     device.fail_recover_length(Data, true);
     device.recover_length(Data, 1024).unwrap_err();
     assert_eq!(device.len(Data).unwrap(), 1024);

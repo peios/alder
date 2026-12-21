@@ -33,6 +33,10 @@
 //!   at risk, and so does anything written past them. This is the contract of
 //!   [`Device::sync_contents`], which is narrower than `fdatasync` on Linux, so that an overwrite
 //!   outside provisioned and synced space fails here first. A failed one counts as a failed `sync`.
+//! * [`Device::recover_length`] also restores the reservation of a file that a copy left sparse.
+//!   The simulator holds no sparse files, so it cannot tell where that happened. It treats the
+//!   whole reservation as unconfirmed until the next successful `sync`, and a `sync_contents`
+//!   before then covers nothing.
 //! * A power loss keeps, for each 512-byte sector, any one of the contents it held since it was
 //!   last durable. Sectors are independent, which covers reordering within and between files. Torn
 //!   cases also splice two of those contents at an arbitrary byte.
@@ -74,7 +78,8 @@
 //!
 //! Files may only be truncated to a whole sector. Evicting the cache after a failed `sync` leaves
 //! sectors past an unsynced truncation alone. Restoring the reservation of a sparse file, which the
-//! real `recover_length` also does, changes no contents and is not modelled.
+//! real `recover_length` also does, changes no contents. Only its effect on `sync_contents` is
+//! modelled.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -187,6 +192,8 @@ struct FileState {
     /// oldest first.
     lengths: Vec<(u64, u64)>,
     len_dirty: bool,
+    /// The reservation was restored and no successful sync has confirmed it since.
+    reserving: bool,
 }
 
 /// Truncations which may not be durable, as their operations and lengths, oldest first. They are
@@ -318,6 +325,9 @@ impl FileState {
 
     /// Makes durable only the sectors inside every length since the last durable one.
     fn sync_contents(&mut self) {
+        if self.reserving {
+            return;
+        }
         let settled = self
             .lengths
             .iter()
@@ -371,6 +381,7 @@ impl FileState {
             self.lengths.clear();
             self.len_dirty = false;
         }
+        self.reserving = false;
     }
 
     /// Returns sector contents by age, where zero is the last known durable contents.
@@ -537,6 +548,7 @@ impl Image {
                 state.len_dirty = true;
             }
             Change::Truncate { file, len } => self.files[file_index(*file)].shorten(op, *len),
+            Change::Reserve { file } => self.files[file_index(*file)].reserving = true,
             Change::Sync {
                 file,
                 succeeded,
@@ -571,8 +583,8 @@ impl Image {
                 let len = self.len(*file) + applied;
                 self.apply(&Change::Grow { file: *file, len });
             }
-            Change::Truncate { .. } | Change::Sync { .. } => {
-                panic!("a truncation or sync has no partial process effect")
+            Change::Truncate { .. } | Change::Reserve { .. } | Change::Sync { .. } => {
+                panic!("a truncation, reservation or sync has no partial process effect")
             }
         }
     }
@@ -744,6 +756,10 @@ enum Change {
         file: FileId,
         len: u64,
     },
+    /// The reservation up to the current length was restored, possibly in part.
+    Reserve {
+        file: FileId,
+    },
     Sync {
         file: FileId,
         succeeded: bool,
@@ -868,7 +884,8 @@ impl Crashes<'_> {
             let size = match self.trace.changes.get(self.cut) {
                 Some(Change::Write { bytes, .. }) => bytes.len() as u64,
                 Some(Change::Grow { file, len }) => len - self.state.len(*file),
-                Some(Change::Truncate { .. } | Change::Sync { .. }) | None => 0,
+                Some(Change::Truncate { .. } | Change::Reserve { .. } | Change::Sync { .. })
+                | None => 0,
             };
             if size > 1 {
                 queue.push(Interruption::Process {
@@ -1247,6 +1264,9 @@ impl Device for FaultDevice {
                 "truncation inside a sector is not modelled"
             );
             state.record(Change::Truncate { file, len: through });
+        }
+        if fault != Some(false) {
+            state.record(Change::Reserve { file });
         }
         match fault {
             Some(_) => Err(Error::other(format!(
