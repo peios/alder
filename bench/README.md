@@ -138,6 +138,8 @@ exit unsuccessfully if any check fails.
 bench/target/release/records rows=2000 work=3000 batch=8 mode=both
 bench/target/release/records rows=200 work=400 batch=4 shape=long mode=both
 bench/target/release/catchup catchup_rate=40000 durability=durable
+bench/target/release/catchup rows=32768 versions=3 batch=128 value=512 \
+  cache=8 dirty=16 share=true readers=4 fg_rate=4000 runs=shuffled durability=durable
 bench/target/release/checkpoint rows=16384 cache=64 rounds=4
 bench/target/release/balance cache=4 dirty=4 share=true seed=47
 bench/target/release/footprint
@@ -148,6 +150,23 @@ bench/target/release/footprint
   match a separate model. The application reuses some of its earlier reads.
 - [Catch-up](src/bin/catchup.rs) checks interactive reads during ordered
   or shuffled updates. It verifies the journal and complete state on reopen.
+  Set `cache`, `dirty`, `data` and `log` in MiB. `data=0` leaves the file
+  limit at its default. `value` counts payload bytes after the eight bytes
+  of revision and patch number. The loader sizes batches to the dirty
+  budget. Use the same dirty budget when comparing sharing on and off.
+
+  `fg_p99_us` starts at the scheduled arrival. `fg_delay_p99_us` measures
+  the wait to begin. `fg_service_p99_us` covers opening a view, reading
+  and checking the result. Each percentile is calculated independently.
+  Adding the latter two can give a misleading total. `cp_tx_p50_us` and
+  `cp_tx_p99_us` cover submissions that advanced the checkpoint, including
+  retries. `other_tx_p99_us` covers the rest. A zero for an empty group
+  means there were no samples. The final drain is timed separately.
+
+  `peak_combined` is the highest simultaneous charge for clean pages,
+  dirty pages and retirements across samples. The individual peaks can
+  occur at different times. These figures are in bytes and exclude the
+  model, temporary allocations and operating system cache.
 - [Checkpoint](src/bin/checkpoint.rs) separates sealing from the first
   and second reads over a recently changed or disjoint working set.
 - [Balance](src/bin/balance.rs) runs paired lookups and short scans, then

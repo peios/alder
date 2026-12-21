@@ -14,7 +14,8 @@
 //!
 //! While catch-up runs, `readers` threads issue an open-loop foreground load
 //! at `fg_rate` operations per second. Latency is measured from each
-//! operation's scheduled arrival, so queueing delay counts. Arrivals before
+//! operation's scheduled arrival, so queueing delay counts. Service time
+//! starts immediately before opening the view. Arrivals before
 //! the end of the drain are still served. Every operation opens one view and
 //! runs one of three reads. A point lookup follows primary to index. A short
 //! bounded forward primary scan is followed into the index. A short bounded
@@ -23,7 +24,9 @@
 //! mixed revision fails the run. The `idle` run applies the same foreground
 //! load to the loaded database without catch-up, as a control.
 //!
-//! `catchup_rate` paces catch-up in rows per second; 0 means unpaced.
+//! `catchup_rate` paces catch-up in rows per second. Zero means unpaced.
+//! `cache`, `dirty`, `data` and `log` are MiB. Zero for data keeps the
+//! default file limit. `share=true` lends unused dirty space to reads.
 //! `stall_ms` holds the original view from the start of catch-up. The view is
 //! released after `stall_ms`, at the first Pressure refusal, or after the
 //! drain, whichever comes first. Each refusal is retried at most `retries`
@@ -33,6 +36,8 @@
 //! journal read from the pre-catch-up durable `Position` must return exactly
 //! the planned entries in order. A read from the final position must return
 //! none. Peaks come from `Database::stats` samples after each commit.
+//! Submission time includes retries. A checkpoint sample is the entire
+//! patch whose submission advanced the checkpoint, excluding the drain.
 //! `peak_file_bytes` is provisioned size. `alloc_bytes` is allocated size after
 //! the drain. Output is CSV with one header row. A failed check exits non-zero.
 //! Databases live in temporary directories under `alder/target` and are
@@ -64,12 +69,21 @@ macro_rules! bail {
 const HEADER: &str = "run,order,rows,versions,batch,seed,readers,fg_rate,catchup_rate,stall_ms,\
 durability,history_bytes,fg_ops,fg_p50_us,fg_p95_us,fg_p99_us,fg_max_us,useful_rows_per_s,\
 submit_ms,sync_ms,checkpoint_ms,pressure,retries_used,implicit_checkpoints,stall_held_ms,\
-stall_end,peak_history_bytes,peak_history_versions,peak_file_bytes,alloc_bytes,state_hash,verify";
+stall_end,peak_history_bytes,peak_history_versions,peak_file_bytes,alloc_bytes,state_hash,verify,\
+cache_mib,dirty_mib,share,data_mib,log_mib,value,fg_service_p99_us,fg_delay_p99_us,\
+tx_p99_us,tx_max_us,tx_over_10ms,cp_tx_p50_us,cp_tx_p99_us,other_tx_p99_us,\
+peak_dirty,peak_cache,peak_combined,peak_log_used";
+const MIB: usize = 1 << 20;
 const LOADED: u32 = u32::MAX;
 const ORDERS: [&str; 3] = ["idle", "sorted", "shuffled"];
 
 #[derive(Clone, Debug)]
 struct Config {
+    cache: usize,
+    dirty: usize,
+    share: bool,
+    data: u64,
+    log: u64,
     rows: u64,
     versions: u32,
     batch: usize,
@@ -102,7 +116,13 @@ impl Config {
             m.remove(k).map_or(Ok(default), parse)
         }
         let m = &mut m;
+        let defaults = Options::default();
         let c = Self {
+            cache: take(m, "cache", defaults.cache_bytes / MIB)?,
+            dirty: take(m, "dirty", defaults.dirty_bytes / MIB)?,
+            share: take(m, "share", false)?,
+            data: take(m, "data", 0)?,
+            log: take(m, "log", defaults.log_file_bytes / MIB as u64)?,
             rows: take(m, "rows", 20_000)?,
             versions: take(m, "versions", 2)?,
             batch: take(m, "batch", 256)?,
@@ -129,12 +149,34 @@ impl Config {
         if let Some(k) = m.keys().next() {
             bail!("unknown parameter {k}");
         }
+        if c.dirty == 0
+            || c.log == 0
+            || c.cache
+                .checked_add(c.dirty)
+                .and_then(|n| n.checked_mul(MIB))
+                .is_none()
+            || c.data.max(c.log).checked_mul(MIB as u64).is_none()
+        {
+            bail!("invalid page or file budget in MiB");
+        }
+        if c.value > alder::MAX_VALUE_SIZE - 8 {
+            bail!("value plus revision and patch exceeds the value limit");
+        }
         if c.rows == 0 || c.rows >= 1 << 40 || c.versions == 0 || c.versions >= 1 << 23 {
             bail!("need 0 < rows < 2^40 and 0 < versions < 2^23");
         }
         let runs_ok = c.runs.iter().all(|r| ORDERS.contains(&&**r));
-        if c.batch == 0 || c.readers == 0 || c.fg_rate <= 0.0 || c.catchup_rate < 0.0 || !runs_ok {
-            bail!("need batch, readers, fg_rate > 0; runs from idle+sorted+shuffled");
+        if c.batch == 0
+            || c.readers == 0
+            || !c.fg_rate.is_finite()
+            || c.fg_rate <= 0.0
+            || !c.catchup_rate.is_finite()
+            || c.catchup_rate < 0.0
+            || !runs_ok
+        {
+            bail!(
+                "need positive batch, readers and fg_rate, nonnegative catchup_rate and runs from idle+sorted+shuffled"
+            );
         }
         Ok(c)
     }
@@ -309,6 +351,12 @@ fn operate(rt: &ReadTransaction, s: &Stores, plan: &Plan, rng: &mut Rng, scan: u
         .try_for_each(|r| check_row(rt, s, plan, applied, r))
 }
 
+struct ReadTime {
+    due: u64,
+    latency: u64,
+    service: u64,
+}
+
 /// Open-loop reader. Serves every arrival scheduled before `end` (ns from start).
 fn reader(
     db: &Database,
@@ -317,7 +365,7 @@ fn reader(
     id: u64,
     start: Instant,
     end: &AtomicU64,
-) -> R<Vec<u64>> {
+) -> R<Vec<ReadTime>> {
     let s = Stores::open(&db.read()?)?;
     let mut rng = Rng(mix(c.seed ^ id));
     let mut latencies = Vec::new();
@@ -333,14 +381,24 @@ fn reader(
                 None => break,
             }
         }
+        let begin = Instant::now();
         operate(&db.read()?, &s, plan, &mut rng, c.scan)?;
-        latencies.push(due.elapsed().as_nanos() as u64);
+        let finish = Instant::now();
+        latencies.push(ReadTime {
+            due: (due - start).as_nanos() as u64,
+            latency: (finish - due).as_nanos() as u64,
+            service: (finish - begin).as_nanos() as u64,
+        });
     }
     unreachable!()
 }
 
 #[derive(Default)]
 struct Peaks {
+    cache: usize,
+    dirty: usize,
+    combined: usize,
+    log: u64,
     history_bytes: usize,
     history_versions: usize,
     file_bytes: u64,
@@ -348,8 +406,16 @@ struct Peaks {
     last_checkpoint: Option<u64>,
 }
 impl Peaks {
-    fn sample(&mut self, db: &Database) {
+    fn sample(&mut self, db: &Database) -> bool {
         let st = db.stats();
+        let dirty = st.dirty_bytes + st.retirement_bytes;
+        assert!(dirty <= st.budget.dirty_bytes);
+        assert!(st.cache_bytes <= st.cache_limit);
+        assert!(dirty + st.cache_limit <= st.budget.dirty_bytes + st.budget.cache_bytes);
+        self.dirty = self.dirty.max(dirty);
+        self.cache = self.cache.max(st.cache_bytes);
+        self.combined = self.combined.max(dirty + st.cache_bytes);
+        self.log = self.log.max(st.log_used);
         self.history_bytes = self.history_bytes.max(st.history_bytes);
         self.history_versions = self.history_versions.max(st.history_versions);
         self.file_bytes = self.file_bytes.max(st.data_file_bytes + st.log_file_bytes);
@@ -358,19 +424,27 @@ impl Peaks {
             .is_some_and(|c| Some(c) != st.checkpoint_sequence);
         self.checkpoints += u64::from(moved);
         self.last_checkpoint = st.checkpoint_sequence;
+        moved
     }
 }
 
-fn allocated(dir: &Path) -> u64 {
-    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
-    entries
-        .filter_map(|e| e.metadata().ok())
-        .map(|m| m.blocks() * 512)
-        .sum()
+fn allocated(dir: &Path) -> std::io::Result<u64> {
+    let mut bytes = 0;
+    for entry in std::fs::read_dir(dir)? {
+        bytes += entry?.metadata()?.blocks() * 512;
+    }
+    Ok(bytes)
 }
 
 fn options(c: &Config) -> Options {
     let mut o = Options::default();
+    o.cache_bytes = c.cache * MIB;
+    o.dirty_bytes = c.dirty * MIB;
+    o.share_page_budget = c.share;
+    o.log_file_bytes = c.log * MIB as u64;
+    if c.data > 0 {
+        o.data_file_bytes = c.data * MIB as u64;
+    }
     o.durability = Some(c.durability);
     if c.history_bytes > 0 {
         o.history_bytes = c.history_bytes;
@@ -386,9 +460,11 @@ fn load(db: &Database, plan: &Plan) -> R<Position> {
     tx.create_journal("journal")?;
     tx.commit_with(Durability::Durable)?;
     let s = Stores::open(&db.read()?)?;
-    for start in (0..plan.rows()).step_by(4096) {
+    // Leave room for scattered reverse keys even with a small dirty budget.
+    let step = (db.memory_budget().dirty_bytes / (plan.value + 16384)).clamp(1, 4096);
+    for start in (0..plan.rows()).step_by(step) {
         let mut tx = db.write()?;
-        for row in start..(start + 4096).min(plan.rows()) {
+        for row in start..(start + step as u64).min(plan.rows()) {
             tx.put(&s.primary, row.to_be_bytes(), plan.primary(row, 0, LOADED))?;
             tx.put(&s.reverse, plan.name(row, 0), Plan::reverse(row, 0, LOADED))?;
         }
@@ -481,6 +557,12 @@ fn percentile(sorted: &[u64], q: f64) -> f64 {
     sorted.get(i).map_or(0.0, |ns| *ns as f64 / 1e3)
 }
 
+fn p99(samples: impl Iterator<Item = u64>) -> f64 {
+    let mut times: Vec<_> = samples.collect();
+    times.sort_unstable();
+    percentile(&times, 0.99)
+}
+
 fn run(c: &Config, order: &str) -> R<String> {
     let plan = Plan::new(c, order);
     let scratch = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target"));
@@ -493,18 +575,15 @@ fn run(c: &Config, order: &str) -> R<String> {
     let p0 = load(&db, &plan)?;
     let s = Stores::open(&db.read()?)?;
     let limit = db.read()?.batch_limits().edits;
-    if 3 * c.batch + 2 > limit {
-        bail!(
-            "batch {} needs {} edits; limit is {limit}",
-            c.batch,
-            3 * c.batch + 2
-        );
+    if c.batch > limit.saturating_sub(2) / 3 {
+        bail!("batch {} exceeds the limit of {limit} edits", c.batch);
     }
+    let mut patches = Vec::with_capacity(plan.patches.len());
     let (mut peaks, end, start) = (Peaks::default(), AtomicU64::new(u64::MAX), Instant::now());
     peaks.sample(&db);
     let (mut pressure, mut retries_used, mut stall_held, mut stall_end) = (0, 0, 0.0, "none");
     let (mut timings, mut implicit) = ((0.0, 0.0, 0.0), 0);
-    let latencies = scope(|sc| -> R<Vec<u64>> {
+    let latencies = scope(|sc| -> R<Vec<ReadTime>> {
         let (dbr, planr, endr) = (&db, &plan, &end);
         let threads: Vec<_> = (0..c.readers as u64)
             .map(|id| sc.spawn(move || reader(dbr, planr, c, id, start, endr)))
@@ -528,6 +607,7 @@ fn run(c: &Config, order: &str) -> R<String> {
                     release(&mut stall, "timeout")?;
                 }
                 let mut tries = 0;
+                let begin = Instant::now();
                 while let Err(e) = submit(&db, &s, &plan, p, c.durability) {
                     if !matches!(e, Error::Pressure(_) | Error::Conflict) || tries >= c.retries {
                         bail!("patch {p} after {tries} retries: {e}");
@@ -537,9 +617,10 @@ fn run(c: &Config, order: &str) -> R<String> {
                     tries += 1;
                     sleep(Duration::from_millis(u64::from(tries.min(10))));
                 }
+                let elapsed = begin.elapsed().as_nanos() as u64;
                 retries_used += tries;
                 done_rows += plan.patches[p].len();
-                peaks.sample(&db);
+                patches.push((elapsed, peaks.sample(&db)));
             }
             if plan.patches.is_empty() {
                 sleep(Duration::from_millis(c.idle_ms));
@@ -556,9 +637,9 @@ fn run(c: &Config, order: &str) -> R<String> {
             }
             checkpoint?;
             let drained = start.elapsed();
+            end.store(drained.as_nanos() as u64, Relaxed);
             release(&mut stall, "drain")?;
             peaks.sample(&db);
-            end.store(drained.as_nanos() as u64, Relaxed);
             let secs = |a: Duration, b: Duration| (a - b).as_secs_f64();
             timings = (
                 submitted.as_secs_f64(),
@@ -575,9 +656,13 @@ fn run(c: &Config, order: &str) -> R<String> {
         for t in threads {
             all.extend(t.join().map_err(|_| "reader panicked")??);
         }
+        // A reader can race the store of the end time. Keep requests due
+        // before the drain, including any that finished later.
+        let cutoff = end.load(Relaxed);
+        all.retain(|sample| sample.due < cutoff);
         outcome.map(|_| all)
     })?;
-    let alloc = allocated(&path);
+    let alloc = allocated(&path)?;
     let final_position = db
         .read_durable()?
         .durable_position()
@@ -586,8 +671,21 @@ fn run(c: &Config, order: &str) -> R<String> {
     let hash = verify(&options(c).open(&path)?, &plan, p0, final_position)?;
     dir.close()?;
 
-    let mut lat = latencies;
+    let service = p99(latencies.iter().map(|r| r.service));
+    let delay = p99(latencies.iter().map(|r| r.latency - r.service));
+    let mut lat: Vec<_> = latencies.into_iter().map(|r| r.latency).collect();
     lat.sort_unstable();
+    let mut all: Vec<_> = patches.iter().map(|&(ns, _)| ns).collect();
+    all.sort_unstable();
+    let other = p99(patches
+        .iter()
+        .filter_map(|&(ns, moved)| (!moved).then_some(ns)));
+    let mut checkpointed: Vec<_> = patches
+        .into_iter()
+        .filter_map(|(ns, moved)| moved.then_some(ns))
+        .collect();
+    checkpointed.sort_unstable();
+    assert_eq!(checkpointed.len() as u64, implicit);
     let (submit_s, sync_s, checkpoint_s) = timings;
     let updates = plan.patches.iter().map(Vec::len).sum::<usize>() as f64;
     let useful = updates / (submit_s + sync_s + checkpoint_s);
@@ -620,6 +718,23 @@ fn run(c: &Config, order: &str) -> R<String> {
             peaks.history_bytes, peaks.history_versions, peaks.file_bytes
         ),
         format!("{alloc},{hash:016x},ok"),
+        format!(
+            "{},{},{},{},{},{},{service:.1},{delay:.1}",
+            c.cache, c.dirty, c.share, c.data, c.log, c.value
+        ),
+        format!(
+            "{:.1},{:.1},{},{:.1},{:.1},{:.1}",
+            percentile(&all, 0.99),
+            percentile(&all, 1.0),
+            all.iter().filter(|&&ns| ns > 10_000_000).count(),
+            percentile(&checkpointed, 0.5),
+            percentile(&checkpointed, 0.99),
+            other
+        ),
+        format!(
+            "{},{},{},{}",
+            peaks.dirty, peaks.cache, peaks.combined, peaks.log
+        ),
     ];
     Ok(cols.join(","))
 }
@@ -682,8 +797,61 @@ mod tests {
             assert!(field(line, "fg_ops").parse::<u64>().unwrap() > 0);
         }
         assert_eq!(field(&lines[0], "stall_end"), "drain");
+        assert_eq!(field(&lines[0], "tx_max_us"), "0.0");
+        assert_eq!(field(&lines[0], "cp_tx_p99_us"), "0.0");
         assert_eq!(field(&lines[1], "stall_end"), "timeout");
         assert_eq!(field(&lines[2], "stall_end"), "timeout");
+    }
+
+    #[test]
+    fn checkpoint_samples_and_page_limits_follow_the_workload() {
+        let mut c = config(&[
+            "rows=4096",
+            "value=512",
+            "batch=16",
+            "cache=1",
+            "dirty=1",
+            "log=12",
+            "data=32",
+            "durability=durable",
+            "share=true",
+        ]);
+        let shared = run(&c, "shuffled").unwrap();
+        c.share = false;
+        let fixed = run(&c, "shuffled").unwrap();
+        assert_eq!(field(&shared, "state_hash"), field(&fixed, "state_hash"));
+        assert_eq!(field(&fixed, "share"), "false");
+        assert_eq!(field(&shared, "share"), "true");
+        for line in [&shared, &fixed] {
+            let bytes = |name| field(line, name).parse::<usize>().unwrap();
+            let us = |name| field(line, name).parse::<f64>().unwrap();
+            assert_eq!(line.split(',').count(), HEADER.split(',').count());
+            assert!(bytes("implicit_checkpoints") > 0);
+            assert!(bytes("peak_dirty") <= MIB);
+            assert!(bytes("peak_cache") <= bytes("peak_combined"));
+            assert!(bytes("peak_combined") <= 2 * MIB);
+            assert!(bytes("peak_log_used") <= 12 * MIB);
+            assert!(us("cp_tx_p50_us") <= us("cp_tx_p99_us"));
+            assert!(us("cp_tx_p99_us") <= us("tx_max_us"));
+            assert!(us("other_tx_p99_us") <= us("tx_max_us"));
+            assert!(us("fg_service_p99_us") <= us("fg_p99_us"));
+            assert!(us("fg_delay_p99_us") <= us("fg_p99_us"));
+        }
+        assert!(field(&fixed, "peak_cache").parse::<usize>().unwrap() <= MIB);
+    }
+
+    #[test]
+    fn invalid_budget_and_rate_are_rejected_before_loading_rows() {
+        for setting in [
+            "dirty=0",
+            "log=0",
+            "fg_rate=NaN",
+            "catchup_rate=inf",
+            "cache=18446744073709551615",
+            "data=18446744073709551615",
+        ] {
+            assert!(Config::parse(&[setting.to_owned()]).is_err(), "{setting}");
+        }
     }
 
     #[test]
