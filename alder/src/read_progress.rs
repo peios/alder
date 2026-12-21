@@ -12,15 +12,15 @@
 mod prefetch;
 
 use crate::device::{Device, FileId};
-use crate::fault::{FaultDevice, Image};
+use crate::fault::{FaultDevice, Image, Interruption, Plan as Cuts};
 use crate::{
-    Database, Durability::Volatile, Error, Options, Receipt, Result, Row, Scan, Store,
+    Database, Durability, Durability::Volatile, Error, Options, Receipt, Result, Row, Scan, Store,
     WriteTransaction,
 };
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{Scope, scope, sleep};
@@ -822,6 +822,228 @@ fn checkpoints_may_reuse_blocks_under_a_held_reader() {
     assert!(now == model);
     db.verify().unwrap();
     assert!(!db.stats().stopped);
+}
+
+/// A read stalled inside a page must outlast every way its bank can end. A checkpoint ends the
+/// bank. So does one dirty budget of overwrites, after which the next checkpoint waits only for
+/// later readers. Either must wait for the held read before the page can be reused, and the
+/// writers queue behind that wait. Afterwards every power cut and process stop in the recorded
+/// history recovers a whole prefix which holds each commit that storage had confirmed.
+#[test]
+fn a_held_read_outlasts_its_bank_under_queued_writers_and_every_cut_recovers_a_prefix() {
+    for rotate in [false, true] {
+        held_read_under_load(rotate);
+    }
+}
+
+fn held_read_under_load(rotate: bool) {
+    const WRITERS: u32 = 3;
+    const ROUNDS: u32 = 16;
+    const CHECKPOINTS: u32 = 6;
+    let options = Options {
+        // One budget of overwrites then ends the bank long before a checkpoint is due.
+        dirty_bytes: if rotate {
+            1 << 20
+        } else {
+            cached().dirty_bytes
+        },
+        ..cached()
+    };
+    let (db, dev, s, model) = fixture(options.clone());
+    let view = db.read().unwrap();
+    cold(&db, &s);
+    let begun = dev.inner.position();
+    let base = db.stats().sequence;
+    let bank = db.inner.visible.read().unwrap().bank;
+    // Each writer replaces its own rows in every leaf, and the first also the large value. A
+    // checkpoint then rewrites the whole tree, so the next one needs every page that it freed.
+    let edits = |writer: u32, generation: u32| -> Edits {
+        let mut edits: Edits = (0..ROWS)
+            .filter(|i| i % WRITERS == writer)
+            .map(|i| put(key(i), val(i, generation)))
+            .collect();
+        if writer == 0 {
+            edits.push(put(BIG.to_vec(), big(generation as u8)));
+        }
+        edits
+    };
+    let history = Mutex::new(BTreeMap::<u64, Edits>::new());
+    // Device positions by which a sequence was acknowledged, and by which storage confirmed it.
+    let accepted = Mutex::new(Vec::<(usize, u64)>::new());
+    let confirmed = Mutex::new(Vec::<(usize, u64)>::new());
+    let commits = AtomicU32::new(0);
+    let ended_first = AtomicBool::new(false);
+    // A writer that stops early must not leave the checkpoints waiting for its commits.
+    struct Finish<'a>(&'a AtomicU32, u32);
+    impl Drop for Finish<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(self.1, Relaxed);
+        }
+    }
+
+    let (db, s, dev) = (&db, &s, &dev);
+    let (history, accepted, confirmed) = (&history, &accepted, &confirmed);
+    let (commits, ended_first, edits) = (&commits, &ended_first, &edits);
+    let view = scope(|sc| {
+        let (entered, release) = dev.episode();
+        let reader = bg(sc, move || {
+            ARM.set(Some(0));
+            let got = view.get(s, key(1200));
+            (view, got)
+        });
+        let held = within(&entered, SAFETY, "the reader's data read");
+        let (tx, progress) = channel();
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let tx = tx.clone();
+                sc.spawn(move || -> Result<()> {
+                    let mut rest = Finish(commits, ROUNDS);
+                    for generation in 1..=ROUNDS {
+                        // A durable commit can reuse the log through a checkpoint of its own.
+                        // Until the overwrites have ended the bank, allow none of them.
+                        let level = if (generation + writer).is_multiple_of(5)
+                            && (!rotate || ended_first.load(Relaxed))
+                        {
+                            Durability::Durable
+                        } else {
+                            Volatile
+                        };
+                        let changes = edits(writer, generation);
+                        let mut tx_ = db.write()?;
+                        stage(&mut tx_, s, &changes)?;
+                        let receipt = tx_.commit_with(level)?;
+                        let at = dev.inner.position();
+                        history.lock().unwrap().insert(receipt.sequence(), changes);
+                        accepted.lock().unwrap().push((at, receipt.sequence()));
+                        if receipt.durability() == Durability::Durable {
+                            confirmed.lock().unwrap().push((at, receipt.sequence()));
+                        }
+                        commits.fetch_add(1, Relaxed);
+                        rest.1 -= 1;
+                        let _ = tx.send(());
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        let checkpointer = sc.spawn(move || -> Result<()> {
+            let total = WRITERS * ROUNDS;
+            // Let the bank end by rotation first, so that a checkpoint cannot stand in for it.
+            while rotate
+                && db.inner.visible.read().unwrap().bank == bank
+                && commits.load(Relaxed) < total
+            {
+                std::thread::yield_now();
+            }
+            ended_first.store(db.inner.visible.read().unwrap().bank != bank, Relaxed);
+            for round in 1..=CHECKPOINTS {
+                // Even the first checkpoint follows a commit which retired the held page. After
+                // a rotation it comes at once, before a second one can return to the old bank.
+                while commits.load(Relaxed) < total * round / (CHECKPOINTS + 1)
+                    && !(rotate && round == 1)
+                {
+                    std::thread::yield_now();
+                }
+                let through = history.lock().unwrap().last_key_value().map(|(n, _)| *n);
+                db.checkpoint()?;
+                if let Some(through) = through {
+                    let at = dev.inner.position();
+                    confirmed.lock().unwrap().push((at, through));
+                }
+                let _ = tx.send(());
+            }
+            Ok(())
+        });
+        let first = within(&progress, SAFETY, "the first commit under a held reader");
+        // Release the reader once its page is reused, which must not happen, or once every
+        // other thread waits for it. A quiet moment on a busy machine is not yet that wait.
+        let mut quiet = 0;
+        while quiet < 3 && !dev.overwritten.load(Relaxed) {
+            match progress.recv_timeout(STALL) {
+                Ok(()) => quiet = 0,
+                Err(_) => quiet += 1,
+            }
+        }
+        let overwritten = dev.overwritten.load(Relaxed);
+        drop(release);
+        let (view, got) = within(&reader, SAFETY, "the released reader").unwrap();
+        let ended: Vec<_> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        let checkpoints = checkpointer.join().unwrap();
+        assert!(
+            !overwritten,
+            "a page was reused while a reader was still inside it"
+        );
+        ended
+            .into_iter()
+            .chain([checkpoints])
+            .for_each(|result| result.unwrap());
+        held.unwrap();
+        first.unwrap();
+        assert_eq!(
+            got.unwrap(),
+            Some(val(1200, 0)),
+            "the held reader did not return its snapshot"
+        );
+        view
+    });
+    assert!(
+        !rotate || ended_first.load(Relaxed),
+        "the overwrites never ended the bank, so only checkpoints were exercised"
+    );
+    let seen: Model = view.scan(s, Scan::all()).unwrap().into_iter().collect();
+    assert!(seen == model, "the old snapshot changed under load");
+    drop(view);
+    db.verify().unwrap();
+    assert!(!db.stats().stopped);
+
+    let history = history.lock().unwrap();
+    let latest = |marks: &Mutex<Vec<(usize, u64)>>, cut: usize| {
+        let marks = marks.lock().unwrap();
+        let reached = marks.iter().filter(|(at, _)| *at <= cut);
+        reached.map(|(_, n)| *n).max().unwrap_or(base)
+    };
+    let (mut visited, mut checked) = (0, 0);
+    let cuts = Cuts {
+        samples: 2,
+        stride: 64,
+        ..Cuts::default()
+    };
+    for crash in dev.inner.trace().crashes(cuts) {
+        let point = crash.point;
+        visited += 1;
+        // Reopening dominates the cost. A third of the images is still several hundred.
+        if point.cut < begun || visited % 3 != usize::from(rotate) {
+            continue;
+        }
+        let low = match point.interruption {
+            Interruption::Power(_) => latest(confirmed, point.cut),
+            _ => latest(accepted, point.cut),
+        };
+        let device = Arc::new(FaultDevice::new(crash.image));
+        let recovered = Database::from_device(options.clone(), Some((device, false)))
+            .unwrap_or_else(|e| panic!("{point:?}: {e}"));
+        let sequence = recovered.stats().sequence;
+        assert!(
+            sequence >= low && (sequence == base || history.contains_key(&sequence)),
+            "{point:?}: recovered {sequence}, wanted at least {low}"
+        );
+        let mut wanted = model.clone();
+        for (_, changes) in history.range(..=sequence) {
+            update(&mut wanted, changes);
+        }
+        let store = recovered.store("s").unwrap();
+        let found: Model = recovered
+            .read()
+            .unwrap()
+            .scan(&store, Scan::all())
+            .unwrap_or_else(|e| panic!("{point:?}: {e}"))
+            .into_iter()
+            .collect();
+        assert!(found == wanted, "{point:?}: not the prefix at {sequence}");
+        checked += 1;
+    }
+    assert!(checked > 100, "{checked}");
+    eprintln!("rotate {rotate}: checked {checked} interruptions");
 }
 
 /// Start a read after the ordinary checkpoint. The second switch must
