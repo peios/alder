@@ -49,10 +49,13 @@
 //!   [`Files::open`] refuses the database unless told to accept it. A note
 //!   from another boot or about other files is stale and is removed.
 //!
-//! Not qualified: network filesystems (lock semantics and `fallocate` vary),
-//! copy-on-write filesystems (a successful reservation does not guarantee a
-//! later overwrite succeeds), and the Windows backend, which has been
-//! cross-compiled but needs runtime and storage qualification.
+//! Power cuts have been tested on ext4 and XFS only. On copy-on-write
+//! filesystems such as ZFS and btrfs a successful reservation does not
+//! guarantee that a later overwrite succeeds: a full filesystem fails the
+//! write and poisons the instance. Not qualified: network filesystems (lock
+//! semantics and `fallocate` vary) and the Windows backend, which has been
+//! cross-compiled but needs runtime and storage qualification. The Learn page
+//! on file systems lists what `tools/fsqual` found on each one.
 
 use std::fmt;
 use std::fs::File;

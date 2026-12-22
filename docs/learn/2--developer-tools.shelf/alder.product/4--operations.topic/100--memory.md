@@ -137,9 +137,9 @@ Use a fixed split if you need to keep the cache below a specific size.
 
 ## Adjusting a running database
 
-`db.memory_budget()` returns the byte limits and sharing setting. Change the fields
-you need and pass the result to `db.set_memory_budget()`. A smaller dirty
-budget can trigger a checkpoint. A smaller history budget can advance
+`db.memory_budget()` returns the byte limits and sharing setting. Change the
+fields you need and pass the result to `db.set_memory_budget()`. A smaller
+dirty budget can trigger a checkpoint. A smaller history budget can advance
 durability. These changes can happen even if the request returns `Pressure`
 and the old limits stay in force.
 
@@ -219,7 +219,7 @@ let db = options.open(path)?;
 A checkpoint that Alder starts by itself then flushes the first copy, writes
 the second and lets writers continue. The next checkpoint flushes the data
 file before it changes either copy, and that flush covers the second copy.
-`db.checkpoint()`, maintenance and closing the database flush both copies.
+`db.checkpoint()`, maintenance, and closing the database flush both copies.
 The setting applies to one opening, needs files and changes nothing in them.
 
 The cost is a narrower safety margin. With the default, either copy alone

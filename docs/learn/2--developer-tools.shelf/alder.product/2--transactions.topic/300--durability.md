@@ -102,10 +102,12 @@ record and its confirming copy can go undetected.
 ## Storage assumptions
 
 The storage stack must honor file locks, space reservations, and requests to
-make writes durable. Use a local Linux file system for development. Network
-storage, file systems that copy blocks on overwrite, and thinly provisioned
-disks need separate qualification. A checksum can detect damage, but it can't
-force a device to honor a flush.
+make writes durable. [File systems](~alder/operations/file-systems) lists
+what has been tested on each one. Only ext4 and XFS have been tested through
+power cuts. File systems that copy blocks on overwrite, such as ZFS and
+btrfs, don't honor a reservation. Network storage and thinly provisioned
+disks haven't been tested. A checksum can detect damage, but it can't force a
+device to honor a flush.
 
 After a failed write or flush, follow the [failure
 guidance](~alder/transactions/outcomes) before restarting.
