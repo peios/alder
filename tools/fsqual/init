@@ -1,0 +1,70 @@
+#!/bin/busybox sh
+# The guest's init. It puts the filesystem under test where the test programs
+# were built to keep their files, runs them, runs the probes on a second,
+# small filesystem of the same kind and powers off. The kernel command line
+# carries the settings: F is the filesystem, T the directory of the tests and
+# C a directory below it that they expect to exist.
+/bin/busybox mkdir -p /proc /sys /dev /tmp /s /base /sbase
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin LD_LIBRARY_PATH=/lib
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+for word in $(cat /proc/cmdline); do
+    case $word in
+        F=* | T=* | C=* | only=*) export "${word?}" ;;
+    esac
+done
+for module in $(cat "/modules/$F.order" 2> /dev/null); do
+    insmod "/modules/$module" || echo "MODULE FAILED $module"
+done
+echo "VM up $(uname -r) $F"
+
+# place DEVICE DIRECTORY NAME puts a filesystem of kind F on DIRECTORY.
+place() {
+    mkdir -p "$2"
+    case $F in
+        tmpfs) mount -t tmpfs -o "size=$4" tmpfs "$2" ;;
+        # The host made one partition. Given a whole disk, zpool would label
+        # it and then wait for a device node that only udev creates.
+        zfs) zpool create -f -O "mountpoint=$2" "$3" "${1}1" ;;
+        overlay)
+            mount -t ext4 "$1" "/$3" &&
+                mkdir -p "/$3/lower" "/$3/upper" "/$3/work" &&
+                { [ -z "$5" ] || /fsq make "/$3/lower/db"; } &&
+                mount -t overlay overlay \
+                    -o "lowerdir=/$3/lower,upperdir=/$3/upper,workdir=/$3/work" "$2"
+            ;;
+        *) mount -t "$F" "$1" "$2" ;;
+    esac
+    # Without the filesystem, everything after this would test the guest's
+    # own memory filesystem and pass.
+    if ! grep " $2 " /proc/mounts; then
+        echo "MOUNT FAILED $2"
+        poweroff -f
+    fi
+}
+
+if [ "$only" != probes ]; then
+    place /dev/vda "${T?}" base 2g
+    # C is the directory Cargo promised the integration tests at build time.
+    mkdir -p "$T/tmp" "${C?}"
+    export TMPDIR="$T/tmp" ALDER_TEST_DIR="$T/tmp"
+    for program in /tests/*; do
+        echo "PROGRAM BEGIN ${program#/tests/}"
+        "$program" 2>&1
+        echo "PROGRAM END ${program#/tests/} $?"
+    done
+fi
+if [ "$only" != tests ]; then
+    place /dev/vdb /s sbase 384m lower
+    [ "$F" = overlay ] && /fsq lower /s/db
+    mkdir /s/copy /s/full
+    /fsq copy /s/copy
+    echo "PROBE END copy $?"
+    /fsq full /s/full
+    echo "PROBE END full $?"
+fi
+dmesg | grep -iE "corrupt|error|oops|BUG:|WARNING:" | grep -v "MODULE" | head -30
+echo "VM done"
+poweroff -f

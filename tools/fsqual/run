@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Alder's own tests and three probes on one filesystem after another, in a
+# QEMU guest. See README.md.
+#
+#   tools/fsqual/run [packages|prep|all|report]
+#   tools/fsqual/run one FILESYSTEM [tests|probes]
+#
+# REV names the commit under test. WORK receives the source copy, builds,
+# images and logs. PKGS holds the unpacked guest packages. K is the guest
+# kernel release, which must match the host's modules.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root=$(cd "$here/../.." && pwd)
+export K=${K:-$(uname -r)}
+REV=${REV:-HEAD}
+WORK=${WORK:-$root/target/fsqual}
+PKGS=${PKGS:-$root/target/powercut/packages}
+target=x86_64-unknown-linux-musl
+filesystems=(ext4 xfs tmpfs overlay zfs ntfs3 btrfs f2fs exfat)
+# Where the test programs keep their files: the target directory of the
+# source copy they were built from. The guest mounts each filesystem there.
+tests=$WORK/src/target
+
+# Every library directory of the unpacked packages.
+libraries() {
+    local d
+    for d in "$PKGS"/*/usr/lib/x86_64-linux-gnu "$PKGS"/*/lib/x86_64-linux-gnu; do
+        [[ -d $d ]] && printf '%s:' "$d"
+    done
+}
+
+# Download and unpack what the guest needs. Nothing is installed on the host.
+packages() {
+    mkdir -p "$PKGS/deb"
+    (cd "$PKGS/deb" && apt-get download "linux-image-$K" xfsprogs libinih1 liburcu8t64 \
+        libblkid1 libuuid1 btrfs-progs f2fs-tools zfsutils-linux libnvpair3linux \
+        libuutil3linux libzfs7linux libzpool7linux)
+    local deb name
+    for deb in "$PKGS"/deb/*.deb; do
+        name=$(dpkg-deb -f "$deb" Package)
+        mkdir -p "$PKGS/$name"
+        dpkg-deb -x "$deb" "$PKGS/$name"
+    done
+}
+
+# module FILESYSTEM NAME... writes the load order of a filesystem's modules,
+# dependencies first, and unpacks them.
+module() {
+    local fs=$1 name path dep
+    shift
+    for name in "$@"; do
+        path=$(grep -E "/$name\.ko(\.zst)?:" "/lib/modules/$K/modules.dep" | cut -d: -f1)
+        for dep in $(grep -E "/$name\.ko(\.zst)?:" "/lib/modules/$K/modules.dep" |
+            cut -d: -f2 | tr ' ' '\n' | tac); do
+            zstd -dqf "/lib/modules/$K/$dep" -o "$WORK/root/modules/$(basename "${dep%.zst}")"
+            basename "${dep%.zst}" >> "$WORK/root/modules/$fs.order"
+        done
+        zstd -dqf "/lib/modules/$K/$path" -o "$WORK/root/modules/$name.ko"
+        echo "$name.ko" >> "$WORK/root/modules/$fs.order"
+    done
+}
+
+prep() {
+    if [[ ! -e $PKGS/zfsutils-linux/usr/sbin/zpool ]]; then
+        echo "no guest packages under $PKGS: run 'tools/fsqual/run packages' or set PKGS" >&2
+        exit 1
+    fi
+    rm -rf "$WORK/root" "$WORK/prepared"
+    mkdir -p "$WORK"/{logs,img,src} "$WORK"/root/{bin,sbin,lib,lib64,modules,tests,etc/zfs}
+    git -C "$root" rev-parse "$REV" | tee "$WORK/logs/revision.txt"
+    git -C "$root" archive "$REV" alder alderec Cargo.toml Cargo.lock | tar -x -C "$WORK/src"
+    cp "$here/guest.rs" "$WORK/src/alder/examples/fsq.rs"
+    (
+        cd "$WORK/src"
+        nice -n 15 cargo build -q -j4 --offline --release --locked --target "$target" \
+            -p alder --example fsq
+        nice -n 15 cargo test -q -j4 --offline --release --locked --target "$target" \
+            --workspace --no-run --message-format=json > "$WORK/logs/build.json"
+    )
+    cp "$tests/$target/release/examples/fsq" "$WORK/root/fsq"
+    python3 -I - "$WORK/logs/build.json" "$WORK/root/tests" <<'PY'
+import json, pathlib, shutil, sys
+for line in open(sys.argv[1]):
+    m = json.loads(line)
+    if m.get("reason") == "compiler-artifact" and m["profile"]["test"] and m.get("executable"):
+        package = pathlib.Path(m["manifest_path"]).parent.name
+        kind = "unit" if "lib" in m["target"]["kind"] else m["target"]["name"]
+        shutil.copy(m["executable"], f"{sys.argv[2]}/{package}-{kind}")
+PY
+    strip "$WORK"/root/tests/* "$WORK/root/fsq"
+    ls "$WORK/root/tests" | tee "$WORK/logs/programs.txt"
+    # The test programs must name the directory the guest mounts.
+    grep -q "$WORK/src" "$WORK/root/tests/alder-unit"
+
+    install -m755 "$(command -v busybox)" "$WORK/root/bin/busybox"
+    install -m755 "$here/init" "$WORK/root/init"
+    module xfs xfs
+    module overlay overlay
+    module zfs zfs
+    module ntfs3 ntfs3
+    module btrfs btrfs
+    module f2fs f2fs
+    module exfat exfat
+    # ZFS has no tool that prepares an image on the host, so its tools and
+    # their libraries go into the guest.
+    local tool library
+    for tool in zpool zfs; do
+        install -m755 "$PKGS/zfsutils-linux/usr/sbin/$tool" "$WORK/root/sbin/$tool"
+        LD_LIBRARY_PATH=$(libraries) ldd "$PKGS/zfsutils-linux/usr/sbin/$tool" |
+            awk '$2 == "=>" { print $3 } $1 ~ /^\/lib64\// { print $1 }'
+    done | sort -u | while read -r library; do
+        case $library in
+            /lib64/*) cp -L "$library" "$WORK/root/lib64/" ;;
+            *) cp -L "$library" "$WORK/root/lib/" ;;
+        esac
+    done
+    (cd "$WORK/root" && find . | cpio -o -H newc --quiet | gzip -1) > "$WORK/initrd.gz"
+    touch "$WORK/prepared"
+}
+
+# image FILESYSTEM FILE SIZE makes an empty filesystem, where a host tool can.
+image() {
+    rm -f "$2"
+    truncate -s "$3" "$2"
+    case $1 in
+        ext4 | overlay) mkfs.ext4 -q -F -m 0 "$2" ;;
+        xfs) LD_LIBRARY_PATH=$(libraries) "$PKGS/xfsprogs/usr/sbin/mkfs.xfs" -q -f "$2" ;;
+        btrfs) LD_LIBRARY_PATH=$(libraries) "$PKGS/btrfs-progs/usr/sbin/mkfs.btrfs" -q -f "$2" ;;
+        f2fs) LD_LIBRARY_PATH=$(libraries) "$PKGS/f2fs-tools/usr/sbin/mkfs.f2fs" -q -f "$2" ;;
+        ntfs3) mkntfs -q -F -f "$2" ;;
+        exfat) mkfs.exfat -q "$2" ;;
+        # The guest makes the pool, on one partition that spans the disk.
+        zfs) echo 'type=83' | sfdisk -q "$2" > /dev/null ;;
+        tmpfs) ;;
+        *)
+            echo "unknown filesystem: $1" >&2
+            exit 1
+            ;;
+    esac
+}
+
+# one FILESYSTEM [tests|probes] runs the guest once. Its console is the result.
+one() {
+    local fs=$1 only=${2:-} log
+    log=$WORK/logs/console-$fs${only:+-$only}.log
+    image "$fs" "$WORK/img/$fs.img" 4G
+    image "$fs" "$WORK/img/$fs-small.img" 512M
+    local drive
+    drive() { echo "file=$1,format=raw,if=virtio,cache=unsafe"; }
+    timeout "${LIMIT:-3600}" nice -n 15 qemu-system-x86_64 -accel kvm -cpu host -smp 4 -m 3072 \
+        -nographic -no-reboot -nic none \
+        -kernel "$PKGS/linux-image-$K/boot/vmlinuz-$K" -initrd "$WORK/initrd.gz" \
+        -append "console=ttyS0 quiet panic=-1 F=$fs T=$tests C=$tests/$target/tmp only=$only" \
+        -drive "$(drive "$WORK/img/$fs.img")" -drive "$(drive "$WORK/img/$fs-small.img")" \
+        < /dev/null > "$log" 2>&1 || echo "$fs: the guest did not finish" >&2
+    rm -f "$WORK/img/$fs.img" "$WORK/img/$fs-small.img"
+    grep -c "VM done" "$log" > /dev/null || echo "$fs: no clean end, see $log" >&2
+}
+
+mode=${1:-all}
+if [[ $mode == packages ]]; then
+    packages
+    exit
+fi
+[[ -f $WORK/prepared && $mode != prep ]] || prep
+case $mode in
+    prep) ;;
+    one) shift; one "$@" ;;
+    all)
+        for fs in "${filesystems[@]}"; do
+            one "$fs"
+        done
+        python3 -I "$here/report.py" "$WORK"
+        ;;
+    report) python3 -I "$here/report.py" "$WORK" ;;
+    *)
+        echo "unknown mode: $mode" >&2
+        exit 1
+        ;;
+esac
