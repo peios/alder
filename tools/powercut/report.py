@@ -21,6 +21,9 @@ def main() -> int:
     for path in sorted(glob.glob(f"{work}/logs/*.json")):
         with open(path) as f:
             d = json.load(f)
+        # The steps of a probe and the offsets of a layout check are not results.
+        if not isinstance(d, dict) or "images" not in d:
+            continue
         variant, fs, _case = d["name"].split("-", 2)
         recut = sum(
             n
