@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# Power cuts of Alder on ext4 and XFS in a QEMU guest. See README.md.
+#
+#   tools/powercut/run [packages|prep|pilot|head|controls|report|all]
+#   tools/powercut/run one VARIANT FILESYSTEM CASE CONFIG
+#   tools/powercut/run main-case CASE
+#   tools/powercut/run control-case VARIANT CASE
+#
+# REV names the commit under test. WORK receives this campaign's source
+# copies, builds, images and logs. PKGS holds the unpacked guest packages.
+# K is the guest kernel release, which must match the host's XFS module.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root=$(cd "$here/../.." && pwd)
+export K=${K:-$(uname -r)}
+REV=${REV:-HEAD}
+WORK=${WORK:-$root/target/powercut/work}
+PKGS=${PKGS:-$root/target/powercut/packages}
+target=x86_64-unknown-linux-musl
+variants=(head nologsync nopagesync noanchorsync)
+lib=usr/lib/x86_64-linux-gnu
+
+# Download and unpack what the guest needs. Nothing is installed on the host.
+packages() {
+    mkdir -p "$PKGS/deb"
+    (cd "$PKGS/deb" && apt-get download "linux-image-$K" xfsprogs libinih1 liburcu8t64 \
+        libblkid1 libuuid1)
+    local deb name
+    for deb in "$PKGS"/deb/*.deb; do
+        name=$(dpkg-deb -f "$deb" Package)
+        mkdir -p "$PKGS/$name"
+        dpkg-deb -x "$deb" "$PKGS/$name"
+    done
+}
+
+prep() {
+    if [[ ! -e $PKGS/linux-image-$K/boot/vmlinuz-$K ]]; then
+        echo "no guest kernel under $PKGS: run 'tools/powercut/run packages' or set PKGS" >&2
+        exit 1
+    fi
+    mkdir -p "$WORK"/{tmp,logs,img,pkg,src,build} "$WORK/root/bin"
+    git -C "$root" rev-parse "$REV" | tee "$WORK/logs/revision.txt"
+    mkdir "$WORK/src/head"
+    git -C "$root" archive "$REV" alder alderec Cargo.toml Cargo.lock |
+        tar -x -C "$WORK/src/head"
+    local v
+    for v in "${variants[@]:1}"; do
+        cp -a "$WORK/src/head" "$WORK/src/$v"
+    done
+    python3 -I "$here/mutate.py" "$WORK/src"
+    for v in "${variants[@]:1}"; do
+        diff -ru "$WORK/src/head/alder/src" "$WORK/src/$v/alder/src" || true
+    done | sed "s#$WORK/src/##" > "$WORK/logs/controls.diff"
+    install -m755 "$(command -v busybox)" "$WORK/root/bin/busybox"
+    install -m755 "$here/init" "$WORK/root/init"
+    zstd -dqf "/lib/modules/$K/kernel/fs/xfs/xfs.ko.zst" -o "$WORK/root/xfs.ko"
+    for v in "${variants[@]}"; do
+        mkdir -p "$WORK/src/$v/alder/examples"
+        cp "$here/guest.rs" "$WORK/src/$v/alder/examples/pc.rs"
+        (cd "$WORK/src/$v" && CARGO_TARGET_DIR=$WORK/build/$v nice -n 15 cargo build -q -j4 \
+            --offline --release --locked --target "$target" -p alder --example pc)
+        cp "$WORK/build/$v/$target/release/examples/pc" "$WORK/root/pc"
+        sha256sum "$WORK/root/pc" | sed "s#$WORK/root/pc#$v#" |
+            tee -a "$WORK/logs/binaries.sha256"
+        (cd "$WORK/root" && find . | cpio -o -H newc --quiet | gzip -1) > "$WORK/initrd-$v.gz"
+    done
+    if [[ $(cut -d' ' -f1 "$WORK/logs/binaries.sha256" | sort -u | wc -l) != "${#variants[@]}" ]]
+    then
+        echo "the variants are not distinct" >&2
+        exit 1
+    fi
+    ln -sfn "$PKGS/linux-image-$K" "$WORK/pkg/linux-image-$K"
+    truncate -s 320M "$WORK/img/ext4.img" "$WORK/img/xfs.img"
+    mkfs.ext4 -q -F -m 0 -E lazy_itable_init=0,lazy_journal_init=0 "$WORK/img/ext4.img"
+    local libraries=$PKGS/libinih1/$lib:$PKGS/liburcu8t64/$lib
+    libraries+=:$PKGS/libblkid1/$lib:$PKGS/libuuid1/$lib
+    LD_LIBRARY_PATH=$libraries "$PKGS/xfsprogs/usr/sbin/mkfs.xfs" -q -f "$WORK/img/xfs.img"
+    touch "$WORK/prepared"
+}
+
+# Name, steps, log limit in KiB, layout, allocation map. guest.rs explains the steps.
+cases() {
+    local upkeep='s60*4,k,s8*16,w24,c,w16,s8,t,w8,m12,s8,p8,w16,r,s8,k,t,s8'
+    local overlap='s12,k,w8,w24,k,w32,k,s16,w60,k,s8,w8,w12,k,w32'
+    cat <<EOF
+helper-weak s8,k,w8448,k,s8,w8448,k,s8 20480 extended 1
+helper-durable s8,k,s8448,k,s8,s8448,k,s8 20480 compact 0
+overlap-compact $overlap 4096 compact 0
+overlap-extended $overlap 4096 extended 1
+upkeep-walk $upkeep 4096 compact 0
+upkeep-map $upkeep 4096 extended 1
+EOF
+}
+
+names() {
+    cases | cut -d' ' -f1
+}
+
+# run_case VARIANT FILESYSTEM CASE CONFIG, where CONFIG is the inside of a JSON object.
+run_case() {
+    local steps limit layout map
+    read -r steps limit layout map < <(cases | awk -v n="$3" '$1 == n { print $2, $3, $4, $5 }')
+    if [[ -z $steps ]]; then
+        echo "unknown case: $3" >&2
+        exit 1
+    fi
+    python3 -I "$here/host.py" "$WORK" "$1" "$2" "$3" "$steps" "$limit" \
+        "{\"layout\":\"$layout\",\"map\":$map,$4}"
+}
+
+pilot_plan='"plan":{"lost":1}'
+main_plan='"plan":{"lost":1,"all":1,"rand":3,"one":2,"only":0.5}'
+main_plan+=',"nest":{"p":0.08,"kids":7,"depth":2}'
+control_plan='"plan":{"lost":1,"rand":2,"one":3,"only":0.5},"cap":300'
+
+pilot() {
+    local c
+    for c in $(names); do
+        run_case head "$1" "$c" "\"tag\":\"-pilot\",$pilot_plan"
+    done
+}
+
+head_() {
+    local c
+    for c in $(names); do
+        run_case head "$1" "$c" "$main_plan"
+    done
+}
+
+controls() {
+    run_case nologsync "$1" overlap-compact "$control_plan"
+    run_case nologsync "$1" helper-durable "$control_plan"
+    run_case nopagesync "$1" helper-weak "$control_plan"
+    run_case nopagesync "$1" overlap-extended "$control_plan"
+    run_case noanchorsync "$1" overlap-compact "$control_plan"
+    run_case noanchorsync "$1" upkeep-walk "$control_plan"
+}
+
+# Run one stage on both filesystems at once. LOG names the pair of log files.
+both() {
+    local log=$1 fs failed=0
+    shift
+    for fs in ext4 xfs; do
+        (set -e; "$@" "$fs") >> "$WORK/logs/$log-$fs.txt" 2>&1 &
+    done
+    wait -n || failed=1
+    wait -n || failed=1
+    tail -n 12 "$WORK/logs/$log-ext4.txt" "$WORK/logs/$log-xfs.txt"
+    return "$failed"
+}
+
+main_case() {
+    run_case head "$2" "$1" "$main_plan"
+}
+
+control_case() {
+    run_case "$1" "$3" "$2" "$control_plan"
+}
+
+report() {
+    python3 -I "$here/report.py" "$WORK"
+}
+
+mode=${1:-all}
+if [[ $mode == packages ]]; then
+    packages
+    exit
+fi
+mkdir -p "$WORK/tmp"
+export TMPDIR=$WORK/tmp
+[[ -f $WORK/prepared ]] || prep
+case $mode in
+    prep) ;;
+    pilot) both pilot pilot ;;
+    head) both head head_ ;;
+    controls) both controls controls ;;
+    one) shift; run_case "$@" ;;
+    main-case) both main main_case "$2" ;;
+    control-case) both controls control_case "$2" "$3" ;;
+    report) report ;;
+    all)
+        both pilot pilot
+        both controls controls
+        both head head_
+        report
+        ;;
+    *)
+        echo "unknown mode: $mode" >&2
+        exit 1
+        ;;
+esac

@@ -1,0 +1,35 @@
+#!/bin/busybox sh
+# The guest's init. It mounts the disk under test, runs one mode of the guest
+# program and powers off. The kernel command line carries the settings.
+/bin/busybox mkdir -p /proc /sys /dev /tmp /m
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+for word in $(cat /proc/cmdline); do
+    case $word in
+        mode=* | F=* | case=* | limit=* | layout=* | map=*) export "${word?}" ;;
+    esac
+done
+insmod /xfs.ko
+# Remove periodic writeback and journal commits. They could hide a missing sync.
+echo 0 > /proc/sys/vm/dirty_writeback_centisecs
+echo 360000 > /proc/sys/vm/dirty_expire_centisecs
+echo 720000 > /proc/sys/fs/xfs/xfssyncd_centisecs
+export O=rw
+[ "$F" = ext4 ] && export O=rw,commit=300
+cache=$(cat /sys/block/vda/queue/write_cache)
+echo "VM up $(uname -r) $F ${mode?}; vda cache: $cache fua=$(cat /sys/block/vda/queue/fua)"
+if [ "$mode" != check ]; then
+    mount -t "$F" -o "$O" /dev/vda /m || echo MOUNTFAIL
+    grep /m /proc/mounts
+fi
+case $mode in
+    run) /pc run "${case?}" "${limit?}" ;;
+    check) /pc check "${limit?}" ;;
+esac
+echo "pc exit $?"
+dmesg | grep -iE "corrupt|xfs.*error|ext4.*error|oops|BUG|WARN" | head -20
+echo "VM done"
+poweroff -f
