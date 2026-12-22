@@ -5,8 +5,9 @@
 //!
 //! Only called on an exclusively held regular file after sync and any
 //! required truncation. Make known shared ranges private before relying on
-//! overwrite capacity. This cannot protect against a snapshot taken later,
-//! unreported sharing or a thinly provisioned device.
+//! overwrite capacity, where the filesystem can. This cannot protect against
+//! a snapshot taken later, unreported sharing, a thinly provisioned device
+//! or a filesystem that writes every overwrite to new blocks.
 
 use rustix::fs::{FallocateFlags, fallocate};
 use rustix::io::Errno;
@@ -118,10 +119,14 @@ fn allocate(file: &File, start: u64, end: u64, flags: FallocateFlags) -> io::Res
         match fallocate(file, flags, start, end - start) {
             Err(Errno::INTR) => continue,
             Ok(()) => return Ok(()),
-            // Zero filling would destroy user data. Keep the fallback for
-            // filesystems without preallocation, but never silently accept
-            // an extent that we know still requires copy on write.
-            Err(Errno::OPNOTSUPP | Errno::NOSYS) if flags.is_empty() => return Ok(()),
+            // Zero filling would destroy user data, so a filesystem without
+            // preallocation keeps what it has. One that reports sharing and
+            // cannot end it (btrfs) puts every overwrite in new blocks, so
+            // no reservation could hold there anyway. Refusing the file
+            // would only make a copied database unopenable, and its source
+            // with it, since the source's blocks are shared too. An
+            // overwrite that later finds no space still stops the instance.
+            Err(Errno::OPNOTSUPP | Errno::NOSYS) => return Ok(()),
             Err(e) => return Err(e.into()),
         }
     }
@@ -215,14 +220,42 @@ mod tests {
             // A successful clone does not require physical block sharing.
             return;
         }
+        // btrfs reports the sharing and cannot end it. Ask on a second clone,
+        // so that the copy is still shared when `restore` meets it.
+        let probe = File::create_new(dir.path().join("probe")).unwrap();
+        rustix::fs::ioctl_ficlone(&probe, &source).unwrap();
+        let can_unshare = !matches!(
+            fallocate(&probe, FallocateFlags::UNSHARE_RANGE, 0, end),
+            Err(Errno::OPNOTSUPP | Errno::NOSYS)
+        );
         restore(&copy, end).unwrap();
         copy.sync_all().unwrap();
-        ranges(&copy, 0, end, |a, b, _| {
-            panic!("still unreserved at {a}..{b}")
-        })
-        .unwrap();
+        if can_unshare {
+            ranges(&copy, 0, end, |a, b, _| {
+                panic!("still unreserved at {a}..{b}")
+            })
+            .unwrap();
+        }
+        for file in [&copy, &source] {
+            let mut got = vec![0; bytes.len()];
+            file.read_exact_at(&mut got, 0).unwrap();
+            assert_eq!(got, bytes);
+        }
+    }
+
+    #[test]
+    fn a_refused_unshare_leaves_the_file_usable() {
+        let dir = super::super::tests::temp_dir();
+        let f = File::create_new(dir.path().join("plain")).unwrap();
+        let bytes = vec![0x5b; 64 * 1024];
+        let end = bytes.len() as u64;
+        f.write_all_at(&bytes, 0).unwrap();
+        f.sync_all().unwrap();
+        // ext4 and tmpfs refuse the request and XFS grants it. Neither is an error.
+        allocate(&f, 0, end, FallocateFlags::UNSHARE_RANGE).unwrap();
+        restore(&f, end).unwrap();
         let mut got = vec![0; bytes.len()];
-        copy.read_exact_at(&mut got, 0).unwrap();
+        f.read_exact_at(&mut got, 0).unwrap();
         assert_eq!(got, bytes);
     }
 
