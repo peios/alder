@@ -176,7 +176,7 @@ fn dropping_a_store_writes_its_whole_range_even_at_snapshot_isolation() {
 #[test]
 fn a_late_space_refusal_preserves_the_private_tree() {
     let mut options = Options::default();
-    options.data_file_bytes = 8 * 4096;
+    options.data_file_bytes = alder::FILE_HEADER_BYTES + 6 * 4096;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let db = options.create(&path).unwrap();

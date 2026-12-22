@@ -341,22 +341,29 @@ pub(super) fn read(d: &dyn Device, tip: Tip, through: u64) -> Result<Option<(Tip
     )
 }
 
-/// Modest geometric growth. On a small or almost full disk retry the exact
-/// reservation before returning pressure. A failed flush is never retried.
+/// Modest geometric growth of the space after the headers. On a small or
+/// almost full disk retry the exact reservation before returning pressure.
+/// A failed flush is never retried.
 fn grow(d: &dyn Device, file: FileId, old: u64, need: u64, limit: u64) -> Result<u64> {
     if need <= old {
         return Ok(old);
     }
+    let start = match file {
+        FileId::Data => DATA_START,
+        FileId::Log => LOG_START,
+    };
+    let (used, needed) = (old - start, need - start);
     // Two working blocks accommodate an initial tree and a copy, or
     // two small commits. Catch up to the normal growth schedule when
     // the database outgrows that first allocation.
-    let target = if old == 2 * BLOCK && need <= 4 * BLOCK {
-        4 * BLOCK
-    } else if old < 10 * BLOCK {
-        10 * BLOCK
-    } else {
-        old + (old / 2).clamp(8 * BLOCK, 1024 * BLOCK)
-    };
+    let target = start
+        + if used == 0 && needed <= 2 * BLOCK {
+            2 * BLOCK
+        } else if used < 8 * BLOCK {
+            8 * BLOCK
+        } else {
+            used + (used / 2).clamp(8 * BLOCK, 1024 * BLOCK)
+        };
     let wanted = need.max(target).next_multiple_of(BLOCK).min(limit);
     let mut n = wanted;
     loop {

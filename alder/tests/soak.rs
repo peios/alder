@@ -628,8 +628,8 @@ fn options(cfg: &Config, round: u64) -> Options {
         .chance(50)
         .then(|| Duration::from_millis(100 + rng.below(900)));
     o.group_size = 1 + rng.below(32) as usize;
-    o.data_file_bytes = 64 << 20;
-    o.log_file_bytes = 2 << 20;
+    o.data_file_bytes = alder::FILE_HEADER_BYTES + (64 << 20);
+    o.log_file_bytes = alder::FILE_HEADER_BYTES + (2 << 20);
     if round % 4 >= 2 {
         o.page_checks = alder::PageChecks::OnRead;
     }

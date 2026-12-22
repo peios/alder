@@ -17,10 +17,12 @@ use std::fs;
 use std::path::Path;
 
 const PAGE: u64 = 4096;
-const HEADERS: u64 = 2 * PAGE;
-/// One extended copy area. Two follow the headers.
+/// Space before the first frame in either layout.
+const HEADERS: u64 = alder::FILE_HEADER_BYTES;
+/// Where the two copies of the log header start.
+const COPIES: [u64; 2] = [0, HEADERS / 2];
+/// One extended copy area. One follows each copy of the header.
 const AREA: u64 = 64 << 10;
-const EXTENDED_START: u64 = HEADERS + 2 * AREA;
 const BOTH: [LogLayout; 2] = [LogLayout::Compact, LogLayout::Extended];
 
 /// A private directory under this package's target directory.
@@ -54,7 +56,11 @@ fn copy_pair(from: &Path, to: &Path) {
 /// Both extended copy areas as the log file now holds them. Coverage guard.
 fn copy_areas(path: &Path) -> Vec<u8> {
     let log = fs::read(path.join("wal.alder")).unwrap();
-    log[HEADERS as usize..EXTENDED_START as usize].to_vec()
+    COPIES
+        .iter()
+        .flat_map(|copy| &log[(copy + PAGE) as usize..(copy + PAGE + AREA) as usize])
+        .copied()
+        .collect()
 }
 
 fn value(len: usize, tag: u8) -> Vec<u8> {
@@ -94,18 +100,21 @@ fn pending(options: &Options, path: &Path) -> Database {
 #[test]
 fn layout_requests_are_checked_before_anything_changes() {
     let dir = scratch();
-    let mut tight = with(Some(LogLayout::Extended));
-    tight.log_file_bytes = EXTENDED_START;
-    assert!(matches!(
-        tight.create(dir.path().join("tight")),
-        Err(Error::Invalid(_))
-    ));
-    assert!(!dir.path().join("tight").exists());
-    tight.log_file_bytes = EXTENDED_START + PAGE;
-    let db = tight.create(dir.path().join("fits")).unwrap();
-    assert_eq!(db.stats().log_layout, Some(LogLayout::Extended));
-    assert_eq!(db.stats().log_file_bytes, EXTENDED_START);
-    drop(db);
+    for layout in BOTH {
+        let mut tight = with(Some(layout));
+        tight.log_file_bytes = HEADERS;
+        assert!(matches!(
+            tight.create(dir.path().join("tight")),
+            Err(Error::Invalid(_))
+        ));
+        assert!(!dir.path().join("tight").exists());
+        tight.log_file_bytes = HEADERS + PAGE;
+        let db = tight
+            .create(dir.path().join(format!("fits-{layout:?}")))
+            .unwrap();
+        assert_eq!(db.stats().log_layout, Some(layout));
+        assert_eq!(db.stats().log_file_bytes, HEADERS);
+    }
 
     // Memory-only databases have no layout and accept no request for one.
     assert_eq!(Database::memory().unwrap().stats().log_layout, None);
@@ -123,9 +132,6 @@ fn layout_requests_are_checked_before_anything_changes() {
         let wanted = everything(&db);
         drop(db);
         let before = files(&path);
-        if layout == LogLayout::Extended {
-            assert!(before[1].len() as u64 >= EXTENDED_START);
-        }
         let other = if layout == LogLayout::Extended {
             LogLayout::Compact
         } else {
@@ -136,13 +142,12 @@ fn layout_requests_are_checked_before_anything_changes() {
             Err(Error::Invalid(_))
         ));
         assert_eq!(files(&path), before, "a refused open changed {layout:?}");
-        if layout == LogLayout::Extended {
-            // Enough for a compact log, but not for these copy areas.
-            let mut small = with(None);
-            small.log_file_bytes = 32 * PAGE;
-            assert!(matches!(small.open(&path), Err(Error::Invalid(_))));
-            assert_eq!(files(&path), before);
-        }
+        // A limit below the log that is already there.
+        let mut small = with(None);
+        small.log_file_bytes = HEADERS + PAGE;
+        assert!((before[1].len() as u64) > small.log_file_bytes);
+        assert!(matches!(small.open(&path), Err(Error::Limit(_))));
+        assert_eq!(files(&path), before);
         let db = with(Some(layout)).open(&path).unwrap();
         assert_eq!(db.stats().log_layout, Some(layout));
         assert_eq!(everything(&db), wanted);
@@ -160,22 +165,20 @@ fn short_log_files_are_refused_without_repair() {
     for layout in BOTH {
         let source = dir.path().join(format!("{layout:?}"));
         drop(pending(&with(Some(layout)), &source));
-        let lengths: &[u64] = if layout == LogLayout::Extended {
-            // Inside the headers, inside each copy area, just short of the
-            // first frame and without any frame at all.
-            &[
-                0,
-                PAGE,
-                HEADERS,
-                HEADERS + PAGE,
-                HEADERS + AREA,
-                EXTENDED_START - PAGE,
-                EXTENDED_START,
-            ]
-        } else {
-            &[0, PAGE, HEADERS - 1, HEADERS]
-        };
-        for &len in lengths {
+        // Inside the first header, inside its copy area, between the two
+        // headers, inside the second header and its copy area, just short
+        // of the first frame and without any frame at all.
+        let lengths = [
+            0,
+            PAGE,
+            PAGE + AREA / 2,
+            COPIES[1],
+            COPIES[1] + PAGE,
+            COPIES[1] + PAGE + AREA,
+            HEADERS - 1,
+            HEADERS,
+        ];
+        for len in lengths {
             let path = dir.path().join(format!("{layout:?}-{len}"));
             copy_pair(&source, &path);
             fs::File::options()
@@ -374,7 +377,7 @@ fn backup_keeps_the_source_layout_unless_told_otherwise() -> Result<()> {
         }
 
         let mut tight = with(Some(LogLayout::Extended));
-        tight.log_file_bytes = EXTENDED_START;
+        tight.log_file_bytes = HEADERS;
         let refused = dir.path().join(format!("{layout:?}-refused"));
         assert!(matches!(
             view.backup_with(&refused, &tight),
@@ -399,8 +402,7 @@ fn restore_keeps_the_layout_of_an_extended_copy() -> Result<()> {
     // The newest witness confirms a medium frame through its copy area.
     // Confirm the process commit first, so the medium one has no weak prefix.
     db.sync()?;
-    let area = HEADERS as usize..EXTENDED_START as usize;
-    let before = files(&archive)[1][area.clone()].to_vec();
+    let before = copy_areas(&archive);
     let rows = db.store("rows")?;
     let mut tx = db.write()?;
     tx.put(&rows, "last", value(20_000, 5))?;
@@ -409,7 +411,7 @@ fn restore_keeps_the_layout_of_an_extended_copy() -> Result<()> {
     let position = db.read_durable()?.durable_position().unwrap();
     drop(db);
     let after = files(&archive);
-    assert!(after[1][area] != before[..], "no copy was written");
+    assert!(copy_areas(&archive) != before, "no copy was written");
 
     let refused = dir.path().join("refused");
     assert!(matches!(
@@ -417,10 +419,10 @@ fn restore_keeps_the_layout_of_an_extended_copy() -> Result<()> {
         Err(Error::Invalid(_))
     ));
     let mut small = with(None);
-    small.log_file_bytes = 32 * PAGE;
+    small.log_file_bytes = HEADERS + PAGE;
     assert!(matches!(
         small.restore(&archive, &refused),
-        Err(Error::Invalid(_))
+        Err(Error::Limit(_))
     ));
     assert!(!refused.exists());
     assert_eq!(files(&archive), after);

@@ -11,7 +11,7 @@ fn racing_multi_store_updates_preserve_snapshots_and_commit_stamps() {
     let mut options = Options::default();
     options.dirty_bytes = 160 << 10;
     options.cache_bytes = 64 << 10;
-    options.log_file_bytes = 128 << 10;
+    options.log_file_bytes = alder::FILE_HEADER_BYTES + (120 << 10);
     let db = options.create(&path).unwrap();
     let mut setup = db.write().unwrap();
     let people = setup.create_store("people").unwrap();

@@ -79,7 +79,7 @@ prep() {
     touch "$WORK/prepared"
 }
 
-# Name, steps, log limit in KiB, layout, allocation map. guest.rs explains the steps.
+# Name, steps, room for log frames in KiB, layout, allocation map. guest.rs explains the steps.
 cases() {
     local upkeep='s60*4,k,s8*16,w24,c,w16,s8,t,w8,m12,s8,p8,w16,r,s8,k,t,s8'
     local overlap='s12,k,w8,w24,k,w32,k,s16,w60,k,s8,w8,w12,k,w32'

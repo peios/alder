@@ -113,9 +113,9 @@ fn map_never_overwrites_required_redo_during_checkpoint() {
 fn verification_checks_both_headers_and_the_complete_active_log() {
     for (file, offset) in [
         (Data, 0),
-        (Data, BLOCK),
+        (Data, GUARD),
         (Wal, 0),
-        (Wal, BLOCK),
+        (Wal, GUARD),
         (Wal, LOG_START),
         (Wal, LOG_START + BLOCK),
     ] {

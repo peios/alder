@@ -55,5 +55,10 @@ pub use write::{Transaction, WriteTransaction};
 /// An unusually deep combination of nested prefixes and wide keys can
 /// still hit the tree's independent limit of 128 physical levels.
 pub const MAX_KEY_SIZE: usize = format::INTERNAL_KEY - 16;
+/// Bytes at the start of each database file that hold the two copies of its
+/// header. [Options::data_file_bytes] and [Options::log_file_bytes] include
+/// them.
+pub const FILE_HEADER_BYTES: u64 = storage::DATA_START;
+const _: () = assert!(storage::DATA_START == storage::LOG_START);
 /// Maximum length of a value, subject to transaction and memory budgets.
 pub const MAX_VALUE_SIZE: usize = format::MAX_VALUE;

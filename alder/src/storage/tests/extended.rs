@@ -5,7 +5,7 @@ use crate::LogLayout::{Compact, Extended};
 use crate::format::hash;
 
 const AREA: u64 = 64 << 10;
-const START: u64 = LOG_START + 2 * AREA;
+const START: u64 = LOG_START;
 const OPT: Limits = Limits {
     layout: Some(Extended),
     ..LIMITS
@@ -27,7 +27,7 @@ fn value(tag: u8, n: usize) -> Changes {
 
 fn offsets(slot: usize) -> (u64, u64) {
     let slot = slot as u64;
-    (slot * BLOCK, LOG_START + slot * AREA)
+    (slot * GUARD, slot * GUARD + BLOCK)
 }
 
 fn cold(t: &Trial) -> Image {
@@ -40,11 +40,11 @@ fn new_layout_is_explicit_and_mismatches_fail_before_recovery() {
     t.append(&batch(1), 1, true).unwrap();
     let image = cold(&t);
     for file in [Data, Wal] {
-        for at in [0, BLOCK] {
-            assert_eq!(image.read(file, at + 8, 4), 3u32.to_le_bytes());
+        for at in [0, GUARD] {
+            assert_eq!(image.read(file, at + 8, 4), 5u32.to_le_bytes());
             let mut bad = image.clone();
             let mut header = bad.read(file, at, BLOCK_SIZE);
-            header[8..12].copy_from_slice(&4u32.to_le_bytes());
+            header[8..12].copy_from_slice(&6u32.to_le_bytes());
             let (body, seal) = header.split_at_mut(BLOCK_SIZE - 16);
             seal.copy_from_slice(&hash(body));
             bad.overwrite(file, at, &header);

@@ -35,8 +35,14 @@ use std::time::Duration;
 use std::{io, thread};
 
 pub(crate) const BLOCK: u64 = BLOCK_SIZE as u64;
-pub(crate) const DATA_START: u64 = 2 * BLOCK;
-pub(crate) const LOG_START: u64 = 2 * BLOCK;
+/// Each copy of a file's header has a region of this size to itself, and
+/// nothing else is ever written there. The copy sits at the start of its
+/// region, followed in an extended log by its frame copy. A torn write
+/// that also destroys the storage around it therefore reaches one copy at
+/// most. The fault tests cover aligned units of up to 512 KiB.
+pub(crate) const GUARD: u64 = 1 << 20;
+pub(crate) const DATA_START: u64 = 2 * GUARD;
+pub(crate) const LOG_START: u64 = 2 * GUARD;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
@@ -56,12 +62,7 @@ impl Limits {
             || self.log < LOG_START + BLOCK
         {
             return Err(Error::Invalid(
-                "file limits must be multiples of 4096 and at least 12288",
-            ));
-        }
-        if self.log < self.layout.unwrap_or_default().start() + BLOCK {
-            return Err(Error::Invalid(
-                "log limit too small for the selected layout",
+                "file limits must be multiples of 4096 with room for a block after the headers",
             ));
         }
         Ok(())
@@ -154,6 +155,7 @@ impl Storage {
         log::Verified,
     )> {
         limits.validate()?;
+        meta::refuse_older(d)?;
         log::check_lengths(d, DATA_START, LOG_START, limits)?;
         let selected = Anchor::latest(d)?;
         let anchor = selected.record;
@@ -162,14 +164,6 @@ impl Storage {
             return Err(Error::Invalid(
                 "log layout differs from the existing database",
             ));
-        }
-        Limits {
-            layout: Some(layout),
-            ..limits
-        }
-        .validate()?;
-        if layout != LogLayout::Compact {
-            log::check_lengths(d, DATA_START, layout.start(), limits)?;
         }
         let witnesses = Witness::latest(d)?;
         let proof = witnesses.record;

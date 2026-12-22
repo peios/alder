@@ -256,7 +256,7 @@ fn helper() {
         "recover" => {
             say("opening", "");
             let started = Instant::now();
-            let db = open_retry(&race_options(named(&arg)), &path);
+            let db = open_retry(&race_options(), &path);
             say("opened", &started.elapsed().as_micros().to_string());
             hold(&db)
         }
@@ -359,21 +359,12 @@ fn child_maintain(path: &Path, stop: &str) -> ! {
     hold(&db)
 }
 
-/// Small log so ordinary commits force implicit checkpoints. Both layouts
-/// get the same usable log space. The layout itself is left to recovery.
-fn race_options(layout: LogLayout) -> Options {
+/// Small log so ordinary commits force implicit checkpoints. The layout
+/// itself is left to recovery.
+fn race_options() -> Options {
     let mut o = Options::default();
-    o.log_file_bytes = 32 * 4096 + copy_areas(layout);
+    o.log_file_bytes = alder::FILE_HEADER_BYTES + 30 * 4096;
     o
-}
-
-/// Bytes an extended log reserves after its two headers.
-fn copy_areas(layout: LogLayout) -> u64 {
-    if layout == LogLayout::Extended {
-        2 * AREA
-    } else {
-        0
-    }
 }
 
 /// Whether either extended copy area holds anything. A new extended log
@@ -381,7 +372,12 @@ fn copy_areas(layout: LogLayout) -> u64 {
 /// only: it reads the private file layout.
 fn copy_areas_used(path: &Path) -> bool {
     let log = std::fs::read(path.join("wal.alder")).unwrap();
-    log[8192..8192 + 2 * AREA as usize].iter().any(|b| *b != 0)
+    // One area follows each 4096-byte header. The headers are half the
+    // reserved space apart.
+    [0, alder::FILE_HEADER_BYTES / 2].iter().any(|header| {
+        let area = (header + 4096) as usize;
+        log[area..area + AREA as usize].iter().any(|b| *b != 0)
+    })
 }
 
 fn medium_value() -> Vec<u8> {
@@ -405,7 +401,7 @@ fn name(layout: LogLayout) -> &'static str {
 }
 
 fn child_race(path: &Path, layout: LogLayout) -> ! {
-    let db = Arc::new(open_retry(&race_options(layout), path));
+    let db = Arc::new(open_retry(&race_options(), path));
     let l = Arc::new(Ledger::find(&db.read().unwrap()));
     let start = db.read_durable().unwrap().durable_position().unwrap();
     say("position", &hex(&start.encode()));
@@ -950,7 +946,7 @@ fn race(rounds: usize, acks_per_round: usize, chosen: Option<LogLayout>) {
     let (mut jitter, seeded) = Jitter::new();
     let layout = chosen.unwrap_or(seeded);
     eprintln!("{layout:?} log");
-    ledger_database(&with_layout(layout, race_options(layout)), &path);
+    ledger_database(&with_layout(layout, race_options()), &path);
     let acked = Arc::new(Mutex::new(BTreeMap::<u8, u32>::new()));
     let (mut in_flight, mut killed_in_recovery, mut recovered_before_kill) = (0, 0, 0);
     let (mut longest_open, mut window) = (0, 1000u64);
@@ -1010,7 +1006,7 @@ fn race(rounds: usize, acks_per_round: usize, chosen: Option<LogLayout>) {
             }
         }
 
-        let db = open_retry(&race_options(layout), &path);
+        let db = open_retry(&race_options(), &path);
         assert_eq!(db.stats().log_layout, Some(layout));
         assert_eq!(db.id(), start.database());
         let view = db.read().unwrap();
@@ -1046,13 +1042,13 @@ fn race(rounds: usize, acks_per_round: usize, chosen: Option<LogLayout>) {
         acked.insert(PARENT, n);
         let settled = capture(&db.read().unwrap());
         drop(db);
-        let again = open_retry(&with_layout(layout, race_options(layout)), &path);
+        let again = open_retry(&with_layout(layout, race_options()), &path);
         assert_eq!(capture(&again.read().unwrap()), settled);
         if round % 10 == 9 {
             eprintln!("round {} recovered", round + 1);
         }
     }
-    let db = open_retry(&race_options(layout), &path);
+    let db = open_retry(&race_options(), &path);
     let stats = db.stats();
     let logical: usize = everything(&db.read().unwrap())
         .values()

@@ -2,6 +2,7 @@
 // apart from reading the log file to report frames and witness states.
 //   pc run CASE LIMIT_KIB   record a scripted history, markers on /dev/vdb
 //   pc check LIMIT_KIB      recover crash images, report, repeat
+// LIMIT_KIB is the room for log frames, after the file's headers.
 // CASE is a comma list: sN durable frame of N KiB (N! exactly full, N- one
 // byte into the last block), wN weak frame, gNxK a small leader followed by a
 // real group of K concurrent writers totalling N KiB, k checkpoint, y sync,
@@ -25,12 +26,11 @@ fn layout() -> LogLayout {
         _ => panic!("bad layout"),
     }
 }
-fn start() -> u64 {
-    if layout() == LogLayout::Extended {
-        8192 + 2 * 65536
-    } else {
-        8192
-    }
+/// Where the log's frames start.
+const START: u64 = FILE_HEADER_BYTES;
+/// Where copy `slot` of the log header starts. An extended copy area follows it.
+fn header(slot: u64) -> u64 {
+    slot * (FILE_HEADER_BYTES / 2)
 }
 #[repr(align(4096))]
 struct Page([u8; 4096]);
@@ -142,7 +142,7 @@ fn options(limit_kib: u64) -> Options {
     if std::env::var("map").unwrap() == "1" {
         o.page_checks = PageChecks::OnRead;
     }
-    o.log_file_bytes = limit_kib << 10;
+    o.log_file_bytes = FILE_HEADER_BYTES + (limit_kib << 10);
     o
 }
 fn fill<M>(db: &Database, w: &mut Transaction<M>, x: Tx) -> Result<()> {
@@ -312,7 +312,7 @@ fn run(case: &str, limit: u64) {
         let wal = File::open(WAL).unwrap();
         while used < s.log_used {
             let mut h = [0; 96];
-            wal.read_exact_at(&mut h, start() + used).unwrap();
+            wal.read_exact_at(&mut h, START + used).unwrap();
             let n = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().unwrap());
             assert_eq!(&h[..4], b"ALDR");
             m.say(&format!("G {i} {} {}", n(24) - n(16) + 1, n(72) / 1024));
@@ -333,14 +333,14 @@ fn witnesses() -> String {
     let mut out = Vec::new();
     for slot in 0..2u64 {
         let mut h = vec![0; 4096];
-        if f.read_exact_at(&mut h, slot * 4096).is_err() || !sealed(&h) {
+        if f.read_exact_at(&mut h, header(slot)).is_err() || !sealed(&h) {
             out.push((0, "torn".to_string()));
             continue;
         }
         let n = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().unwrap());
         assert_eq!(
             h[8],
-            if layout() == LogLayout::Compact { 2 } else { 3 },
+            if layout() == LogLayout::Compact { 4 } else { 5 },
             "log format version"
         );
         let frame = |at: u64, len: u64| {
@@ -362,7 +362,7 @@ fn witnesses() -> String {
             let len = n(96);
             format!(
                 "ext.area_{}.log_{}",
-                frame(8192 + slot * 65536, len),
+                frame(header(slot) + 4096, len),
                 frame(n(48) - len, len)
             )
         } else if h[88..4080].iter().any(|b| *b != 0) {

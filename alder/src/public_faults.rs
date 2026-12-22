@@ -15,7 +15,7 @@ use crate::campaign::with_store_ids;
 use crate::device::FileId;
 use crate::device::FileId::{Data, Log};
 use crate::fault::{
-    Call, CrashPoint, Fault, FaultDevice, Image, Interruption, Plan, Survivors, Trace,
+    Call, Collateral, CrashPoint, Fault, FaultDevice, Image, Interruption, Plan, Survivors, Trace,
 };
 use crate::{
     Database, DatabaseId, Durability, Error, LogLayout, MaintenanceOptions, Options, Position,
@@ -30,7 +30,10 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
 const PAGE: u64 = 4096;
-const HEADERS: u64 = 2 * PAGE;
+/// Where the frames start in either layout.
+const HEADERS: u64 = crate::storage::LOG_START;
+/// The distance between the two copies of a header.
+const APART: u64 = crate::storage::GUARD;
 /// One extended copy area, as storage lays it out after the headers. A test that gives an extended
 /// log less room than this fails at creation.
 const AREA: u64 = 64 << 10;
@@ -91,12 +94,8 @@ fn sized(layout: LogLayout) -> Options {
 
 /// Room for three pages of log in either layout, so that ordinary commits force checkpoints.
 fn tight(layout: LogLayout) -> Options {
-    let start = match layout {
-        Extended => HEADERS + 2 * AREA,
-        _ => HEADERS,
-    };
     Options {
-        log_file_bytes: start + 3 * PAGE,
+        log_file_bytes: HEADERS + 3 * PAGE,
         ..sized(layout)
     }
 }
@@ -108,7 +107,7 @@ fn layout(options: &Options) -> LogLayout {
 /// Both witness slots. A slot rewritten with [`EXTERNAL`] has just written its own copy area.
 fn witnesses(device: &FaultDevice) -> [Vec<u8>; 2] {
     let image = device.image();
-    [0, 1].map(|slot| image.read(Log, slot * PAGE, PAGE as usize))
+    [0, 1].map(|slot| image.read(Log, slot * APART, PAGE as usize))
 }
 
 fn start(device: &FaultDevice, options: &Options) -> Result<Database> {
@@ -659,6 +658,78 @@ fn interruptions(layout: LogLayout) {
     assert!(first > 300 && again > 1000 && later > 300);
 }
 
+/// Names the case being checked if the check panics.
+struct Checking<T: std::fmt::Debug>(T);
+
+impl<T: std::fmt::Debug> Drop for Checking<T> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("while checking {:?}", self.0);
+        }
+    }
+}
+
+/// Some storage replaces a larger unit than the sectors it was given, and a power loss during
+/// such a write can destroy the whole unit. The two copies of each header are far enough apart
+/// that no unit of up to 512 KiB holds both, wherever units start. So a loss while one copy is
+/// being written leaves the other, and recovery finds what an ordinary power loss would leave.
+/// Reopening rewrites the destroyed copy, and losing power during that is checked the same way.
+#[test]
+fn a_header_write_that_destroys_its_surroundings_leaves_the_other_copy() {
+    let damage: Vec<Collateral> = [16 << 10, 128 << 10, 512 << 10]
+        .into_iter()
+        .flat_map(|unit| {
+            [0, 512, PAGE, unit / 2, unit - PAGE].map(|phase| Collateral {
+                unit,
+                phase,
+                below: HEADERS,
+            })
+        })
+        .collect();
+    let survivors = [
+        Survivors::Nothing,
+        Survivors::Everything,
+        Survivors::Torn(1),
+        Survivors::Torn(2),
+    ];
+    for layout in [Compact, Extended] {
+        let medium = if layout == Extended { 21 } else { 5 };
+        let mut run = Run::new(&sized(layout));
+        for op in [
+            Op::Commit(1, Durable),
+            Op::Commit(3, Process),
+            Op::Checkpoint,
+            Op::Commit(medium, Durable),
+            Op::Commit(6, Process),
+            Op::Maintain(&[10, 12, 15]),
+            Op::Wide(2),
+            Op::Commit(16, Durable),
+            Op::Checkpoint,
+            Op::Commit(7, Durable),
+        ] {
+            run.apply(op).unwrap();
+        }
+        assert_eq!(run.copies > 0, layout == Extended);
+        let (mut first, mut again) = (0, 0);
+        let trace = run.device.trace();
+        trace.collateral_losses(&survivors, &damage, |point, unit, image| {
+            let _case = Checking((layout, point, unit));
+            let next = run.recover(point, image);
+            first += 1;
+            if first % 23 == 0 {
+                let trace = next.device.trace();
+                trace.collateral_losses(&survivors[..2], &damage, |point, unit, image| {
+                    let _case = Checking(("during recovery", point, unit));
+                    next.recover(point, image);
+                    again += 1;
+                });
+            }
+        });
+        eprintln!("{layout:?}: {first} losses, {again} during recovery");
+        assert!(first > 1000 && again > 3000);
+    }
+}
+
 /// The ways one call can fail. Growth reports a full disk unless told otherwise.
 fn failures(call: Call, index: usize) -> Vec<Fault> {
     let fault = Fault::any().after(index);
@@ -847,7 +918,7 @@ fn interrupted_open_can_complete_an_unacknowledged_commit() {
         run.apply(Op::Commit(2, Durable)).unwrap();
         let new = witnesses(&run.device);
         let slot = usize::from(new[0] == old[0]);
-        let offset = slot as u64 * PAGE;
+        let offset = slot as u64 * APART;
         let point = CrashPoint {
             cut: run.device.position() - 1,
             interruption: Interruption::Power(Survivors::Nothing),

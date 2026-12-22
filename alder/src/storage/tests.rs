@@ -251,7 +251,7 @@ fn encoder_is_bound_to_the_whole_group_and_never_publishes() -> Result<()> {
 #[test]
 fn reject_an_old_split_policy_before_repair_or_replay() {
     for file in [Data, Wal] {
-        for slot in [0, BLOCK] {
+        for slot in [0, GUARD] {
             let mut image = empty();
             let mut raw = image.read(file, slot, BLOCK_SIZE);
             raw[12..16].copy_from_slice(&1u32.to_le_bytes());
@@ -582,7 +582,7 @@ fn failed_growth_is_precommit_and_storage_can_continue() {
     ));
     assert!(!t.disk.stopped());
     t.check(0);
-    t.dev.set_capacity(1 << 20);
+    t.dev.set_capacity(DATA_START + LOG_START + (1 << 20));
     t.append(&batch(1), 1, true).unwrap();
     t.seal().unwrap();
     let d = t.dev.image();

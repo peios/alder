@@ -99,7 +99,7 @@ fn no_gap_no_foreign_frame_and_no_ignored_read_error() {
     // A buggy writer with a good outer seal but a damaged copy.
     let mut broken = image.clone();
     let slot = Witness::latest(&t.dev).unwrap().slot;
-    let offset = slot as u64 * BLOCK;
+    let offset = meta::header(slot);
     let mut raw = broken.read(Wal, offset, BLOCK_SIZE);
     raw[92] ^= 1;
     let seal = hash(&raw[..BLOCK_SIZE - 16]);
@@ -175,7 +175,7 @@ fn a_torn_witness_cannot_be_completed_by_a_write_in_a_new_epoch() {
     t.append(&change(2, 8), 2, true).unwrap();
     let mut first = t.dev.image().after_power_loss(Survivors::Nothing);
     let current = Witness::latest(&t.dev).unwrap().slot;
-    let slot = (1 - current) as u64 * BLOCK;
+    let slot = meta::header(1 - current);
     t.append(&change(3, 8), 3, true).unwrap();
     let lost = t.dev.image().read(Wal, slot, BLOCK_SIZE);
     // Lose the entire primary. The alternate header survives, except
@@ -211,7 +211,7 @@ fn all_sector_subsets_across_a_recovery_and_another_interruption() {
     t.append(&change(1, 3871), 1, true).unwrap();
     t.append(&change(2, 8), 2, true).unwrap();
     let old = t.dev.image();
-    let first_offset = (1 - Witness::latest(&t.dev).unwrap().slot) as u64 * BLOCK;
+    let first_offset = meta::header(1 - Witness::latest(&t.dev).unwrap().slot);
     let a = old.read(Wal, first_offset, BLOCK_SIZE);
     t.append(&change(3, 8), 3, true).unwrap();
     let new = t.dev.image();
@@ -248,7 +248,7 @@ fn all_sector_subsets_across_a_recovery_and_another_interruption() {
                         .append(&change(n + 1, width), u64::from(n) + 1, true)
                         .unwrap();
                 }
-                let second_offset = Witness::latest(&restarted.dev).unwrap().slot as u64 * BLOCK;
+                let second_offset = meta::header(Witness::latest(&restarted.dev).unwrap().slot);
                 let after = restarted.dev.image();
                 let c = before.read(Wal, second_offset, BLOCK_SIZE);
                 let d = after.read(Wal, second_offset, BLOCK_SIZE);
@@ -278,32 +278,32 @@ fn all_sector_subsets_across_a_recovery_and_another_interruption() {
     eprintln!("{checked} combinations of interrupted witnesses");
 }
 
+/// Versions 1 to 3 kept both copies of each header in the first two blocks of files that could be
+/// as short as two blocks. Such a database is named as unsupported, and nothing is written.
 #[test]
-fn upgrade_is_recoverable_and_leaves_no_downgrade_slot() {
-    let mut older = empty();
-    for slot in 0..2 {
-        let offset = slot * BLOCK;
-        let mut raw = older.read(Wal, offset, BLOCK_SIZE);
-        raw[8..12].copy_from_slice(&1u32.to_le_bytes());
-        let seal = hash(&raw[..BLOCK_SIZE - 16]);
-        raw[BLOCK_SIZE - 16..].copy_from_slice(&seal);
-        older.overwrite(Wal, offset, &raw);
-    }
-    let mut upgraded = open(older).unwrap();
-    for crash in upgraded.dev.trace().crashes(cuts()) {
-        let t = open(crash.image).unwrap_or_else(|e| panic!("{:?}: {e}", crash.point));
-        assert_eq!(t.disk.seq(), 0);
-        for offset in [0, BLOCK] {
-            assert_eq!(t.dev.image().read(Wal, offset + 8, 4), 2u32.to_le_bytes());
+fn an_older_layout_is_refused_before_any_write() {
+    let current = empty();
+    for (anchor, witness) in [(1u32, 1u32), (1, 2), (3, 3)] {
+        // Whether the files kept their short length or were copied into longer ones.
+        for len in [4 * BLOCK, DATA_START + BLOCK] {
+            let older = FaultDevice::new(Image::empty());
+            for (file, version) in [(Data, anchor), (Wal, witness)] {
+                let mut raw = current.read(file, 0, BLOCK_SIZE);
+                raw[8..12].copy_from_slice(&version.to_le_bytes());
+                let seal = hash(&raw[..BLOCK_SIZE - 16]);
+                raw[BLOCK_SIZE - 16..].copy_from_slice(&seal);
+                older.grow(file, len).unwrap();
+                older.write(file, 0, &raw).unwrap();
+                older.write(file, BLOCK, &raw).unwrap();
+                older.sync(file).unwrap();
+            }
+            let d = FaultDevice::new(older.image().after_power_loss(Survivors::Nothing));
+            assert!(matches!(
+                start(d.clone(), LIMITS),
+                Err(Error::UnsupportedFormat)
+            ));
+            assert_eq!(d.position(), 0);
         }
-    }
-    upgraded.append(&change(1, 1), 1, true).unwrap();
-    let _ = syncs(&mut upgraded, 2, 4800, true);
-    for offset in [0, BLOCK] {
-        assert_eq!(
-            upgraded.dev.image().read(Wal, offset + 8, 4),
-            2u32.to_le_bytes()
-        );
     }
 }
 
@@ -313,7 +313,7 @@ fn a_second_interruption_during_header_repair_cannot_poison_the_next_epoch() {
     t.append(&change(1, 3871), 1, true).unwrap();
     t.append(&change(2, 8), 2, true).unwrap();
     let mut lost = t.dev.image();
-    let slot = (1 - Witness::latest(&t.dev).unwrap().slot) as u64 * BLOCK;
+    let slot = meta::header(1 - Witness::latest(&t.dev).unwrap().slot);
     let old = lost.read(Wal, slot, BLOCK_SIZE);
     t.append(&change(3, 8), 3, true).unwrap();
     let new = t.dev.image().read(Wal, slot, BLOCK_SIZE);

@@ -71,10 +71,11 @@
 //!
 //! Calls are serialised. The simulator cannot reveal code that wrongly relies on a `sync` covering
 //! a write which had not yet returned, and traces are only reproducible when the calls arrive in
-//! the same order. It does not model storage that lies about a successful `sync`, changes sectors
-//! that were not written, or returns stale bytes from newly grown space. Use [`Image::overwrite`]
-//! to damage an image deliberately. Crash cases are samples, except where [`Plan::samples`] allows
-//! every subset of whole unsynced operations.
+//! the same order. It does not model storage that lies about a successful `sync` or returns stale
+//! bytes from newly grown space. Sectors that were not written change only under [`Collateral`],
+//! which is not part of a [`Plan`]. Use [`Image::overwrite`] to damage an image deliberately. Crash
+//! cases are samples, except where [`Plan::samples`] allows every subset of whole unsynced
+//! operations.
 //!
 //! Files may only be truncated to a whole sector. Evicting the cache after a failed `sync` leaves
 //! sectors past an unsynced truncation alone. Restoring the reservation of a sparse file, which the
@@ -419,6 +420,30 @@ pub(crate) enum Survivors {
     Torn(u64),
 }
 
+/// Storage that replaces more than it was asked to write, such as flash that programs a larger
+/// page or rewrites a whole stripe. A power loss then destroys the aligned unit around each
+/// unsynced write, including sectors which were durable and which no one was writing.
+///
+/// This is only applied to writes that start below `below`, where the two copies of each file's
+/// header live. No format can keep a page whose neighbour takes it along, so the rest of a file
+/// follows the ordinary model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Collateral {
+    /// Bytes in a unit. A multiple of the sector size.
+    pub(crate) unit: u64,
+    /// Where a unit starts, modulo `unit`. A multiple of the sector size.
+    pub(crate) phase: u64,
+    pub(crate) below: u64,
+}
+
+impl Collateral {
+    /// The unit holding `offset`, as its start and end.
+    fn around(&self, offset: u64) -> (u64, u64) {
+        let end = (offset + self.unit - self.phase) / self.unit * self.unit + self.phase;
+        (end.saturating_sub(self.unit), end)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Interruption {
     Power(Survivors),
@@ -530,6 +555,38 @@ impl Image {
     /// Returns a fully durable image holding only the chosen unsynced changes.
     pub(crate) fn after_power_loss(&self, survivors: Survivors) -> Self {
         self.settle(&self.outcomes(survivors, &self.unsynced_ops()))
+    }
+
+    /// As [`Self::after_power_loss`], on storage that also destroys the unit around every unsynced
+    /// write below `damage.below`. Returns `None` when there is no such write, because the result
+    /// would be an ordinary power loss.
+    pub(crate) fn after_collateral_loss(
+        &self,
+        survivors: Survivors,
+        damage: Collateral,
+    ) -> Option<Self> {
+        let sector = SECTOR as u64;
+        assert!(damage.unit > 0 && damage.unit.is_multiple_of(sector));
+        assert!(damage.phase < damage.unit && damage.phase.is_multiple_of(sector));
+        let mut settled = self.after_power_loss(survivors);
+        let mut any = false;
+        for (index, state) in self.files.iter().enumerate() {
+            let written = state.sectors.keys().map(|n| n * sector);
+            let units: BTreeSet<_> = written
+                .take_while(|offset| *offset < damage.below)
+                .map(|offset| damage.around(offset))
+                .collect();
+            let lost = &mut settled.files[index];
+            for (start, end) in units {
+                any = true;
+                // Whatever a half-programmed unit reads as, it is not what either side wrote.
+                for at in (start..end.min(lost.durable_len)).step_by(SECTOR) {
+                    let fill = mix(damage.unit ^ damage.phase, &[index as u64, at]) as u8 | 1;
+                    lost.durable.write(at, &[fill; SECTOR]);
+                }
+            }
+        }
+        any.then_some(settled)
     }
 
     fn apply(&mut self, change: &Change) {
@@ -832,6 +889,32 @@ impl Trace {
             .iter()
             .for_each(|change| state.apply(change));
         self.interrupt(state, point)
+    }
+
+    /// Calls `each` with every image that [`Image::after_collateral_loss`] gives for one of
+    /// `survivors` and one of `damage`, after each change in turn. The point names the ordinary
+    /// power loss that the image extends.
+    pub(crate) fn collateral_losses(
+        &self,
+        survivors: &[Survivors],
+        damage: &[Collateral],
+        mut each: impl FnMut(CrashPoint, Collateral, Image),
+    ) {
+        let mut state = self.start.clone();
+        for cut in 0..=self.changes.len() {
+            for (survivors, damage) in survivors
+                .iter()
+                .flat_map(|s| damage.iter().map(move |d| (*s, *d)))
+            {
+                if let Some(image) = state.after_collateral_loss(survivors, damage) {
+                    let interruption = Interruption::Power(survivors);
+                    each(CrashPoint { cut, interruption }, damage, image);
+                }
+            }
+            if let Some(change) = self.changes.get(cut) {
+                state.apply(change);
+            }
+        }
     }
 
     fn interrupt(&self, mut state: Image, point: CrashPoint) -> Image {
@@ -1297,7 +1380,8 @@ impl Device for FaultDevice {
         let file = FileId::Data;
         assert!(bytes > 0 && bytes <= 16 << 20);
         let mut state = self.state();
-        assert!(offset >= 2 * PAGE as u64 && offset + bytes as u64 <= state.current.len(file));
+        let end = offset + bytes as u64;
+        assert!(offset >= crate::storage::DATA_START && end <= state.current.len(file));
         // A successful hint carries no persistence guarantee.
         state
             .begin(Call::Writeback, file)

@@ -154,7 +154,7 @@ fn warm_seed_does_not_hide_damage_from_verify_or_a_cold_read() {
     db.checkpoint().unwrap();
     let block = (db.stats().data_file_bytes / 4096 - 1) * 4096;
     // Damage every written data block. The last root write is among them.
-    for at in (2 * 4096..=block).step_by(4096) {
+    for at in (crate::storage::DATA_START..=block).step_by(4096) {
         let mut bytes = [0; 4096];
         dev.read(FileId::Data, at, &mut bytes).unwrap();
         bytes[100] ^= 1;
@@ -175,7 +175,7 @@ fn trimmed_seed_reads_the_device_again() {
     fill(&db, &s, 0..HOT, 1);
     db.checkpoint().unwrap();
     let end = db.stats().data_file_bytes;
-    for at in (2 * 4096..end).step_by(4096) {
+    for at in (crate::storage::DATA_START..end).step_by(4096) {
         let mut bytes = [0; 4096];
         dev.read(FileId::Data, at, &mut bytes).unwrap();
         bytes[100] ^= 1;

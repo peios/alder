@@ -5,6 +5,8 @@ use alder::{
 use std::path::Path;
 
 const BLOCK: u64 = 4096;
+/// Fixed space at the start of each file, which trimming never returns.
+const HEADERS: u64 = alder::FILE_HEADER_BYTES;
 
 fn sizes(path: &Path) -> [u64; 2] {
     ["data.alder", "wal.alder"].map(|f| path.join(f).metadata().unwrap().len())
@@ -69,7 +71,7 @@ fn trim_keeps_the_database_and_journal_and_releases_real_file_tails() -> Result<
         drop(m);
         db.trim_files()?;
         let small = sizes(&path);
-        assert!(small[0] < before[0] / 10);
+        assert!(small[0] - HEADERS < (before[0] - HEADERS) / 10);
         db.verify()?;
         drop(db);
 
@@ -176,7 +178,7 @@ fn moving_high_blocks_preserves_readers_writers_and_journal_positions() -> Resul
     db.trim(0)?;
     let returned = db.compact_files()?;
     let after = sizes(&path);
-    assert!(after[0] * 3 < before[0] * 2);
+    assert!((after[0] - HEADERS) * 3 < (before[0] - HEADERS) * 2);
     assert_eq!(before[0] + before[1] - after[0] - after[1], returned);
     assert_eq!(db.compact_files()?, 0);
     assert_eq!(db.stats().sequence, seq);

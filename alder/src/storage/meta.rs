@@ -1,29 +1,33 @@
-//! Two independent 4 KiB records in each file. The two data anchors are
+//! Two independent 4 KiB records in each file, each at the start of its own
+//! region of [GUARD] bytes. The two data anchors are
 //! installed one at a time and both must stick before recycling any space.
 //! Log records alternate. A surviving witness must always prove a recoverable
 //! prefix, even if interrupted before its own barrier. Either that entire
 //! prefix crossed an earlier barrier, or the only exception is a final
 //! frame stored in full in this witness as well as in the log. An extended
-//! witness owns one dedicated 64 KiB area. Neither the other witness nor
-//! the log can overwrite that area. The header authenticates the copy.
-use super::{BLOCK, DATA_START, LOG_START};
+//! witness owns one dedicated 64 KiB area in its region. Neither the other
+//! witness nor the log can overwrite that area. The header authenticates
+//! the copy.
+use super::{BLOCK, DATA_START, GUARD, LOG_START};
 use crate::device::{Device, FileId};
-use crate::format::{BLOCK_SIZE, Block, FORMAT, Id, hash};
+use crate::format::{BLOCK_SIZE, Block, Id, hash};
 use crate::{Error, LogLayout, Result};
 
 const CHECK: usize = BLOCK_SIZE - 16;
 // Replay must use exactly the group layout charged at admission. Revision
 // 2 raises the maximum inline entry from 984 to 2039 bytes.
 const SPLITS: u32 = 2;
-// Both log slots use this version, including plain (zero payload) records.
-// A reader which cannot repair interrupted copies must reject both slots.
-const LOG_FORMAT: u32 = 2;
-// Use a distinct version in BOTH files. An older opener must refuse an
-// extended database even if the newest witness is torn or has no copy.
-const EXTENDED_FORMAT: u32 = 3;
+// Versions 1 to 3 kept both copies of a header in adjacent blocks. They
+// are refused. Both files and both slots carry the same version.
+const COMPACT_FORMAT: u32 = 4;
+// Use a distinct version in BOTH files. An opener that does not know the
+// layout must refuse the database even if the newest witness is torn or
+// has no copy.
+const EXTENDED_FORMAT: u32 = 5;
 const AREA: u64 = 64 << 10;
-// Leave the final block unused so the last copy cannot be contiguous
-// with the first frame. This still assumes the storage honours barriers.
+// The final block of an area stays unused. Earlier layouts needed that to
+// keep the last copy apart from the first frame. The documented capacity of
+// 60 KiB still follows from it.
 const MAX_COPY: u64 = AREA - BLOCK;
 const EXTERNAL: &[u8; 8] = b"ALDX0001";
 const COPY_START: usize = 88;
@@ -34,10 +38,7 @@ pub(crate) const COPY_BODY: usize = CAPACITY - crate::redo::HEADER;
 
 impl LogLayout {
     pub(super) fn start(self) -> u64 {
-        match self {
-            Self::Compact => LOG_START,
-            Self::Extended => LOG_START + 2 * AREA,
-        }
+        LOG_START
     }
 
     pub(crate) fn copy_body(self) -> usize {
@@ -77,15 +78,13 @@ pub(super) struct Witness {
 pub(super) struct Selected<T> {
     pub record: T,
     pub slot: usize,
-    // False for an interrupted write or for a legacy version. A legacy
-    // winner must itself be replaced last, after the other slot is stable.
-    current: [bool; 2],
+    // False for an interrupted write.
+    complete: [bool; 2],
 }
 
 pub(super) trait Record: Sized + Copy + Eq {
     const FILE: FileId;
     const MAGIC: [u8; 8];
-    const VERSION: u32 = FORMAT;
 
     fn fields(&self) -> (Id, u64, Tip);
     fn body(&self, bytes: &mut [u8]);
@@ -96,7 +95,7 @@ pub(super) trait Record: Sized + Copy + Eq {
         let mut raw = [0; BLOCK_SIZE];
         raw[..8].copy_from_slice(&Self::MAGIC);
         let version = match tip.layout {
-            LogLayout::Compact => Self::VERSION,
+            LogLayout::Compact => COMPACT_FORMAT,
             LogLayout::Extended => EXTENDED_FORMAT,
         };
         raw[8..12].copy_from_slice(&version.to_le_bytes());
@@ -124,10 +123,6 @@ pub(super) trait Record: Sized + Copy + Eq {
     }
 
     fn read(device: &dyn Device, slot: usize) -> Result<Option<Self>> {
-        Ok(Self::read_versioned(device, slot)?.map(|(record, _)| record))
-    }
-
-    fn read_versioned(device: &dyn Device, slot: usize) -> Result<Option<(Self, bool)>> {
         let mut raw = [0; BLOCK_SIZE];
         device.read(Self::FILE, header(slot), &mut raw)?;
         if raw[CHECK..] != hash(&raw[..CHECK]) {
@@ -137,10 +132,9 @@ pub(super) trait Record: Sized + Copy + Eq {
             return Err(Error::Corrupt("unexpected file header"));
         }
         let version = u32::from_le_bytes(raw[8..12].try_into().unwrap());
-        let (layout, current) = match version {
-            EXTENDED_FORMAT => (LogLayout::Extended, true),
-            v if v == Self::VERSION => (LogLayout::Compact, true),
-            FORMAT => (LogLayout::Compact, false),
+        let layout = match version {
+            COMPACT_FORMAT => LogLayout::Compact,
+            EXTENDED_FORMAT => LogLayout::Extended,
             _ => return Err(Error::UnsupportedFormat),
         };
         if raw[12..16] != SPLITS.to_le_bytes() {
@@ -163,7 +157,7 @@ pub(super) trait Record: Sized + Copy + Eq {
             return Err(Error::Corrupt("invalid persistent metadata"));
         }
         let record = Self::parse(db, generation, tip, &raw[72..CHECK])?;
-        if Self::FILE == FileId::Log && current && has_copy(&raw) {
+        if Self::FILE == FileId::Log && has_copy(&raw) {
             // All bytes through COPY_START are mandatory witness fields.
             // Verify the data even when the primary frame happens to be intact.
             if recover_copy(device, slot, &raw, tip)?.is_none() {
@@ -175,22 +169,19 @@ pub(super) trait Record: Sized + Copy + Eq {
         } else if record.header()[12..CHECK] != raw[12..CHECK] {
             return Err(Error::Corrupt("noncanonical persistent metadata"));
         }
-        Ok(Some((record, current)))
+        Ok(Some(record))
     }
 
     /// Returns the latest complete record and its slot. Never retry an I/O
     /// error as a torn write, nor roll back a valid but unsupported record.
     fn latest(device: &dyn Device) -> Result<Selected<Self>> {
-        let versions = [
-            Self::read_versioned(device, 0)?,
-            Self::read_versioned(device, 1)?,
-        ];
-        let current = versions.map(|v| v.is_some_and(|(_, current)| current));
-        let (record, slot) = match versions {
+        let copies = [Self::read(device, 0)?, Self::read(device, 1)?];
+        let complete = copies.map(|copy| copy.is_some());
+        let (record, slot) = match copies {
             [None, None] => return Err(Error::Corrupt("no valid file header")),
-            [Some((a, _)), None] => (a, 0),
-            [None, Some((b, _))] => (b, 1),
-            [Some((a, _)), Some((b, _))] => {
+            [Some(a), None] => (a, 0),
+            [None, Some(b)] => (b, 1),
+            [Some(a), Some(b)] => {
                 let (aid, ag, at) = a.fields();
                 let (bid, bg, bt) = b.fields();
                 if aid != bid
@@ -207,7 +198,7 @@ pub(super) trait Record: Sized + Copy + Eq {
         Ok(Selected {
             record,
             slot,
-            current,
+            complete,
         })
     }
 }
@@ -251,7 +242,6 @@ impl Record for Anchor {
 impl Record for Witness {
     const FILE: FileId = FileId::Log;
     const MAGIC: [u8; 8] = *b"ALDERLOG";
-    const VERSION: u32 = LOG_FORMAT;
 
     fn fields(&self) -> (Id, u64, Tip) {
         (self.db, self.generation, self.tip)
@@ -328,16 +318,33 @@ impl Witness {
     }
 }
 
+/// Earlier layouts kept both copies in the first two blocks of files that
+/// can be shorter than one region. Name such a file before a length check
+/// calls it truncated. A torn first copy still reads as truncated.
+pub(super) fn refuse_older(d: &dyn Device) -> Result<()> {
+    if d.len(FileId::Data)? < BLOCK {
+        return Ok(());
+    }
+    let mut raw = [0; BLOCK_SIZE];
+    d.read(FileId::Data, 0, &mut raw)?;
+    let version = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+    if raw[CHECK..] == hash(&raw[..CHECK]) && raw[..8] == Anchor::MAGIC && version < COMPACT_FORMAT
+    {
+        return Err(Error::UnsupportedFormat);
+    }
+    Ok(())
+}
+
 /// Where each file keeps copy `slot` of its header.
 pub(super) fn header(slot: usize) -> u64 {
     debug_assert!(slot < 2);
-    slot as u64 * BLOCK
+    slot as u64 * GUARD
 }
 
 /// Where an extended log keeps the frame copy that belongs to witness `slot`.
 fn area(slot: usize) -> u64 {
     debug_assert!(slot < 2);
-    LOG_START + slot as u64 * AREA
+    header(slot) + BLOCK
 }
 
 fn has_copy(raw: &[u8; BLOCK_SIZE]) -> bool {
@@ -351,14 +358,11 @@ impl Selected<Witness> {
     /// If this repair itself completes that witness, its chain is still
     /// available and the next open can recover it in the usual way.
     pub(super) fn restore_pair(&self, d: &dyn Device) -> Result<()> {
-        if self.current == [true, true] {
+        if self.complete == [true, true] {
             return Ok(());
         }
         let other = 1 - self.slot;
-        if !self.current[self.slot] {
-            self.record.write(d, other)?;
-            self.record.write(d, self.slot)
-        } else if let Some(frame) = self.record.copy(d, self.slot)? {
+        if let Some(frame) = self.record.copy(d, self.slot)? {
             self.record.write_copy(d, other, &frame)?;
             d.sync(FileId::Log)?;
             Ok(())

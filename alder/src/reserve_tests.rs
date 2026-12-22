@@ -9,6 +9,10 @@ use crate::*;
 use std::sync::Arc;
 
 const PAGE: u64 = 4096;
+/// Both copies of a file's header, before its first page or frame.
+const HEADERS: u64 = crate::storage::DATA_START;
+/// The first allocation of either file.
+const SMALL: u64 = HEADERS + 2 * PAGE;
 
 fn disk(options: &Options) -> (Database, FaultDevice) {
     let device = FaultDevice::new(Image::empty());
@@ -27,14 +31,14 @@ fn a_two_commit_database_recovers_in_its_initial_allocation() -> Result<()> {
         write.put(&store, [i], [i; 64])?;
     }
     write.commit()?;
-    assert_eq!((device.len(Data)?, device.len(Log)?), (4 * PAGE, 4 * PAGE));
+    assert_eq!((device.len(Data)?, device.len(Log)?), (SMALL, SMALL));
     let image = device.image().after_power_loss(Survivors::Nothing);
     drop(db);
 
     // Opening, reusing the log and replacing the sole leaf fit even
     // if the host has no additional space to offer.
     let device = FaultDevice::new(image);
-    device.set_capacity(8 * PAGE);
+    device.set_capacity(2 * SMALL);
     let db = Database::from_device(options, Some((Arc::new(device.clone()), false)))?;
     let store = db.store("s")?;
     for i in 0..8 {
@@ -45,13 +49,13 @@ fn a_two_commit_database_recovers_in_its_initial_allocation() -> Result<()> {
     write.commit()?;
     db.checkpoint()?;
     db.verify()?;
-    assert_eq!((device.len(Data)?, device.len(Log)?), (4 * PAGE, 4 * PAGE));
+    assert_eq!((device.len(Data)?, device.len(Log)?), (SMALL, SMALL));
 
     device.set_capacity(u64::MAX);
     let mut write = db.write()?;
     write.put(&store, [8], [8; 4600])?;
     write.commit()?;
-    assert_eq!(device.len(Data)?, 10 * PAGE);
+    assert_eq!(device.len(Data)?, HEADERS + 8 * PAGE);
     db.checkpoint()?;
     db.verify()
 }

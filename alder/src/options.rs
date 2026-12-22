@@ -64,14 +64,15 @@ pub enum PageChecks {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum LogLayout {
-    /// Two 4 KiB headers. A small durable group that fits in its
-    /// confirming header can commit with one storage barrier.
+    /// A small durable group that fits in the 4 KiB header that confirms
+    /// it can commit with one storage barrier.
     #[default]
     Compact,
-    /// Reserve 128 KiB more in the log file for two independent copies.
-    /// Padded frames up to 60 KiB can use a single barrier by writing them
-    /// twice. Choose this when medium-sized durable commits are limited
-    /// by flush latency and the extra write volume is acceptable.
+    /// Keep a 64 KiB copy area beside each log header, inside
+    /// [crate::FILE_HEADER_BYTES]. Padded frames up to 60 KiB can use a
+    /// single barrier by writing them twice. Choose this when
+    /// medium-sized durable commits are limited by flush latency and the
+    /// extra write volume is acceptable.
     Extended,
 }
 
@@ -128,9 +129,9 @@ pub struct Options {
     pub group_size: usize,
     /// Target staging charge per group. A single larger legal transaction can run alone.
     pub group_bytes: usize,
-    /// Total data-file cap including the two 4096-byte headers.
+    /// Total data-file cap including [crate::FILE_HEADER_BYTES].
     pub data_file_bytes: u64,
-    /// Total log-file cap including the two 4096-byte headers.
+    /// Total log-file cap including [crate::FILE_HEADER_BYTES].
     pub log_file_bytes: u64,
     /// Conflict policy. Keep the default when depending on predicate checks.
     pub isolation: Isolation,

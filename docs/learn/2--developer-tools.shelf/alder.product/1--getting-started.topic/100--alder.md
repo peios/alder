@@ -17,7 +17,8 @@ and record or the new ones.
 > [!WARNING]
 > Alder is under development. The file format and Rust interfaces can change
 > between builds. Use disposable data and keep a separate source you can
-> restore.
+> restore. Opening files written in an earlier format returns
+> `Error::UnsupportedFormat` and leaves them unchanged.
 
 ## One owner, many transactions
 

@@ -92,14 +92,14 @@ fn a_refusal_never_exposes_a_partial_database() -> alder::Result<()> {
     db.checkpoint()?;
     drop(db);
     let mut options = Options::default();
-    options.data_file_bytes = 3 * 4096;
+    options.data_file_bytes = alder::FILE_HEADER_BYTES + 4096;
     assert!(matches!(
         options.restore(&archive, &dest),
         Err(Error::Limit(_))
     ));
     assert!(!dest.exists());
     let mut data = files(&archive)[0].clone();
-    for block in data[8192..].chunks_exact_mut(4096) {
+    for block in data[alder::FILE_HEADER_BYTES as usize..].chunks_exact_mut(4096) {
         block[0] ^= 0xff;
     }
     fs::write(archive.join("data.alder"), data)?;

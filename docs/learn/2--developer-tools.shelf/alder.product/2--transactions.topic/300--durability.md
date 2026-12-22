@@ -87,8 +87,9 @@ no log.
 
 `LogLayout::Compact` lets a small durable group complete with one storage
 barrier when a copy fits in the confirming header. `LogLayout::Extended`
-reserves another 128 KiB in the log. It can write two copies of a padded
-group up to 60 KiB and confirm both with one barrier. This can help when
+keeps a 64 KiB copy area beside each log header, inside the space every log
+already reserves. It can write two copies of a padded group up to 60 KiB and
+confirm both with one barrier. This can help when
 medium writes spend most of their time waiting for flushes. It increases
 write volume. Larger groups and groups following an unconfirmed prefix can
 require two barriers. File growth and checkpoints cost extra in either

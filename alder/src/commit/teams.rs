@@ -113,7 +113,7 @@ fn queued_writers(split: bool, interrupt: bool) -> Result<()> {
         // with installed history instead of the in-flight group.
         Options {
             log_layout: Some(crate::LogLayout::Extended),
-            log_file_bytes: (128 + 176) << 10,
+            log_file_bytes: crate::storage::LOG_START + (168 << 10),
             ..Options::default()
         }
     } else {

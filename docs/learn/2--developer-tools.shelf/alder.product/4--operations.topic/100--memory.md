@@ -252,11 +252,24 @@ larger atomic change.
 
 `log_file_bytes` defaults to 256 MiB. The default data file limit is the
 largest multiple of 4,096 bytes below 2 to the power of 63. Each file
-includes two 4 KiB headers. The [extended
-log](~alder/transactions/durability) also reserves 128 KiB. Allow at least
-one more 4 KiB block in each file. A small first write under the default
-limits can bring each file to 16 KiB. A larger transaction or a space
+starts with 2 MiB that hold two copies of its header, 1 MiB apart. Both limits
+include that space, which is `alder::FILE_HEADER_BYTES`. Allow at least one
+more 4 KiB block in each file. A new database uses 4 MiB of disk space, and a
+small first write adds 8 KiB to each file. A larger transaction or a space
 reserve can require more.
+
+The distance between the copies is deliberate. Some storage replaces a
+larger unit than the blocks it was asked to write. If power fails during
+such a write, the whole unit can be lost. Alder writes one copy of a header
+at a time, and the other copy is outside any unit of up to 512 KiB. The gap
+is allocated but never written. The distance is measured within the file. It
+holds on the device only where the file system places the start of the file
+in one piece, which a file system that copies blocks on overwrite doesn't
+promise. This protects the headers only. A page or
+log record that is lost because a neighbor was being written is detected by
+its checksum where checks apply, but Alder can't restore it. The [extended
+log](~alder/transactions/durability) keeps its copy areas inside the same
+2 MiB.
 
 Alder reuses space within files. Repeated changes to a small set of pages
 can fill the log while the data file stays small. Before a durable commit

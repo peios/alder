@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 use std::io::{ErrorKind, Result};
 
 use super::{
-    Call, CrashPoint, Fault, FaultDevice, Image, Interruption, Plan, SECTOR, Survivors, Trace,
+    Call, Collateral, CrashPoint, Fault, FaultDevice, Image, Interruption, Plan, SECTOR, Survivors,
+    Trace,
 };
 use crate::device::FileId::{Data, Log};
 use crate::device::{Device, FileId};
@@ -999,7 +1000,7 @@ mod recovered_growth {
         let new = device.image();
 
         let page = |image: &Image, offset| image.read(Log, offset, PAGE);
-        let changed: Vec<u64> = [0, BLOCK]
+        let changed: Vec<u64> = [0, crate::storage::GUARD]
             .into_iter()
             .filter(|offset| page(&old, *offset) != page(&new, *offset))
             .collect();
@@ -1114,4 +1115,69 @@ mod recovered_growth {
             }
         }
     }
+}
+
+#[test]
+fn collateral_damage_takes_the_whole_unit_around_a_low_unsynced_write() {
+    const UNIT: u64 = 16 << 10;
+    let device = provisioned(8 * UNIT);
+    for file in [Data, Log] {
+        device.write(file, 0, &vec![8; 8 * UNIT as usize]).unwrap();
+        device.sync(file).unwrap();
+    }
+    let damage = |phase| Collateral {
+        unit: UNIT,
+        phase,
+        below: 4 * UNIT,
+    };
+    // Nothing unsynced, and then nothing unsynced below the bound.
+    let lose = |damage| {
+        device
+            .image()
+            .after_collateral_loss(Survivors::Everything, damage)
+    };
+    assert!(lose(damage(0)).is_none());
+    device.write(Data, 5 * UNIT, &[9; 512]).unwrap();
+    assert!(lose(damage(0)).is_none());
+
+    // One sector in the second unit of the log. The data file has no such write.
+    device.write(Log, UNIT + 1024, &[9; 512]).unwrap();
+    let hit = |image: &Image, file| -> Vec<u64> {
+        let bytes = image.read(file, 0, 8 * UNIT as usize);
+        let sectors = bytes.chunks_exact(SECTOR).enumerate();
+        let changed = sectors.filter(|(_, sector)| sector.iter().any(|byte| *byte != 8));
+        changed.map(|(index, _)| (index * SECTOR) as u64).collect()
+    };
+    let whole = |start: u64| (start..start + UNIT).step_by(SECTOR).collect::<Vec<_>>();
+    for survivors in [Survivors::Nothing, Survivors::Everything] {
+        let kept = survivors == Survivors::Everything;
+        let image = device
+            .image()
+            .after_collateral_loss(survivors, damage(0))
+            .unwrap();
+        assert_eq!(hit(&image, Log), whole(UNIT));
+        assert_eq!(hit(&image, Data).len(), usize::from(kept));
+        // A unit that starts elsewhere takes other neighbours.
+        let image = device
+            .image()
+            .after_collateral_loss(survivors, damage(2048))
+            .unwrap();
+        assert_eq!(hit(&image, Log), whole(2048));
+    }
+    // A write across a boundary loses both units, cut off at the end of the file.
+    device.write(Log, 2 * UNIT - 512, &[9; 1024]).unwrap();
+    assert_eq!(
+        hit(&lose(damage(0)).unwrap(), Log),
+        [whole(UNIT), whole(2 * UNIT)].concat()
+    );
+    // This unit starts at 4096 and would end past the file.
+    let long = Collateral {
+        unit: 8 * UNIT,
+        phase: 4096,
+        below: 4 * UNIT,
+    };
+    let image = lose(long).unwrap();
+    assert_eq!(image.len(Log), 8 * UNIT);
+    let rest = (4096..8 * UNIT).step_by(SECTOR).collect::<Vec<_>>();
+    assert_eq!(hit(&image, Log), rest);
 }

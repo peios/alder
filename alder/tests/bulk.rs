@@ -124,25 +124,33 @@ fn replace(db: &Database, n: usize, initial: bool, shuffled: bool) {
     );
 }
 
+/// Where the two 4096-byte copies of a file's header start.
+#[cfg(target_os = "linux")]
+const COPIES: [u64; 2] = [0, alder::FILE_HEADER_BYTES / 2];
+
+/// Both copies of a file's header, the first followed by the second.
 #[cfg(target_os = "linux")]
 fn headers(path: &Path, name: &str) -> [u8; 8192] {
-    use std::io::Read;
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::open(path.join(name)).unwrap();
     let mut bytes = [0; 8192];
-    std::fs::File::open(path.join(name))
-        .unwrap()
-        .read_exact(&mut bytes)
-        .unwrap();
+    for (copy, at) in bytes.chunks_exact_mut(4096).zip(COPIES) {
+        file.read_exact_at(copy, at).unwrap();
+    }
     bytes
 }
 
+/// Put back both copies of a header as [headers] returned them.
 #[cfg(target_os = "linux")]
-fn overwrite(path: &Path, name: &str, bytes: &[u8]) {
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
+fn overwrite(path: &Path, name: &str, bytes: &[u8; 8192]) {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::OpenOptions::new()
         .write(true)
         .open(path.join(name))
         .unwrap();
-    file.write_all(bytes).unwrap();
+    for (copy, at) in bytes.chunks_exact(4096).zip(COPIES) {
+        file.write_all_at(copy, at).unwrap();
+    }
     file.sync_all().unwrap();
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that the storage tests notice a missing or misplaced barrier.
+"""Check that the storage tests notice a missing barrier or a weakened layout.
 
 Each control makes one deliberate, unsafe change to a private copy of the working tree and runs
 the Alder library tests against it. A control passes when at least one test fails. A control
@@ -253,6 +253,13 @@ CONTROLS = [
         DEVICE,
         ("            if applies && !accept_failure {\n",
          "            if applies && !accept_failure && false {\n"),
+    ),
+    # The two copies of a header must not share a unit that storage can destroy as a whole.
+    control(
+        "header-copies-close",
+        "the two copies of each header are 128 KiB apart, within one 512 KiB unit of storage",
+        STORAGE,
+        ("pub(crate) const GUARD: u64 = 1 << 20;", "pub(crate) const GUARD: u64 = 128 << 10;"),
     ),
     control(
         "failure-note-ignores-unknown",
