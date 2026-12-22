@@ -1,7 +1,7 @@
 //! Physical restore runs before the new directory has a public name.
 //! Nothing here is an in-place change of identity. Any error before
 //! publication discards the entire pair and leaves the source untouched.
-use super::{Anchor, DATA_START, Limits, Record, Storage, Witness, fresh_id};
+use super::{Anchor, DATA_START, Limits, Record, Storage, Witness, fresh_id, meta};
 use crate::device::{Device, FileId};
 use crate::{Error, Result};
 
@@ -52,9 +52,9 @@ impl Storage {
             dst.write(FileId::Log, offset, &frame[..])?;
         }
         dst.sync(FileId::Log)?;
-        dst.write(FileId::Log, 0, &proof.bytes())?;
+        dst.write(FileId::Log, meta::header(0), &proof.bytes())?;
         proof.write(dst, 1)?;
-        dst.write(FileId::Data, 0, &anchor.bytes())?;
+        dst.write(FileId::Data, meta::header(0), &anchor.bytes())?;
         anchor.write(dst, 1)?;
         Ok(())
     }

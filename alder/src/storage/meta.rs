@@ -118,7 +118,7 @@ pub(super) trait Record: Sized + Copy + Eq {
     }
 
     fn write(self, device: &dyn Device, slot: usize) -> Result<()> {
-        device.write(Self::FILE, slot as u64 * BLOCK, &self.bytes())?;
+        device.write(Self::FILE, header(slot), &self.bytes())?;
         device.sync(Self::FILE)?;
         Ok(())
     }
@@ -129,7 +129,7 @@ pub(super) trait Record: Sized + Copy + Eq {
 
     fn read_versioned(device: &dyn Device, slot: usize) -> Result<Option<(Self, bool)>> {
         let mut raw = [0; BLOCK_SIZE];
-        device.read(Self::FILE, slot as u64 * BLOCK, &mut raw)?;
+        device.read(Self::FILE, header(slot), &mut raw)?;
         if raw[CHECK..] != hash(&raw[..CHECK]) {
             return Ok(None);
         }
@@ -308,13 +308,13 @@ impl Witness {
         }
         let seal = hash(&raw[..CHECK]);
         raw[CHECK..].copy_from_slice(&seal);
-        d.write(FileId::Log, slot as u64 * BLOCK, &raw)?;
+        d.write(FileId::Log, header(slot), &raw)?;
         Ok(())
     }
 
     pub(super) fn copy(self, d: &dyn Device, slot: usize) -> Result<Option<Box<[u8]>>> {
         let mut raw = [0; BLOCK_SIZE];
-        d.read(Self::FILE, slot as u64 * BLOCK, &mut raw)?;
+        d.read(Self::FILE, header(slot), &mut raw)?;
         if !has_copy(&raw) {
             return Ok(None);
         }
@@ -328,6 +328,13 @@ impl Witness {
     }
 }
 
+/// Where each file keeps copy `slot` of its header.
+pub(super) fn header(slot: usize) -> u64 {
+    debug_assert!(slot < 2);
+    slot as u64 * BLOCK
+}
+
+/// Where an extended log keeps the frame copy that belongs to witness `slot`.
 fn area(slot: usize) -> u64 {
     debug_assert!(slot < 2);
     LOG_START + slot as u64 * AREA

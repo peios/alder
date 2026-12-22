@@ -118,9 +118,9 @@ impl Storage {
         }
         d.grow(FileId::Log, layout.start())?;
         d.grow(FileId::Data, DATA_START)?;
-        d.write(FileId::Log, 0, &proof.bytes())?;
+        d.write(FileId::Log, meta::header(0), &proof.bytes())?;
         proof.write(d, 1)?;
-        d.write(FileId::Data, 0, &anchor.bytes())?;
+        d.write(FileId::Data, meta::header(0), &anchor.bytes())?;
         anchor.write(d, 1)?;
         Ok(Self {
             used_index: false,
@@ -767,7 +767,7 @@ impl Storage {
         // Each anchor needs its own barrier before reuse.
         let header = next.bytes();
         let switching = d.clock();
-        for offset in [0, BLOCK] {
+        for offset in [0, 1].map(meta::header) {
             d.write(FileId::Data, offset, &header)?;
             d.sync_contents(FileId::Data)?;
         }

@@ -159,10 +159,10 @@ CONTROLS = [
         "commit-no-witness-barrier",
         "a durable receipt is issued before the witness is confirmed",
         LOG,
-        ("                    d.write(FileId::Log, slot as u64 * BLOCK, &next.bytes())?;\n"
+        ("                    d.write(FileId::Log, meta::header(slot), &next.bytes())?;\n"
          "                }\n"
          "                d.sync_contents(FileId::Log)?;\n",
-         "                    d.write(FileId::Log, slot as u64 * BLOCK, &next.bytes())?;\n"
+         "                    d.write(FileId::Log, meta::header(slot), &next.bytes())?;\n"
          "                }\n"),
     ),
     control(
@@ -193,9 +193,9 @@ CONTROLS = [
         "record-no-barrier",
         "an anchor or reservation is rewritten without its own barrier",
         META,
-        ("        device.write(Self::FILE, slot as u64 * BLOCK, &self.bytes())?;\n"
+        ("        device.write(Self::FILE, header(slot), &self.bytes())?;\n"
          "        device.sync(Self::FILE)?;\n",
-         "        device.write(Self::FILE, slot as u64 * BLOCK, &self.bytes())?;\n"),
+         "        device.write(Self::FILE, header(slot), &self.bytes())?;\n"),
     ),
     # Maintenance publication.
     control(

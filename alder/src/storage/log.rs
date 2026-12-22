@@ -1,4 +1,4 @@
-use super::meta::{Record, Tip, Witness};
+use super::meta::{self, Record, Tip, Witness};
 use super::{BLOCK, DATA_START, LOG_START, Limits};
 use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Changes};
@@ -210,7 +210,7 @@ impl Log {
                 if let Some(frame) = copy {
                     next.write_copy(d, slot, frame)?;
                 } else {
-                    d.write(FileId::Log, slot as u64 * BLOCK, &next.bytes())?;
+                    d.write(FileId::Log, meta::header(slot), &next.bytes())?;
                 }
                 d.sync_contents(FileId::Log)?;
             }

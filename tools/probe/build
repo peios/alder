@@ -95,7 +95,7 @@ EDITS: list[tuple[str, str, str]] = [
     (STORAGE,
      "        let header = next.bytes();\n"
      "        let switching = d.clock();\n"
-     "        for offset in [0, BLOCK] {\n"
+     "        for offset in [0, 1].map(meta::header) {\n"
      "            d.write(FileId::Data, offset, &header)?;\n"
      "            d.sync_contents(FileId::Data)?;\n"
      "        }\n"
@@ -108,7 +108,7 @@ EDITS: list[tuple[str, str, str]] = [
      "        let header = next.bytes();\n"
      "        let switching = d.clock();\n"
      "        let mut probe_anchor = [0; 2];\n"
-     "        for (i, offset) in [0, BLOCK].into_iter().enumerate() {\n"
+     "        for (i, offset) in [0, 1].map(meta::header).into_iter().enumerate() {\n"
      "            d.write(FileId::Data, offset, &header)?;\n"
      "            d.sync_contents(FileId::Data)?;\n"
      f"            probe_anchor[i] = {NOW};\n"
