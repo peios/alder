@@ -26,6 +26,8 @@ pub struct Config {
     pub seed: u64,
     pub cache: usize,
     pub dirty: usize,
+    /// Alder's checkpoint pause target. `pause=0` sets none.
+    pub pause: Option<Duration>,
     pub share: bool,
     pub group: usize,
     pub warm: bool,
@@ -39,7 +41,7 @@ pub struct Config {
 }
 
 impl Config {
-    pub const USAGE: &str = "rows=16384 size=512 variable=false clients=4 ops=10000 rate=0 writes=5 batch=1 bulk=0 read=mixed scan=16 skew=uniform seed=1 cache=64 dirty=64 group=128 warm=true warmup=0 aligned=true compact=false evict=false partitioned=true durable=true on_read=false share=false";
+    pub const USAGE: &str = "rows=16384 size=512 variable=false clients=4 ops=10000 rate=0 writes=5 batch=1 bulk=0 read=mixed scan=16 skew=uniform seed=1 cache=64 dirty=64 pause=0 group=128 warm=true warmup=0 aligned=true compact=false evict=false partitioned=true durable=true on_read=false share=false";
 
     pub fn parse() -> Self {
         let args: Vec<_> = std::env::args().collect();
@@ -70,6 +72,7 @@ impl Config {
             seed: number("seed") as u64,
             cache: number("cache") << 20,
             dirty: number("dirty") << 20,
+            pause: Some(Duration::from_millis(number("pause") as u64)).filter(|p| !p.is_zero()),
             share: options["share"].parse().unwrap(),
             group: number("group"),
             warm: options["warm"].parse().unwrap(),
@@ -96,6 +99,7 @@ impl Config {
         assert!((8..=65536).contains(&cfg.size) && (1..=4096).contains(&cfg.scan));
         assert!(cfg.writes <= 100 && cfg.group > 0 && cfg.dirty > 0);
         assert!(!cfg.share || matches!(cfg.engine.as_str(), "alder" | "alder-extended"));
+        assert!(cfg.pause.is_none() || matches!(cfg.engine.as_str(), "alder" | "alder-extended"));
         assert!(matches!(
             cfg.read.as_str(),
             "get" | "miss" | "pair" | "scan" | "keys" | "mixed"

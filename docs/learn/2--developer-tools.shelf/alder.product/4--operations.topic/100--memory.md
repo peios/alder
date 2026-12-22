@@ -166,6 +166,44 @@ For long runs of consecutive blocks, Alder can ask Linux to start writing
 them before the data flush. These requests do not replace any flush or
 guarantee a maximum pause. A slow device can still hold up later commits.
 
+## Checkpoint pauses
+
+A [checkpoint](~alder/transactions/durability#what-a-checkpoint-does) holds
+up writers while it writes the modified pages and flushes them. By default
+Alder checkpoints only when it has to: when the dirty budget or the log is
+full, or when you ask. The pause then grows with `dirty_bytes`.
+
+Set `Options::checkpoint_pause` to aim for a shorter pause without lowering
+the budget.
+
+```rust
+let mut options = Options::default();
+options.checkpoint_pause = Some(Duration::from_millis(10));
+let db = options.open(path)?;
+```
+
+With a target, Alder also starts a checkpoint once it estimates that the
+modified pages would take that long to write. `dirty_bytes` still bounds
+memory, and a large transaction can still use the whole budget. The target
+needs files. It applies to one opening and can't change while the database
+is open.
+
+Alder bases the estimate on the checkpoints of the current opening. The
+first few checkpoints after an open can miss the target. The target
+describes the usual checkpoint and isn't a limit. A slow flush can still
+make one checkpoint take much longer.
+
+A shorter target means more checkpoints. Each one rewrites the path from
+every changed page to the root, so the database writes more bytes for the
+same changes. Compare `checkpoint_sequence` and the bytes your storage
+reports before you settle on a target.
+
+Every checkpoint needs several flushes whatever its size. Where a flush is
+slow, a target below that fixed cost can't be met, and smaller checkpoints
+would only add flushes. Alder therefore never aims below three times the
+fixed cost it measures on your storage. Time the slowest writes under load
+to see the pause you get.
+
 If writers keep the staging pool busy, call `db.shrink_staging_to(target)`
 with a positive byte count. The call takes unclaimed capacity out of the pool
 and returns the new limit. Repeat after writers finish if the limit still

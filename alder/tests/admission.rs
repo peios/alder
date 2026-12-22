@@ -21,8 +21,22 @@ fn memory_rejects_persistence_requirements_on_open() {
     let mut log = options.clone();
     log.log_file_bytes = 128 << 20;
     assert!(matches!(log.memory(), Err(Error::MemoryOnly)));
+    let mut paced = options.clone();
+    paced.checkpoint_pause = Some(std::time::Duration::from_millis(10));
+    assert!(matches!(paced.memory(), Err(Error::MemoryOnly)));
     options.page_checks = alder::PageChecks::OnRead;
     assert!(matches!(options.memory(), Err(Error::MemoryOnly)));
+}
+
+#[test]
+fn a_zero_checkpoint_pause_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = Options::default();
+    options.checkpoint_pause = Some(std::time::Duration::ZERO);
+    let refused = options.create(dir.path().join("db"));
+    assert!(matches!(refused, Err(Error::Invalid(_))));
+    options.checkpoint_pause = Some(std::time::Duration::from_millis(10));
+    options.create(dir.path().join("db")).unwrap();
 }
 
 #[test]

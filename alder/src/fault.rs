@@ -86,6 +86,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::{Error, ErrorKind, Result};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use crate::device::{Device, FileId};
 
@@ -1053,11 +1054,19 @@ struct State {
     /// Files whose next `recover_length` fails, and whether it truncates first.
     recovery_faults: Vec<(FileId, bool)>,
     capacity: u64,
+    /// Simulated time, and what each write and each barrier adds to it.
+    clock: Duration,
+    costs: (Duration, Duration),
 }
 
 impl State {
     fn begin(&mut self, call: Call, file: FileId) -> Option<(Error, u64)> {
         self.calls.push((call, file));
+        self.clock += match call {
+            Call::Write => self.costs.0,
+            Call::Sync => self.costs.1,
+            _ => Duration::ZERO,
+        };
         let mut fired = None;
         for (fault, seen) in &mut self.faults {
             if !fault.matches(call, file) {
@@ -1116,7 +1125,15 @@ impl FaultDevice {
             last_injected: None,
             recovery_faults: Vec::new(),
             capacity: u64::MAX,
+            clock: Duration::ZERO,
+            costs: (Duration::ZERO, Duration::ZERO),
         })))
+    }
+
+    /// Define how long each write and each barrier takes from now on. The
+    /// default is no time at all.
+    pub(crate) fn set_costs(&self, write: Duration, barrier: Duration) {
+        self.state().costs = (write, barrier);
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -1293,6 +1310,10 @@ impl Device for FaultDevice {
 
     fn sync_contents(&self, file: FileId) -> Result<()> {
         self.barrier(file, true)
+    }
+
+    fn clock(&self) -> Duration {
+        self.state().clock
     }
 }
 

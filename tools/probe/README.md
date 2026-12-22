@@ -26,6 +26,11 @@ the host's load average, and the share of each run in which a task stalled on
 I/O or CPU. `--memory-max` runs each benchmark in a systemd user scope with
 that memory limit and no swap.
 
+Set `ALDER_PROBE_FLUSH_US` when you call `run` to make a probed build wait
+that many microseconds before every barrier. This stands in for storage with
+a slow flush. It doesn't reproduce how such storage queues or combines
+flushes, so treat the results as an indication only.
+
 `report` pools every checkpoint and request inside the timed windows.
 `--compare A B` pairs two builds round by round. `--csv` writes one row per
 checkpoint.

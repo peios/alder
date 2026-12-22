@@ -63,6 +63,10 @@ repeated changes to a few pages can fill the log. A durable write can then
 trigger a checkpoint to reuse the log before it grows. Allow for the extra
 latency on that write.
 
+A large dirty budget makes each checkpoint long. Set a [pause
+target](~alder/operations/memory#checkpoint-pauses) to have Alder checkpoint
+earlier and keep each pause short.
+
 Use `db.checkpoint()` to choose a convenient time to do the work. Calling it
 after every commit increases the amount of data written. The log is private
 to recovery. Applications that need a change feed use a journal.

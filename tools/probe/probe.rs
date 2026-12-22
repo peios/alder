@@ -7,7 +7,7 @@
 use std::fmt::{Arguments, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 static START: OnceLock<Instant> = OnceLock::new();
 static LOG: Mutex<String> = Mutex::new(String::new());
@@ -46,6 +46,20 @@ pub fn claim() -> &'static str {
 pub fn wrote(began: u64) {
     WRITE_NS.fetch_add(now() - began, Relaxed);
     WRITE_CALLS.fetch_add(1, Relaxed);
+}
+
+/// Waits for `ALDER_PROBE_FLUSH_US` microseconds, if set, before a barrier. This stands in
+/// for storage whose flush is slow. It does not reproduce how such storage queues or
+/// combines flushes.
+pub fn flush() {
+    static DELAY: OnceLock<Option<Duration>> = OnceLock::new();
+    let delay = DELAY.get_or_init(|| {
+        let micros = std::env::var("ALDER_PROBE_FLUSH_US").ok()?.parse().ok()?;
+        Some(Duration::from_micros(micros))
+    });
+    if let Some(delay) = delay {
+        std::thread::sleep(*delay);
+    }
 }
 
 /// Total time and number of data write calls so far.

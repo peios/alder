@@ -94,21 +94,27 @@ EDITS: list[tuple[str, str, str]] = [
      f"        let probe_logged = {NOW};\n"),
     (STORAGE,
      "        let header = next.bytes();\n"
+     "        let switching = d.clock();\n"
      "        for offset in [0, BLOCK] {\n"
      "            d.write(FileId::Data, offset, &header)?;\n"
      "            d.sync_contents(FileId::Data)?;\n"
      "        }\n"
+     "        let done = d.clock();\n"
+     "        self.pace.observe(dirty, done - began, done - switching, 2);\n"
      "        if reset {\n"
      "            d.release_log_cache();\n"
      "            arena::index::Index::write(index, d)?;\n"
      "        }\n",
      "        let header = next.bytes();\n"
+     "        let switching = d.clock();\n"
      "        let mut probe_anchor = [0; 2];\n"
      "        for (i, offset) in [0, BLOCK].into_iter().enumerate() {\n"
      "            d.write(FileId::Data, offset, &header)?;\n"
      "            d.sync_contents(FileId::Data)?;\n"
      f"            probe_anchor[i] = {NOW};\n"
      "        }\n"
+     "        let done = d.clock();\n"
+     "        self.pace.observe(dirty, done - began, done - switching, 2);\n"
      "        let mut probe_cache = probe_anchor[1];\n"
      "        if reset {\n"
      "            d.release_log_cache();\n"
@@ -135,6 +141,31 @@ EDITS: list[tuple[str, str, str]] = [
      "                pipeline::run(device, coalesce(pages), emit)?\n",
      "                crate::probe::record(format_args!(\"helper,{pages}\"));\n"
      "                pipeline::run(device, coalesce(pages), emit)?\n"),
+    # An optional delay before every barrier, to stand in for slow-flush storage.
+    (DEVICE,
+     "    fn sync(&self, file: FileId) -> io::Result<()> {\n"
+     "        self.check_usable()?;\n"
+     "        self.handle(file)\n"
+     "            .file\n"
+     "            .sync_all()\n",
+     "    fn sync(&self, file: FileId) -> io::Result<()> {\n"
+     "        self.check_usable()?;\n"
+     "        crate::probe::flush();\n"
+     "        self.handle(file)\n"
+     "            .file\n"
+     "            .sync_all()\n"),
+    (DEVICE,
+     "    fn sync_contents(&self, file: FileId) -> io::Result<()> {\n"
+     "        self.check_usable()?;\n"
+     "        self.handle(file)\n"
+     "            .file\n"
+     "            .sync_data()\n",
+     "    fn sync_contents(&self, file: FileId) -> io::Result<()> {\n"
+     "        self.check_usable()?;\n"
+     "        crate::probe::flush();\n"
+     "        self.handle(file)\n"
+     "            .file\n"
+     "            .sync_data()\n"),
     # The log barriers of each commit group.
     (STORAGE,
      "        if let Err(e) = storage\n"
@@ -242,11 +273,23 @@ EDITS: list[tuple[str, str, str]] = [
     (COMMIT,
      "                drop(view);\n"
      "                drop(group);\n"
-     "                self.checkpoint(storage)?;\n",
+     "                self.checkpoint(storage)?;\n"
+     "                continue;\n",
+     "                drop(view);\n"
+     "                drop(group);\n"
+     "                crate::probe::cause(\"pause\");\n"
+     "                self.checkpoint(storage)?;\n"
+     "                continue;\n"),
+    (COMMIT,
+     "                drop(view);\n"
+     "                drop(group);\n"
+     "                self.checkpoint(storage)?;\n"
+     "                // A checkpoint clears pending() and may outlast a lease.\n",
      "                drop(view);\n"
      "                drop(group);\n"
      "                crate::probe::cause(\"recycle\");\n"
-     "                self.checkpoint(storage)?;\n"),
+     "                self.checkpoint(storage)?;\n"
+     "                // A checkpoint clears pending() and may outlast a lease.\n"),
     (COMMIT,
      "        if let Some(bank) = prior {\n            self.pager.drain(bank);\n        }\n",
      "        if let Some(bank) = prior {\n"

@@ -12,6 +12,7 @@ mod log;
 mod meta;
 #[cfg(test)]
 pub(crate) use meta::COPY_BODY;
+mod pace;
 mod private;
 #[cfg(target_os = "linux")]
 mod restore;
@@ -22,6 +23,7 @@ mod tests;
 use self::arena::Arena;
 use self::log::Log;
 use self::meta::{Anchor, Record, Tip, Witness};
+use self::pace::Pace;
 use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Changes, Id, fresh_id};
 use crate::pager::Pager;
@@ -29,6 +31,7 @@ use crate::tree::{Plan, Prewrite, Tree};
 use crate::{Error, LogLayout, PageChecks, Result, SpaceReserve, redo};
 use std::panic::resume_unwind;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 use std::{io, thread};
 
 pub(crate) const BLOCK: u64 = BLOCK_SIZE as u64;
@@ -80,6 +83,7 @@ pub(crate) struct Storage {
     prewrite: Option<Box<Prewrite>>,
     groups: u64,
     skip_prewrite: u8,
+    pace: Pace,
     stopped: bool,
 }
 
@@ -133,6 +137,7 @@ impl Storage {
             prewrite: None,
             groups: 0,
             skip_prewrite: 0,
+            pace: Pace::default(),
             stopped: false,
         })
     }
@@ -231,6 +236,7 @@ impl Storage {
             prewrite: None,
             groups: 0,
             skip_prewrite: 0,
+            pace: Pace::default(),
             stopped: false,
         };
         while storage.log.tip != end {
@@ -357,6 +363,31 @@ impl Storage {
         debug_assert!(bytes >= self.limits.dirty || !self.pending());
         self.limits.dirty = bytes;
     }
+
+    /// Aim for checkpoints that take about this long. See [Pace].
+    pub(crate) fn set_pause(&mut self, target: Option<Duration>) {
+        self.pace.set(target);
+    }
+
+    /// The pause target asks for a checkpoint before the next group. A
+    /// private tree forbids one, and then the dirty budget still bounds it.
+    pub(crate) fn due(&self) -> bool {
+        self.pending()
+            && self.private.strong_count() == 0
+            && self
+                .pace
+                .pages()
+                .is_some_and(|pages| self.current.dirty_count() >= pages)
+    }
+
+    /// Dirty bytes at which the next checkpoint is expected.
+    fn horizon(&self) -> usize {
+        let paced = self.pace.pages().unwrap_or(u64::MAX).saturating_mul(BLOCK);
+        self.limits
+            .dirty
+            .min(usize::try_from(paced).unwrap_or(usize::MAX))
+    }
+
     pub(crate) fn file_sizes(&self) -> (u64, u64) {
         (self.log.proof.data_len, self.log.proof.log_len)
     }
@@ -629,7 +660,7 @@ impl Storage {
             && self.groups >= 16
             && (256..=4096).contains(&pages)
             && pages * 4 < self.anchor.live
-            && self.dirty_cost(plan) >= self.limits.dirty / 4 * 3
+            && self.dirty_cost(plan) >= self.horizon() / 4 * 3
         {
             self.prewrite = Some(Box::new(Prewrite::new(&plan.tree, self.groups)?));
         }
@@ -675,6 +706,7 @@ impl Storage {
             .checked_add(1)
             .ok_or(Error::Limit("checkpoint generations exhausted"))?;
         let d = self.device.as_ref();
+        let (began, dirty) = (d.clock(), tree.dirty_count());
         let mut batch = self.prewrite.take();
         self.groups = 0;
         let mode = match seed {
@@ -734,10 +766,13 @@ impl Storage {
         };
         // Each anchor needs its own barrier before reuse.
         let header = next.bytes();
+        let switching = d.clock();
         for offset in [0, BLOCK] {
             d.write(FileId::Data, offset, &header)?;
             d.sync_contents(FileId::Data)?;
         }
+        let done = d.clock();
+        self.pace.observe(dirty, done - began, done - switching, 2);
         if reset {
             d.release_log_cache();
             arena::index::Index::write(index, d)?;

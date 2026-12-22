@@ -102,6 +102,16 @@ pub struct Options {
     /// this amount for pages retired from an intermediate checkpoint.
     /// Decoding one redo frame (at most 64 MiB encoded) is separate.
     pub dirty_bytes: usize,
+    /// Target for the time a checkpoint holds back writers. The default,
+    /// `None`, checkpoints only when a budget or a file limit requires it.
+    /// With a target, a checkpoint also starts once the dirty pages are
+    /// estimated to take this long to write, judged from the checkpoints
+    /// of this opening. `dirty_bytes` remains the upper bound. A shorter
+    /// target means more checkpoints and more bytes written. The target is
+    /// an aim for the usual checkpoint, not a limit on the slowest one,
+    /// and Alder does not aim below three times what the barriers of a
+    /// checkpoint cost on this storage. Requires files.
+    pub checkpoint_pause: Option<Duration>,
     /// Budget for overwritten values needed by snapshots and conflict checks.
     pub history_bytes: usize,
     /// Combined charge for private transaction data and observations.
@@ -144,6 +154,7 @@ impl Default for Options {
             cache_bytes: 64 << 20,
             share_page_budget: false,
             dirty_bytes: 64 << 20,
+            checkpoint_pause: None,
             history_bytes: 32 << 20,
             staging_bytes: 128 << 20,
             transaction_bytes: 64 << 20,
@@ -173,6 +184,7 @@ impl Options {
             || self.data_file_bytes != defaults.data_file_bytes
             || self.log_file_bytes != defaults.log_file_bytes
             || self.page_checks != defaults.page_checks
+            || self.checkpoint_pause.is_some()
         {
             return Err(Error::MemoryOnly);
         }
@@ -200,6 +212,9 @@ impl Options {
             || self.dirty_bytes == 0
         {
             return Err(Error::Invalid("invalid transaction or memory limits"));
+        }
+        if self.checkpoint_pause.is_some_and(|target| target.is_zero()) {
+            return Err(Error::Invalid("zero checkpoint pause"));
         }
         let limits = Limits {
             layout: self.log_layout,

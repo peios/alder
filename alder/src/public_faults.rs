@@ -27,6 +27,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::sync::{Arc, Barrier, Mutex};
+use std::time::Duration;
 
 const PAGE: u64 = 4096;
 const HEADERS: u64 = 2 * PAGE;
@@ -1111,6 +1112,79 @@ fn automatic_checkpoint_failures(options: &Options) {
     );
     let seen = fail_each_call(options, &ops);
     assert!(seen.failed > 0 && seen.kept > 0 && seen.lost > 0);
+}
+
+/// A pause target of 100 µs asks for a checkpoint at the smallest size it considers, 64 dirty
+/// pages, which four wide rows exceed. Nothing else in these histories forces a checkpoint.
+fn paced(layout: LogLayout) -> Options {
+    Options {
+        checkpoint_pause: Some(Duration::from_micros(100)),
+        ..sized(layout)
+    }
+}
+
+const PACED: [Op; 8] = [
+    Op::Wide(1),
+    Op::Wide(2),
+    Op::Commit(1, Process),
+    Op::Wide(3),
+    Op::Wide(4),
+    Op::Commit(2, Process),
+    Op::Commit(3, Durable),
+    Op::Commit(4, Process),
+];
+
+#[test]
+fn a_pause_target_checkpoints_before_any_budget_requires_it() {
+    for layout in [Compact, Extended] {
+        let mut unpaced = Run::new(&sized(layout));
+        PACED.iter().for_each(|op| unpaced.apply(*op).unwrap());
+        assert_eq!(unpaced.db.stats().checkpoint_sequence, Some(1));
+
+        let mut run = Run::new(&paced(layout));
+        // Each write takes long enough that 64 pages always exceed the target.
+        run.device
+            .set_costs(Duration::from_millis(1), Duration::ZERO);
+        let mut checkpoints = Vec::new();
+        let more = [
+            Op::Wide(5),
+            Op::Wide(6),
+            Op::Wide(7),
+            Op::Wide(8),
+            Op::Commit(5, Process),
+        ];
+        for op in PACED.iter().chain(&more) {
+            run.apply(*op).unwrap();
+            let at = run.db.stats().checkpoint_sequence.unwrap();
+            if checkpoints.last() != Some(&at) {
+                checkpoints.push(at);
+            }
+        }
+        // The commit that follows the fourth wide row starts each one, under the old sequence.
+        assert_eq!(checkpoints, [1, 6, 13], "{layout:?}");
+        // The weak commits before each checkpoint became durable with it.
+        assert!(run.db.stats().durable_sequence >= Some(13));
+        run.sweep(Plan::default(), |_, _| ());
+    }
+}
+
+#[test]
+fn failures_inside_a_paced_checkpoint_never_publish_the_waiting_commit() {
+    for layout in [Compact, Extended] {
+        let options = paced(layout);
+        let mut run = Run::new(&options);
+        PACED.iter().for_each(|op| run.apply(*op).unwrap());
+        assert_eq!(run.db.stats().checkpoint_sequence, Some(6));
+        run.sweep(
+            Plan {
+                samples: 4,
+                ..Plan::default()
+            },
+            |_, _| (),
+        );
+        let seen = fail_each_call(&options, &PACED);
+        assert!(seen.failed > 0 && seen.kept > 0 && seen.lost > 0);
+    }
 }
 
 #[test]

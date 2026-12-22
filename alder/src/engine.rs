@@ -338,11 +338,12 @@ impl Database {
         let instance = fresh_id()?;
         let (disk, pager, tree, seq, id) = if let Some((device, create)) = backend {
             let pager = Pager::new(Some(device.clone()), options.cache_bytes);
-            let (storage, tree) = if create {
+            let (mut storage, tree) = if create {
                 (Storage::create(device, limits)?, Tree::default())
             } else {
                 Storage::open(device, &pager, limits)?
             };
+            storage.set_pause(options.checkpoint_pause);
             options.log_layout = Some(storage.layout());
             let seq = storage.seq();
             let id = storage.id();

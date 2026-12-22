@@ -742,6 +742,16 @@ impl Inner {
             if self.registry.lock().unwrap().gate() != Gate::Open {
                 return Err(Error::Busy);
             }
+            if !jobs[0].spend
+                && let Some(storage) = disk.as_mut().filter(|s| s.due())
+            {
+                // The pause target wants the dirty pages written before
+                // they take longer than it allows. Decide again afterwards.
+                drop(view);
+                drop(group);
+                self.checkpoint(storage)?;
+                continue;
+            }
             if group.level == Durability::Durable
                 && !jobs[0].spend
                 && let Some(storage) = disk.as_mut().filter(|s| s.recycle(&group.changes))

@@ -58,8 +58,9 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::path::{Component, Path};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod allocation;
@@ -192,6 +193,13 @@ pub(crate) trait Device: Send + Sync {
     /// A complete checkpoint has retired the old log. This is only a hint
     /// about the OS cache. Correctness never depends on its effect.
     fn release_log_cache(&self) {}
+
+    /// Monotonic time, for measuring what this device's own calls cost. A
+    /// simulated device reports the time its calls are defined to take.
+    fn clock(&self) -> Duration {
+        static ORIGIN: OnceLock<Instant> = OnceLock::new();
+        ORIGIN.get_or_init(Instant::now).elapsed()
+    }
 
     /// Whether calls on different files may be in flight at once. A device
     /// that records a single ordered trace of its calls must refuse.
