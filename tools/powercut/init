@@ -9,7 +9,7 @@ mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 for word in $(cat /proc/cmdline); do
     case $word in
-        mode=* | F=* | case=* | limit=* | layout=* | map=*) export "${word?}" ;;
+        mode=* | F=* | case=* | limit=* | layout=* | map=* | flush=*) export "${word?}" ;;
     esac
 done
 insmod /xfs.ko

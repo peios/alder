@@ -233,6 +233,8 @@ impl Storage {
         let index = Index::prepare(self.limits.checks, &self.log, &mut anchor, &work.arena)?;
         let d = self.device.as_ref();
         d.sync(FileId::Data).inspect_err(|_| self.stopped = true)?;
+        // That barrier also covered a second anchor left by a checkpoint.
+        self.exposed = false;
         // A valid first anchor can make the entire new tree recoverable
         // even if the write reports failure. Never promise to roll it back.
         // The log witness follows both anchors. Written first, a crash

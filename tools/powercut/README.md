@@ -34,7 +34,7 @@ and the report. Each stage also runs alone:
 |---|---|
 | `prep` | Copy the commit, build the guest program for it and for each control, and make the two filesystem images |
 | `pilot` | Every case with one image per flush interval. A quick check that the rig works |
-| `controls` | Each control on two cases. Every run must fail |
+| `controls` | Each control on two or three cases. Every run must fail |
 | `head` | Every case with the main plan |
 | `report` | Summarise the logs. Exits with an error unless every expectation is met |
 | `one VARIANT FILESYSTEM CASE CONFIG` | One run. `CONFIG` is the inside of a JSON object, such as `'"plan":{"lost":1}'` |
@@ -97,6 +97,7 @@ explains the step letters.
 | `helper-weak`, `helper-durable` | Checkpoints of more than 2,048 pages, which use the helper thread |
 | `overlap-compact`, `overlap-extended` | Checkpoints that confirm a weak log tail beside their page writes |
 | `upkeep-walk`, `upkeep-map` | Compaction, trim, maintenance, repack and reopening, with and without the allocation map |
+| `deferred-compact`, `deferred-extended` | Checkpoints that Alder starts itself in a small log, with `HeaderFlush::Deferred`, so each leaves its second header copy to a later flush |
 
 ## Read the results
 

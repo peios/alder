@@ -666,7 +666,8 @@ def main() -> None:
     base, SIZE = load(f"{work}/img/{fs}.img")
     SIZE += P  # The image tag, outside the filesystem.
     layout, table = cfg["layout"], cfg.get("map", 0)
-    opts = f"case={script} limit={limit} layout={layout} map={table}"
+    flush = cfg.get("flush", "both")
+    opts = f"case={script} limit={limit} layout={layout} map={table} flush={flush}"
     label = f"{variant}-{fs}-{case}" + (f"-tear{TEAR}" if TEAR != 512 else "") + cfg.get("tag", "")
     ev, order = record(work, variant, fs, opts, base)
     if cfg.get("probe"):

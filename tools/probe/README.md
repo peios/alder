@@ -44,7 +44,7 @@ record of the process.
 | Record | Fields after the name |
 | --- | --- |
 | `window`, `end` | Start and end of the timed window |
-| `seal` | Start, whether the log was reset, dirty pages, page construction and writes, time in data write calls, number of those calls, bookkeeping, weak log tail or the wait for its thread, data barrier, first anchor, second anchor, log cache release, allocation map, total, weak log tail on its own thread |
+| `seal` | Start, whether the log was reset, dirty pages, page construction and writes, time in data write calls, number of those calls, bookkeeping, weak log tail or the wait for its thread, data barrier, first anchor, second anchor (its write alone where the checkpoint defers the flush), log cache release, allocation map, total, weak log tail on its own thread |
 | `helper` | Dirty pages. The helper thread wrote this checkpoint's pages |
 | `switch` | Start, publication, setting the old tree and history aside, wait for readers of the old bank |
 | `cp` | Start, time in storage, whole writer hold, what asked for the checkpoint |

@@ -5,6 +5,7 @@ use crate::format::Bytes;
 
 mod campaign;
 mod compact;
+mod deferred;
 mod extended;
 mod index;
 mod overlap;

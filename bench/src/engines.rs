@@ -65,6 +65,9 @@ impl Backend {
                 options.cache_bytes = if create { cfg.cache } else { 0 };
                 options.dirty_bytes = cfg.dirty;
                 options.checkpoint_pause = cfg.pause;
+                if cfg.defer {
+                    options.header_flush = alder::HeaderFlush::Deferred;
+                }
                 options.share_page_budget = cfg.share;
                 options.group_size = cfg.group;
                 let db = if cfg.engine == "memory" {

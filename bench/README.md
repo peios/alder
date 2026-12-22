@@ -104,6 +104,9 @@ and the counts that exceed the thresholds.
   equalize RSS, background work, or the operating system's cache.
 - `pause=N` sets Alder's checkpoint pause target to N milliseconds. The
   default, `pause=0`, sets none. Other engines reject the setting.
+- `defer=true` sets Alder's `HeaderFlush::Deferred`, which leaves the second
+  header copy of an automatic checkpoint to a later flush. Other engines
+  reject the setting.
 - `durable=false` weakens acknowledgement across all persistent engines.
   Keep these runs separate. Weak failure guarantees differ by engine.
 

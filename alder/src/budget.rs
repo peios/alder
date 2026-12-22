@@ -127,7 +127,7 @@ impl Database {
             let flush = target.history_bytes < view.history.bytes() && view.seq > view.durable;
             drop(view);
             if checkpoint {
-                db.checkpoint(storage)?;
+                db.checkpoint_settled(storage)?;
             } else if flush {
                 storage.sync().inspect_err(|_| db.stop())?;
                 db.visible.write().unwrap().advance();

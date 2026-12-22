@@ -18,8 +18,8 @@ use crate::fault::{
     Call, Collateral, CrashPoint, Fault, FaultDevice, Image, Interruption, Plan, Survivors, Trace,
 };
 use crate::{
-    Database, DatabaseId, Durability, Error, LogLayout, MaintenanceOptions, Options, Position,
-    ReadTransaction, Receipt, Result, Scan, StoreKind, Transaction,
+    Database, DatabaseId, Durability, Error, HeaderFlush, LogLayout, MaintenanceOptions, Options,
+    Position, ReadTransaction, Receipt, Result, Scan, StoreKind, Transaction,
 };
 use Durability::{Durable, Process, Volatile};
 use LogLayout::{Compact, Extended};
@@ -97,6 +97,15 @@ fn tight(layout: LogLayout) -> Options {
     Options {
         log_file_bytes: HEADERS + 3 * PAGE,
         ..sized(layout)
+    }
+}
+
+/// `options` with checkpoints that leave their second header copy to a later flush. Only a
+/// checkpoint that Alder starts by itself defers, so pair this with [`tight`] or [`paced`].
+fn deferring(options: Options) -> Options {
+    Options {
+        header_flush: HeaderFlush::Deferred,
+        ..options
     }
 }
 
@@ -674,6 +683,11 @@ impl<T: std::fmt::Debug> Drop for Checking<T> {
 /// that no unit of up to 512 KiB holds both, wherever units start. So a loss while one copy is
 /// being written leaves the other, and recovery finds what an ordinary power loss would leave.
 /// Reopening rewrites the destroyed copy, and losing power during that is checked the same way.
+///
+/// The second history runs with [`HeaderFlush::Deferred`] and a log small enough to force
+/// checkpoints. Each leaves the second copy of the data header unflushed until the next, so that
+/// copy is destroyed at every point in between. Recovery then rests on the first copy alone, and
+/// fails if a checkpoint ever rewrote the first while the second was still at risk.
 #[test]
 fn a_header_write_that_destroys_its_surroundings_leaves_the_other_copy() {
     let damage: Vec<Collateral> = [16 << 10, 128 << 10, 512 << 10]
@@ -692,10 +706,12 @@ fn a_header_write_that_destroys_its_surroundings_leaves_the_other_copy() {
         Survivors::Torn(1),
         Survivors::Torn(2),
     ];
-    for layout in [Compact, Extended] {
+    for (layout, defer) in [Compact, Extended]
+        .into_iter()
+        .flat_map(|layout| [(layout, false), (layout, true)])
+    {
         let medium = if layout == Extended { 21 } else { 5 };
-        let mut run = Run::new(&sized(layout));
-        for op in [
+        let explicit = [
             Op::Commit(1, Durable),
             Op::Commit(3, Process),
             Op::Checkpoint,
@@ -706,14 +722,35 @@ fn a_header_write_that_destroys_its_surroundings_leaves_the_other_copy() {
             Op::Commit(16, Durable),
             Op::Checkpoint,
             Op::Commit(7, Durable),
-        ] {
-            run.apply(op).unwrap();
+        ];
+        let automatic = [
+            Op::Commit(1, Process),
+            Op::Commit(4, Process),
+            Op::Commit(5, Durable),
+            Op::Commit(7, Process),
+            Op::Commit(3, Durable),
+            Op::Maintain(&[10, 12]),
+            Op::Commit(8, Durable),
+            Op::Commit(13, Process),
+            Op::Commit(16, Durable),
+        ];
+        let mut run = if defer {
+            Run::new(&deferring(tight(layout)))
+        } else {
+            Run::new(&sized(layout))
+        };
+        let before = run.db.stats().checkpoint_sequence;
+        let ops = if defer { &automatic[..] } else { &explicit[..] };
+        ops.iter().for_each(|op| run.apply(*op).unwrap());
+        if defer {
+            assert!(run.db.stats().checkpoint_sequence > before);
+        } else {
+            assert_eq!(run.copies > 0, layout == Extended);
         }
-        assert_eq!(run.copies > 0, layout == Extended);
         let (mut first, mut again) = (0, 0);
         let trace = run.device.trace();
         trace.collateral_losses(&survivors, &damage, |point, unit, image| {
-            let _case = Checking((layout, point, unit));
+            let _case = Checking((layout, defer, point, unit));
             let next = run.recover(point, image);
             first += 1;
             if first % 23 == 0 {
@@ -725,7 +762,7 @@ fn a_header_write_that_destroys_its_surroundings_leaves_the_other_copy() {
                 });
             }
         });
-        eprintln!("{layout:?}: {first} losses, {again} during recovery");
+        eprintln!("{layout:?}, deferring {defer}: {first} losses, {again} during recovery");
         assert!(first > 1000 && again > 3000);
     }
 }
@@ -981,6 +1018,12 @@ fn mixed_histories_survive_crashes_and_failures() {
                 ..sized(layout)
             },
         };
+        // Seeds 7, 10, 19 and 22 are tight, so their automatic checkpoints defer.
+        let options = if seed % 4 >= 2 {
+            deferring(options)
+        } else {
+            options
+        };
         let mut random = seed.wrapping_add(1).max(1);
         let mut below = |n: u64| {
             random ^= random << 13;
@@ -1155,6 +1198,7 @@ fn a_small_hot_set_recycles_the_log_without_losing_its_prefix() -> Result<()> {
 fn failures_inside_an_automatic_checkpoint_never_publish_the_waiting_commit() {
     for layout in [Compact, Extended] {
         automatic_checkpoint_failures(&tight(layout));
+        automatic_checkpoint_failures(&deferring(tight(layout)));
         automatic_checkpoint_failures(&Options {
             cache_bytes: 128 << 10,
             share_page_budget: true,
@@ -1183,6 +1227,34 @@ fn automatic_checkpoint_failures(options: &Options) {
     );
     let seen = fail_each_call(options, &ops);
     assert!(seen.failed > 0 && seen.kept > 0 && seen.lost > 0);
+}
+
+/// An automatic checkpoint that defers leaves the second copy of the data header unflushed.
+/// Closing the database flushes it, and so does a checkpoint that the caller asks for.
+#[test]
+fn closing_or_an_explicit_checkpoint_flushes_a_deferred_header_copy() {
+    let copies = |device: &FaultDevice| {
+        let durable = device.image().after_power_loss(Survivors::Nothing);
+        [0, APART].map(|at| durable.read(Data, at, PAGE as usize))
+    };
+    for explicit in [false, true] {
+        let mut run = Run::new(&deferring(tight(Compact)));
+        let ops = [1, 4, 5, 7].map(|n| Op::Commit(n, Process));
+        ops.iter().for_each(|op| run.apply(*op).unwrap());
+        assert!(run.db.stats().checkpoint_sequence > Some(1));
+        let device = run.device.clone();
+        let [first, second] = copies(&device);
+        assert_ne!(first, second, "no checkpoint deferred its second copy");
+        let calls = device.calls().len();
+        if explicit {
+            run.apply(Op::Checkpoint).unwrap();
+        } else {
+            drop(run);
+            assert_eq!(device.calls()[calls..], [(Call::Sync, Data)]);
+        }
+        let [first, second] = copies(&device);
+        assert_eq!(first, second);
+    }
 }
 
 /// A pause target of 100 µs asks for a checkpoint at the smallest size it considers, 64 dirty
@@ -1241,8 +1313,10 @@ fn a_pause_target_checkpoints_before_any_budget_requires_it() {
 
 #[test]
 fn failures_inside_a_paced_checkpoint_never_publish_the_waiting_commit() {
-    for layout in [Compact, Extended] {
-        let options = paced(layout);
+    for options in [Compact, Extended]
+        .into_iter()
+        .flat_map(|layout| [paced(layout), deferring(paced(layout))])
+    {
         let mut run = Run::new(&options);
         PACED.iter().for_each(|op| run.apply(*op).unwrap());
         assert_eq!(run.db.stats().checkpoint_sequence, Some(6));

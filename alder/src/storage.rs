@@ -85,6 +85,13 @@ pub(crate) struct Storage {
     groups: u64,
     skip_prewrite: u8,
     pace: Pace,
+    /// Leave the second anchor of an ordinary checkpoint to the next
+    /// barrier on the data file.
+    defer: bool,
+    /// The second anchor was written and no barrier has covered it yet.
+    /// The first anchor is then the only durable name for the tree, so it
+    /// must not be rewritten until this is false again.
+    exposed: bool,
     stopped: bool,
 }
 
@@ -139,6 +146,8 @@ impl Storage {
             groups: 0,
             skip_prewrite: 0,
             pace: Pace::default(),
+            defer: false,
+            exposed: false,
             stopped: false,
         })
     }
@@ -212,9 +221,11 @@ impl Storage {
         d.recover_length(FileId::Data, proof.data_len)?;
         d.sync(FileId::Log)?;
         d.sync(FileId::Data)?;
-        if Anchor::read(d, 1 - at)? != Some(anchor) {
-            anchor.write(d, 1 - at)?;
-        }
+        // Rewrite the other anchor even when it reads as equal. A copy
+        // read from the cache is no evidence that storage holds it: a
+        // deferred second anchor reaches storage only with a later
+        // barrier, and one that failed covers nothing afterwards.
+        anchor.write(d, 1 - at)?;
         let mut storage = Self {
             used_index,
             device,
@@ -231,6 +242,8 @@ impl Storage {
             groups: 0,
             skip_prewrite: 0,
             pace: Pace::default(),
+            defer: false,
+            exposed: false,
             stopped: false,
         };
         while storage.log.tip != end {
@@ -361,6 +374,26 @@ impl Storage {
     /// Aim for checkpoints that take about this long. See [Pace].
     pub(crate) fn set_pause(&mut self, target: Option<Duration>) {
         self.pace.set(target);
+    }
+
+    /// Whether an ordinary checkpoint returns before a barrier covers its
+    /// second anchor.
+    pub(crate) fn set_deferred(&mut self, defer: bool) {
+        self.defer = defer;
+    }
+
+    /// Confirm a second anchor that a checkpoint left to a later barrier.
+    pub(crate) fn settle(&mut self) -> Result<()> {
+        if self.exposed {
+            if self.stopped {
+                return Err(Error::Stopped);
+            }
+            self.device
+                .sync_contents(FileId::Data)
+                .inspect_err(|_| self.stopped = true)?;
+            self.exposed = false;
+        }
+        Ok(())
     }
 
     /// The pause target asks for a checkpoint before the next group. A
@@ -733,6 +766,9 @@ impl Storage {
             (pages, confirmed)
         });
         let root = pages?;
+        // That barrier also covered a second anchor left by the checkpoint
+        // before this one.
+        self.exposed = false;
         self.skip_prewrite = if batch.as_ref().is_some_and(|b| b.wasteful()) {
             4
         } else {
@@ -758,15 +794,32 @@ impl Storage {
         } else {
             None
         };
-        // Each anchor needs its own barrier before reuse.
+        // The first anchor needs its own barrier before the second is
+        // touched, or one torn write could leave neither. From then on
+        // the first alone names the new tree durably. The second needs a
+        // barrier before the first is written again. It gets its own here,
+        // which keeps a spare name for the tree should the first be lost
+        // later. A deferring checkpoint leaves it to the page barrier of
+        // the next seal, which always comes before that seal's anchors.
         let header = next.bytes();
         let switching = d.clock();
-        for offset in [0, 1].map(meta::header) {
-            d.write(FileId::Data, offset, &header)?;
+        assert!(
+            !self.exposed,
+            "an anchor would be rewritten while the other is unconfirmed"
+        );
+        d.write(FileId::Data, meta::header(0), &header)?;
+        d.sync_contents(FileId::Data)?;
+        d.write(FileId::Data, meta::header(1), &header)?;
+        let barriers = if self.defer && seed.is_some() {
+            self.exposed = true;
+            1
+        } else {
             d.sync_contents(FileId::Data)?;
-        }
+            2
+        };
         let done = d.clock();
-        self.pace.observe(dirty, done - began, done - switching, 2);
+        self.pace
+            .observe(dirty, done - began, done - switching, barriers);
         if reset {
             d.release_log_cache();
             arena::index::Index::write(index, d)?;

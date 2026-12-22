@@ -24,6 +24,9 @@ fn memory_rejects_persistence_requirements_on_open() {
     let mut paced = options.clone();
     paced.checkpoint_pause = Some(std::time::Duration::from_millis(10));
     assert!(matches!(paced.memory(), Err(Error::MemoryOnly)));
+    let mut deferred = options.clone();
+    deferred.header_flush = alder::HeaderFlush::Deferred;
+    assert!(matches!(deferred.memory(), Err(Error::MemoryOnly)));
     options.page_checks = alder::PageChecks::OnRead;
     assert!(matches!(options.memory(), Err(Error::MemoryOnly)));
 }

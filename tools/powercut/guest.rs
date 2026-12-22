@@ -143,6 +143,11 @@ fn options(limit_kib: u64) -> Options {
         o.page_checks = PageChecks::OnRead;
     }
     o.log_file_bytes = FILE_HEADER_BYTES + (limit_kib << 10);
+    match std::env::var("flush").unwrap().as_str() {
+        "both" => (),
+        "deferred" => o.header_flush = HeaderFlush::Deferred,
+        _ => panic!("bad flush"),
+    }
     o
 }
 fn fill<M>(db: &Database, w: &mut Transaction<M>, x: Tx) -> Result<()> {

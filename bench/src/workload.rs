@@ -28,6 +28,8 @@ pub struct Config {
     pub dirty: usize,
     /// Alder's checkpoint pause target. `pause=0` sets none.
     pub pause: Option<Duration>,
+    /// Leave the second header copy of Alder's automatic checkpoints to a later flush.
+    pub defer: bool,
     pub share: bool,
     pub group: usize,
     pub warm: bool,
@@ -41,7 +43,7 @@ pub struct Config {
 }
 
 impl Config {
-    pub const USAGE: &str = "rows=16384 size=512 variable=false clients=4 ops=10000 rate=0 writes=5 batch=1 bulk=0 read=mixed scan=16 skew=uniform seed=1 cache=64 dirty=64 pause=0 group=128 warm=true warmup=0 aligned=true compact=false evict=false partitioned=true durable=true on_read=false share=false";
+    pub const USAGE: &str = "rows=16384 size=512 variable=false clients=4 ops=10000 rate=0 writes=5 batch=1 bulk=0 read=mixed scan=16 skew=uniform seed=1 cache=64 dirty=64 pause=0 defer=false group=128 warm=true warmup=0 aligned=true compact=false evict=false partitioned=true durable=true on_read=false share=false";
 
     pub fn parse() -> Self {
         let args: Vec<_> = std::env::args().collect();
@@ -73,6 +75,7 @@ impl Config {
             cache: number("cache") << 20,
             dirty: number("dirty") << 20,
             pause: Some(Duration::from_millis(number("pause") as u64)).filter(|p| !p.is_zero()),
+            defer: options["defer"].parse().unwrap(),
             share: options["share"].parse().unwrap(),
             group: number("group"),
             warm: options["warm"].parse().unwrap(),
@@ -100,6 +103,7 @@ impl Config {
         assert!(cfg.writes <= 100 && cfg.group > 0 && cfg.dirty > 0);
         assert!(!cfg.share || matches!(cfg.engine.as_str(), "alder" | "alder-extended"));
         assert!(cfg.pause.is_none() || matches!(cfg.engine.as_str(), "alder" | "alder-extended"));
+        assert!(!cfg.defer || matches!(cfg.engine.as_str(), "alder" | "alder-extended"));
         assert!(matches!(
             cfg.read.as_str(),
             "get" | "miss" | "pair" | "scan" | "keys" | "mixed"

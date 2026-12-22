@@ -93,28 +93,26 @@ EDITS: list[tuple[str, str, str]] = [
      "        }\n"
      f"        let probe_logged = {NOW};\n"),
     (STORAGE,
-     "        let header = next.bytes();\n"
-     "        let switching = d.clock();\n"
-     "        for offset in [0, 1].map(meta::header) {\n"
-     "            d.write(FileId::Data, offset, &header)?;\n"
-     "            d.sync_contents(FileId::Data)?;\n"
-     "        }\n"
+     "        d.write(FileId::Data, meta::header(0), &header)?;\n"
+     "        d.sync_contents(FileId::Data)?;\n"
+     "        d.write(FileId::Data, meta::header(1), &header)?;\n",
+     "        d.write(FileId::Data, meta::header(0), &header)?;\n"
+     "        d.sync_contents(FileId::Data)?;\n"
+     f"        let probe_first = {NOW};\n"
+     "        d.write(FileId::Data, meta::header(1), &header)?;\n"),
+    # The second anchor's barrier, or only its write where the checkpoint defers.
+    (STORAGE,
      "        let done = d.clock();\n"
-     "        self.pace.observe(dirty, done - began, done - switching, 2);\n"
+     "        self.pace\n"
+     "            .observe(dirty, done - began, done - switching, barriers);\n"
      "        if reset {\n"
      "            d.release_log_cache();\n"
      "            arena::index::Index::write(index, d)?;\n"
      "        }\n",
-     "        let header = next.bytes();\n"
-     "        let switching = d.clock();\n"
-     "        let mut probe_anchor = [0; 2];\n"
-     "        for (i, offset) in [0, 1].map(meta::header).into_iter().enumerate() {\n"
-     "            d.write(FileId::Data, offset, &header)?;\n"
-     "            d.sync_contents(FileId::Data)?;\n"
-     f"            probe_anchor[i] = {NOW};\n"
-     "        }\n"
+     f"        let probe_anchor = [probe_first, {NOW}];\n"
      "        let done = d.clock();\n"
-     "        self.pace.observe(dirty, done - began, done - switching, 2);\n"
+     "        self.pace\n"
+     "            .observe(dirty, done - began, done - switching, barriers);\n"
      "        let mut probe_cache = probe_anchor[1];\n"
      "        if reset {\n"
      "            d.release_log_cache();\n"

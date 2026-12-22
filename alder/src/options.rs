@@ -76,6 +76,28 @@ pub enum LogLayout {
     Extended,
 }
 
+/// Which copies of the data file's header an ordinary checkpoint flushes
+/// before it lets writers continue. This is a choice for each opening
+/// and changes nothing in the files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum HeaderFlush {
+    /// Both copies, each with its own flush. Either copy alone can then
+    /// open the database at any later time.
+    #[default]
+    Both,
+    /// The first copy. The second is written and left to the next flush
+    /// of the data file, which the next checkpoint performs before it
+    /// touches either copy. This removes one flush from the time a
+    /// checkpoint holds back writers, which matters where a flush takes
+    /// milliseconds. Until that next flush, the first copy can be the
+    /// only one that opens the database. If power fails in that time and
+    /// the first copy is unreadable afterwards, opening fails with
+    /// [Error::Corrupt] where it would otherwise have succeeded.
+    /// [crate::Database::checkpoint], maintenance and closing flush both.
+    Deferred,
+}
+
 /// Per-opening host controls. File and memory sizes are in bytes.
 ///
 /// Memory budgets bound charged data structures. They exclude temporary
@@ -113,6 +135,9 @@ pub struct Options {
     /// and Alder does not aim below three times what the barriers of a
     /// checkpoint cost on this storage. Requires files.
     pub checkpoint_pause: Option<Duration>,
+    /// How an ordinary checkpoint flushes the two copies of the data
+    /// file's header. Anything but the default requires files.
+    pub header_flush: HeaderFlush,
     /// Budget for overwritten values needed by snapshots and conflict checks.
     pub history_bytes: usize,
     /// Combined charge for private transaction data and observations.
@@ -156,6 +181,7 @@ impl Default for Options {
             share_page_budget: false,
             dirty_bytes: 64 << 20,
             checkpoint_pause: None,
+            header_flush: HeaderFlush::Both,
             history_bytes: 32 << 20,
             staging_bytes: 128 << 20,
             transaction_bytes: 64 << 20,
@@ -186,6 +212,7 @@ impl Options {
             || self.log_file_bytes != defaults.log_file_bytes
             || self.page_checks != defaults.page_checks
             || self.checkpoint_pause.is_some()
+            || self.header_flush != defaults.header_flush
         {
             return Err(Error::MemoryOnly);
         }

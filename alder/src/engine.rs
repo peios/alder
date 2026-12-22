@@ -12,8 +12,8 @@ use crate::store::Catalog;
 use crate::tree::Tree;
 use crate::write::{Ordinary, Transaction};
 use crate::{
-    DatabaseId, Durability, Error, Isolation, Options, Position, ReadTransaction, Receipt, Result,
-    SpaceReserve, Store, WriteTransaction,
+    DatabaseId, Durability, Error, HeaderFlush, Isolation, Options, Position, ReadTransaction,
+    Receipt, Result, SpaceReserve, Store, WriteTransaction,
 };
 use stats::DiskUsage;
 pub use stats::{Stats, ViewInfo};
@@ -88,6 +88,20 @@ impl Deref for Writer<'_> {
 impl DerefMut for Writer<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.guard.as_mut().unwrap()
+    }
+}
+
+/// Closing confirms a second header copy that the last checkpoint left to
+/// a later flush. A failure here loses nothing, because the first copy is
+/// durable. A stopped instance never touches its files again.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if !self.stopped.load(Acquire)
+            && let Ok(disk) = self.writer.get_mut()
+            && let Some(storage) = disk
+        {
+            let _ = storage.settle();
+        }
     }
 }
 
@@ -219,6 +233,13 @@ impl Inner {
         Ok(())
     }
 
+    /// A checkpoint that someone asked for by name. It never leaves the
+    /// second header copy to a later flush.
+    pub(crate) fn checkpoint_settled(&self, storage: &mut Storage) -> Result<()> {
+        self.checkpoint(storage)?;
+        storage.settle().inspect_err(|_| self.stop())
+    }
+
     fn publish_checkpoint(&self, storage: &Storage, next: Tree) {
         let mut view = self.visible.write().unwrap();
         let old = std::mem::replace(&mut view.tree, next);
@@ -344,6 +365,7 @@ impl Database {
                 Storage::open(device, &pager, limits)?
             };
             storage.set_pause(options.checkpoint_pause);
+            storage.set_deferred(options.header_flush == HeaderFlush::Deferred);
             options.log_layout = Some(storage.layout());
             let seq = storage.seq();
             let id = storage.id();
@@ -482,7 +504,7 @@ impl Database {
         if db.registry.lock().unwrap().gate() != Gate::Open {
             return Err(Error::Busy);
         }
-        db.checkpoint(writer.as_mut().ok_or(Error::MemoryOnly)?)
+        db.checkpoint_settled(writer.as_mut().ok_or(Error::MemoryOnly)?)
     }
 
     /// Checkpoint, then return unused space at the ends of the data and
@@ -527,7 +549,7 @@ impl Database {
             return Err(Error::Busy);
         }
         let storage = writer.as_mut().ok_or(Error::MemoryOnly)?;
-        db.checkpoint(storage)?;
+        db.checkpoint_settled(storage)?;
         if compact && let Some(tree) = storage.compact().inspect_err(|_| db.stop())? {
             db.publish_checkpoint(storage, tree);
         }

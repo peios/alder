@@ -79,17 +79,22 @@ prep() {
     touch "$WORK/prepared"
 }
 
-# Name, steps, room for log frames in KiB, layout, allocation map. guest.rs explains the steps.
+# Name, steps, room for log frames in KiB, layout, allocation map and header flush. guest.rs
+# explains the steps. The deferred cases have room for about four of their larger frames, so
+# that Alder starts checkpoints by itself. Only those defer the second header copy.
 cases() {
     local upkeep='s60*4,k,s8*16,w24,c,w16,s8,t,w8,m12,s8,p8,w16,r,s8,k,t,s8'
     local overlap='s12,k,w8,w24,k,w32,k,s16,w60,k,s8,w8,w12,k,w32'
+    local deferred='s60*10,w24,s12*6,w60,r,s60*6,w16,s8*8,k,s60*5'
     cat <<EOF
-helper-weak s8,k,w8448,k,s8,w8448,k,s8 20480 extended 1
-helper-durable s8,k,s8448,k,s8,s8448,k,s8 20480 compact 0
-overlap-compact $overlap 4096 compact 0
-overlap-extended $overlap 4096 extended 1
-upkeep-walk $upkeep 4096 compact 0
-upkeep-map $upkeep 4096 extended 1
+helper-weak s8,k,w8448,k,s8,w8448,k,s8 20480 extended 1 both
+helper-durable s8,k,s8448,k,s8,s8448,k,s8 20480 compact 0 both
+overlap-compact $overlap 4096 compact 0 both
+overlap-extended $overlap 4096 extended 1 both
+upkeep-walk $upkeep 4096 compact 0 both
+upkeep-map $upkeep 4096 extended 1 both
+deferred-compact $deferred 256 compact 0 deferred
+deferred-extended $deferred 256 extended 1 deferred
 EOF
 }
 
@@ -99,14 +104,15 @@ names() {
 
 # run_case VARIANT FILESYSTEM CASE CONFIG, where CONFIG is the inside of a JSON object.
 run_case() {
-    local steps limit layout map
-    read -r steps limit layout map < <(cases | awk -v n="$3" '$1 == n { print $2, $3, $4, $5 }')
+    local steps limit layout map flush
+    read -r steps limit layout map flush < <(cases |
+        awk -v n="$3" '$1 == n { print $2, $3, $4, $5, $6 }')
     if [[ -z $steps ]]; then
         echo "unknown case: $3" >&2
         exit 1
     fi
     python3 -I "$here/host.py" "$WORK" "$1" "$2" "$3" "$steps" "$limit" \
-        "{\"layout\":\"$layout\",\"map\":$map,$4}"
+        "{\"layout\":\"$layout\",\"map\":$map,\"flush\":\"$flush\",$4}"
 }
 
 pilot_plan='"plan":{"lost":1}'
@@ -135,6 +141,8 @@ controls() {
     run_case nopagesync "$1" overlap-extended "$control_plan"
     run_case noanchorsync "$1" overlap-compact "$control_plan"
     run_case noanchorsync "$1" upkeep-walk "$control_plan"
+    run_case nopagesync "$1" deferred-extended "$control_plan"
+    run_case noanchorsync "$1" deferred-compact "$control_plan"
 }
 
 # Run one stage on both filesystems at once. LOG names the pair of log files.

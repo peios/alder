@@ -58,9 +58,16 @@ def main() -> None:
         root,
         "noanchorsync",
         "storage.rs",
-        "            d.write(FileId::Data, offset, &header)?;\n"
-        "            d.sync_contents(FileId::Data)?;\n",
-        "            d.write(FileId::Data, offset, &header)?;\n",
+        "        d.write(FileId::Data, meta::header(0), &header)?;\n"
+        "        d.sync_contents(FileId::Data)?;\n",
+        "        d.write(FileId::Data, meta::header(0), &header)?;\n",
+    )
+    replace(
+        root,
+        "noanchorsync",
+        "storage.rs",
+        "            d.sync_contents(FileId::Data)?;\n            2\n",
+        "            2\n",
     )
 
 

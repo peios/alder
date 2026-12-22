@@ -87,31 +87,61 @@ CONTROLS = [
         "checkpoint-no-anchor-barriers",
         "neither anchor is confirmed before retired pages can be reused",
         STORAGE,
-        ("            d.write(FileId::Data, offset, &header)?;\n"
-         "            d.sync_contents(FileId::Data)?;\n",
-         "            d.write(FileId::Data, offset, &header)?;\n"),
+        ("        d.write(FileId::Data, meta::header(0), &header)?;\n"
+         "        d.sync_contents(FileId::Data)?;\n",
+         "        d.write(FileId::Data, meta::header(0), &header)?;\n"),
+        ("            d.sync_contents(FileId::Data)?;\n            2\n",
+         "            2\n"),
     ),
     control(
         "checkpoint-no-first-anchor-barrier",
         "the second anchor is overwritten while the first may still be torn",
         STORAGE,
-        ("            d.write(FileId::Data, offset, &header)?;\n"
-         "            d.sync_contents(FileId::Data)?;\n",
-         "            d.write(FileId::Data, offset, &header)?;\n"
-         "            if offset != 0 {\n"
-         "                d.sync_contents(FileId::Data)?;\n"
-         "            }\n"),
+        ("        d.write(FileId::Data, meta::header(0), &header)?;\n"
+         "        d.sync_contents(FileId::Data)?;\n",
+         "        d.write(FileId::Data, meta::header(0), &header)?;\n"),
     ),
     control(
         "checkpoint-no-second-anchor-barrier",
         "retired pages can be reused while only one anchor names the new tree",
         STORAGE,
-        ("            d.write(FileId::Data, offset, &header)?;\n"
-         "            d.sync_contents(FileId::Data)?;\n",
-         "            d.write(FileId::Data, offset, &header)?;\n"
-         "            if offset == 0 {\n"
-         "                d.sync_contents(FileId::Data)?;\n"
-         "            }\n"),
+        ("            d.sync_contents(FileId::Data)?;\n            2\n",
+         "            2\n"),
+    ),
+    # A checkpoint that leaves its second anchor to a later barrier.
+    control(
+        "deferred-no-first-anchor-barrier",
+        "a deferring checkpoint confirms neither anchor before retired pages can be reused",
+        STORAGE,
+        ("        d.write(FileId::Data, meta::header(0), &header)?;\n"
+         "        d.sync_contents(FileId::Data)?;\n",
+         "        d.write(FileId::Data, meta::header(0), &header)?;\n"
+         "        if !(self.defer && seed.is_some()) {\n"
+         "            d.sync_contents(FileId::Data)?;\n"
+         "        }\n"),
+    ),
+    control(
+        "deferred-one-barrier-for-both",
+        "a deferring checkpoint writes both anchors before its one barrier, so a tear can take both",
+        STORAGE,
+        ("        d.write(FileId::Data, meta::header(0), &header)?;\n"
+         "        d.sync_contents(FileId::Data)?;\n",
+         "        d.write(FileId::Data, meta::header(0), &header)?;\n"
+         "        if !(self.defer && seed.is_some()) {\n"
+         "            d.sync_contents(FileId::Data)?;\n"
+         "        }\n"),
+        ("            self.exposed = true;\n            1\n",
+         "            d.sync_contents(FileId::Data)?;\n            1\n"),
+    ),
+    control(
+        "open-trusts-cached-anchor",
+        "recovery leaves a second anchor that only the cache holds, and later rewrites the first",
+        STORAGE,
+        ("        anchor.write(d, 1 - at)?;\n        let mut storage = Self {",
+         "        if Anchor::read(d, 1 - at)? != Some(anchor) {\n"
+         "            anchor.write(d, 1 - at)?;\n"
+         "        }\n"
+         "        let mut storage = Self {"),
     ),
     control(
         "checkpoint-no-log-confirmation",

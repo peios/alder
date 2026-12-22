@@ -101,7 +101,7 @@ impl Database {
         if storage.seq() >= u64::MAX - 1 {
             return Err(Error::Limit("maintenance sequence"));
         }
-        db.checkpoint(storage)?;
+        db.checkpoint_settled(storage)?;
         let work = storage.begin_private(limits.scratch_bytes)?;
         let tree = work.tree();
         mode.work = Some(work);

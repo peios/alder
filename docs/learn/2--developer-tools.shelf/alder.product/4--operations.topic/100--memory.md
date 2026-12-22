@@ -204,6 +204,33 @@ would only add flushes. Alder therefore never aims below three times the
 fixed cost it measures on your storage. Time the slowest writes under load
 to see the pause you get.
 
+### Storage with slow flushes
+
+A checkpoint ends with a flush for each of the two copies of the data file's
+header. Where a flush takes milliseconds, you can remove the second one from
+the pause.
+
+```rust
+let mut options = Options::default();
+options.header_flush = HeaderFlush::Deferred;
+let db = options.open(path)?;
+```
+
+A checkpoint that Alder starts by itself then flushes the first copy, writes
+the second and lets writers continue. The next checkpoint flushes the data
+file before it changes either copy, and that flush covers the second copy.
+`db.checkpoint()`, maintenance and closing the database flush both copies.
+The setting applies to one opening, needs files and changes nothing in them.
+
+The cost is a narrower safety margin. With the default, either copy alone
+opens the database at any time. With `Deferred`, the first copy can be the
+only current one from a checkpoint until the next flush of the data file. If
+power fails in that time and the first copy can't be read afterwards, opening
+returns `Corrupt` where the default would have recovered. Alder never opens
+an older state in its place. Leave the default on storage where a flush
+takes well under a millisecond, because there the saving is too small to
+matter.
+
 If writers keep the staging pool busy, call `db.shrink_staging_to(target)`
 with a positive byte count. The call takes unclaimed capacity out of the pool
 and returns the new limit. Repeat after writers finish if the limit still

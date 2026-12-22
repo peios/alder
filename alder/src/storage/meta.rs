@@ -1,6 +1,8 @@
 //! Two independent 4 KiB records in each file, each at the start of its own
 //! region of [GUARD] bytes. The two data anchors are
-//! installed one at a time and both must stick before recycling any space.
+//! installed one at a time. The first must stick before the second is
+//! written or any space is recycled. The second must stick before the first
+//! is written again, and by default before any space is recycled as well.
 //! Log records alternate. A surviving witness must always prove a recoverable
 //! prefix, even if interrupted before its own barrier. Either that entire
 //! prefix crossed an earlier barrier, or the only exception is a final
