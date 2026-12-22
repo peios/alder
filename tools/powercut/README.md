@@ -113,6 +113,22 @@ directory. `report` prints one row per run.
   separately. Add `"tear":4096` to a run's configuration to tear at 4 KiB
   instead.
 
+## Where the header copies land
+
+Alder keeps the two copies of each file's header 1 MiB apart within the
+file, so that storage which destroys a larger unit than it was asked to
+write can't take both. That only helps if the filesystem also keeps them
+apart on the device. To see where a filesystem put them, record a case
+without checking any image:
+
+```sh
+tools/powercut/run one head ext4 overlap-compact '"layout_only":1'
+```
+
+The run prints the device offset of every block that starts with a header
+and writes them to `logs/layout-<variant>-<filesystem>-<case>.json`. Expect
+two offsets for each file, 1,048,576 bytes apart.
+
 ## When the source changes
 
 `mutate.py` replaces exact pieces of source text and stops if one is missing.

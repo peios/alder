@@ -655,6 +655,20 @@ def steps(ev: list[Event]) -> list[dict[str, Any]]:
     return out
 
 
+def header_copies(img: Image) -> dict[str, list[int]]:
+    """Device offsets of every block that starts with the magic of a file header.
+
+    Alder keeps the two copies of each header 1 MiB apart within its file. This shows how far
+    apart the filesystem placed them on the device.
+    """
+    magics = {b"ALDERDAT": "data", b"ALDERLOG": "log"}
+    found: dict[str, list[int]] = {"data": [], "log": []}
+    for page, block in sorted(img.items()):
+        if (name := magics.get(block[:8])) is not None:
+            found[name].append(page * P)
+    return found
+
+
 def main() -> None:
     """Record one case, then recover crash images of it."""
     global SIZE, FS, TEAR
@@ -670,6 +684,16 @@ def main() -> None:
     opts = f"case={script} limit={limit} layout={layout} map={table} flush={flush}"
     label = f"{variant}-{fs}-{case}" + (f"-tear{TEAR}" if TEAR != 512 else "") + cfg.get("tag", "")
     ev, order = record(work, variant, fs, opts, base)
+    if cfg.get("layout_only"):
+        final = dict(base)
+        for e in ev:
+            if e[0] == "W":
+                put(final, e[1], e[2])
+        where = header_copies(final)
+        with open(f"{work}/logs/layout-{label}.json", "w") as f:
+            json.dump(where, f, indent=1)
+        print(f"{label}: header copies at device offsets {json.dumps(where)}", flush=True)
+        return
     if cfg.get("probe"):
         with open(f"{work}/logs/probe-{label}.json", "w") as f:
             json.dump(steps(ev), f, indent=1)
