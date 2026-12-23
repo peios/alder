@@ -215,6 +215,9 @@ enum Op<'a> {
     Remove(u8),
     /// Durably write one row larger than an extended copy area.
     Wide(u8),
+    /// Durably write 48 rows of about a quarter page, over the rows of the fill three before.
+    /// They fill a dozen leaves that requests leave alone.
+    Fill(u8),
     Sync,
     Checkpoint,
     /// Publish these requests together, staging after each.
@@ -363,6 +366,16 @@ impl Run {
                 tx.put(&tx.store("rows")?, [b'w', n], &value)?;
                 let model = &mut state.get_mut("rows").unwrap().rows;
                 model.insert(vec![b'w', n], value);
+                tx.commit_with(Durable).map(Some)
+            }),
+            Op::Fill(n) => self.db.write().and_then(|mut tx| {
+                let rows = tx.store("rows")?;
+                let model = &mut state.get_mut("rows").unwrap().rows;
+                for i in 0..48 {
+                    let key = [b'f', n % 3, i];
+                    tx.put(&rows, key, [n; 900])?;
+                    model.insert(key.to_vec(), vec![n; 900]);
+                }
                 tx.commit_with(Durable).map(Some)
             }),
             Op::Maintain(requests) => self.maintain(&mut state, requests, true),
@@ -675,6 +688,161 @@ fn interruptions(layout: LogLayout, exact: bool) {
         "{layout:?}: {first} interruptions, {again} during recovery, {later} in a second history"
     );
     assert!(first > 300 && again > 1000 && later > 300);
+}
+
+/// Whether a checkpoint is in flight. Asking makes no device call.
+fn in_flight(db: &Database) -> bool {
+    let writer = db.inner.lock_writer().unwrap();
+    writer.as_ref().unwrap().in_flight()
+}
+
+/// A dirty budget that two wide rows half fill, which is when a checkpoint that commits overlap
+/// takes its cut.
+fn overlapping(layout: LogLayout) -> Options {
+    Options {
+        dirty_bytes: 256 << 10,
+        ..sized(layout)
+    }
+}
+
+#[test]
+fn interruptions_of_overlapped_checkpoints_keep_every_store_and_exported_position_together() {
+    overlapped_interruptions(Compact);
+}
+
+#[test]
+fn extended_log_interruptions_of_overlapped_checkpoints_keep_everything_together() {
+    overlapped_interruptions(Extended);
+}
+
+/// The fault device takes calls from one thread, so the writer takes one step of the checkpoint
+/// in flight at the start of each commit. Every interruption therefore falls at a known place:
+/// inside a cut, inside a step, between two steps with commits in the log after the cut, or
+/// inside a call that has to land the checkpoint first.
+fn overlapped_interruptions(layout: LogLayout) {
+    let medium = if layout == Extended { 21 } else { 5 };
+    let mut run = Run::new(&overlapping(layout));
+    run.db.overlapped_checkpoints(true).unwrap();
+    // How each checkpoint in flight ended: over later commits, inside one call that needed it
+    // finished, or inside a commit that the dirty budget could not hold beside it.
+    let (mut cuts, mut lazy, mut landed, mut pressed) = (0, 0, 0, 0);
+    let mut turns = 0;
+    for op in [
+        Op::Fill(1),
+        Op::Fill(2),
+        Op::Commit(1, Durable),
+        Op::Commit(3, Process),
+        Op::Commit(4, Volatile),
+        Op::Sync,
+        Op::Commit(8, Process),
+        Op::Commit(medium, Durable),
+        Op::Commit(6, Process),
+        Op::Commit(7, Process),
+        Op::Fill(3),
+        Op::Fill(4),
+        Op::Commit(11, Process),
+        Op::Commit(13, Volatile),
+        Op::Checkpoint,
+        Op::Fill(5),
+        Op::Fill(6),
+        Op::Commit(14, Process),
+        Op::Abandon(&[9, 12]),
+        Op::Fill(7),
+        Op::Fill(8),
+        Op::Commit(16, Process),
+        Op::Wide(1),
+        Op::Maintain(&[10, 12, 15]),
+        Op::Fill(9),
+        Op::Fill(10),
+        Op::Commit(17, Durable),
+        Op::Repack(18),
+        Op::Fill(11),
+        Op::Fill(12),
+        Op::Commit(19, Process),
+        Op::Fill(13),
+        Op::Fill(14),
+        Op::Commit(20, Durable),
+        Op::Commit(22, Process),
+    ] {
+        let before = (in_flight(&run.db), run.db.stats().checkpoint_sequence);
+        run.apply(op).unwrap();
+        let after = (in_flight(&run.db), run.db.stats().checkpoint_sequence);
+        let whole = matches!(
+            op,
+            Op::Checkpoint | Op::Abandon(_) | Op::Maintain(_) | Op::Repack(_)
+        );
+        assert!(
+            !whole || (before.0 && !after.0),
+            "{op:?} found nothing to land"
+        );
+        // The cut takes the first step, and each commit after it one more.
+        turns += usize::from(before.0 && !matches!(op, Op::Sync));
+        match (before.0, after.0) {
+            (false, true) => cuts += 1,
+            (true, false) if whole => landed += 1,
+            (true, false) if turns >= 5 => lazy += 1,
+            (true, false) => pressed += 1,
+            (true, true) if before.1 != after.1 => {
+                pressed += 1;
+                cuts += 1;
+            }
+            _ => {}
+        }
+        if !after.0 || before.1 != after.1 {
+            turns = 0;
+        }
+    }
+    assert!(in_flight(&run.db), "closing found nothing to land");
+    assert_eq!(run.copies > 0, layout == Extended);
+    // Closing lands the last checkpoint. Its calls promise nothing new.
+    run.db = Database::memory().unwrap();
+    assert!(
+        cuts >= 6 && lazy >= 1 && landed == 4 && pressed >= 1,
+        "{cuts} {lazy} {landed} {pressed}"
+    );
+
+    let plan = Plan {
+        samples: 4,
+        ..Plan::default()
+    };
+    let light = Plan {
+        samples: 0,
+        torn: false,
+        ..plan
+    };
+    let nested = Plan { samples: 6, ..plan };
+    let (mut index, mut again, mut later) = (0, 0, 0);
+    let first = run.sweep(plan, |point, mut next| {
+        index += 1;
+        // The history is some five times as long as the one without overlap, so one recovery
+        // in seven is itself interrupted.
+        if index % 7 == 0 && !matches!(point.interruption, Interruption::Power(_)) {
+            again += next.sweep(nested, |_, _| ());
+        }
+        // The recovered store takes cuts of its own, the first one from whichever anchor the
+        // interrupted checkpoint left newest.
+        if index % 61 == 0 {
+            next.db.overlapped_checkpoints(true).unwrap();
+            for op in [
+                Op::Fill(100),
+                Op::Fill(101),
+                Op::Commit(100, Process),
+                Op::Commit(102, Process),
+                Op::Commit(103, Durable),
+            ] {
+                next.apply(op).unwrap();
+            }
+            assert!(in_flight(&next.db), "{point:?}");
+            next.db.verify().unwrap();
+            next.settle();
+            later += next.sweep(light, |_, _| ());
+        }
+    });
+    eprintln!(
+        "{layout:?} overlapped: {cuts} cuts, {lazy} finished over commits, {first} \
+         interruptions, {again} during recovery, {later} in a second history"
+    );
+    assert!(first > 1800 && again > 3000 && later > 3000);
 }
 
 /// Names the case being checked if the check panics.

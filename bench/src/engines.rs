@@ -81,6 +81,9 @@ impl Backend {
                 if cfg.exact {
                     db.exact_checkpoints(true).unwrap();
                 }
+                if cfg.overlap {
+                    db.overlapped_checkpoints(true).unwrap();
+                }
                 if !create {
                     let mut budget = db.memory_budget();
                     budget.cache_bytes = cfg.cache;

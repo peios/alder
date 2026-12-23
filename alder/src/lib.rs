@@ -22,6 +22,8 @@ mod lease;
 mod maintenance;
 mod merge;
 mod options;
+#[cfg(test)]
+mod overlapped;
 mod page;
 mod pager;
 mod pending;

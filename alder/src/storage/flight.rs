@@ -16,17 +16,15 @@
 //! A commit that must grow the data file does so between two steps, holding
 //! the job. A storage error then reaches whichever of the two asked for a
 //! barrier first, so either one failing stops both.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "nothing cuts until the engine does")
-)]
 use super::arena::{self, Arena};
 use super::meta::{self, Anchor, Record};
 use crate::device::{Device, FileId};
 use crate::pager::Pager;
 use crate::tree::{Frozen, Tree};
 use crate::{Error, Result};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::thread;
 
 /// What the job does next. A commit may fall between any two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,15 +135,44 @@ impl Job {
     }
 }
 
-/// Take the job for one step, or for a barrier of the writer's own.
-pub(super) fn hold(job: &Mutex<Job>) -> Result<MutexGuard<'_, Job>> {
-    // A step that panicked may have left an anchor half written.
-    job.lock().map_err(|_| Error::Stopped)
+/// The job, and how many holders of the writer position wait for it.
+pub(super) struct Shared {
+    job: Mutex<Job>,
+    waiting: AtomicUsize,
+}
+
+impl Shared {
+    pub(super) fn new(job: Job) -> Self {
+        Self {
+            job: Mutex::new(job),
+            waiting: AtomicUsize::new(0),
+        }
+    }
+
+    /// Take the job for one step, or for a barrier of the writer's own.
+    /// The thread that runs the job lets a waiting writer in before its
+    /// next step, so the wait is for the step in progress and no longer.
+    pub(super) fn hold(&self) -> Result<MutexGuard<'_, Job>> {
+        self.waiting.fetch_add(1, Relaxed);
+        let job = self.job.lock();
+        self.waiting.fetch_sub(1, Relaxed);
+        // A step that panicked may have left an anchor half written.
+        job.map_err(|_| Error::Stopped)
+    }
+
+    /// Take the job only if nobody has it. A poisoned job is an error.
+    pub(super) fn peek(&self) -> Result<Option<MutexGuard<'_, Job>>> {
+        match self.job.try_lock() {
+            Ok(job) => Ok(Some(job)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Poisoned(_)) => Err(Error::Stopped),
+        }
+    }
 }
 
 /// Runs a job to its end on a thread without the writer position.
 pub(crate) struct Runner {
-    pub(super) job: Arc<Mutex<Job>>,
+    pub(super) job: Arc<Shared>,
     pub(super) device: Arc<dyn Device>,
 }
 
@@ -153,7 +180,12 @@ impl Runner {
     /// The writer finds an error when it next looks at the job.
     pub(crate) fn run(&self, pager: &Pager) {
         loop {
-            let Ok(mut job) = hold(&self.job) else {
+            // The lock alone would let this thread take every step in a
+            // row while a commit waits to grow the data file.
+            while self.job.waiting.load(Relaxed) != 0 {
+                thread::yield_now();
+            }
+            let Ok(mut job) = self.job.job.lock() else {
                 return;
             };
             match job.advance(self.device.as_ref(), pager) {
@@ -170,7 +202,7 @@ impl Runner {
 
 /// The writer's side of a checkpoint in flight.
 pub(super) struct Flight {
-    pub(super) job: Arc<Mutex<Job>>,
+    pub(super) job: Arc<Shared>,
     /// How many slots were retired before the cut. Counted from the old
     /// anchor they are still retirements.
     pub(super) before: usize,

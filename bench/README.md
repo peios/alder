@@ -111,6 +111,10 @@ and the counts that exceed the thresholds.
   in memory, without packing sparse leaves or writing pages early. It is a
   temporary switch for comparing the two while the checkpoint is reworked.
   Other engines reject the setting.
+- `overlap=true` makes Alder start a checkpoint when half the dirty budget
+  is in use and write it on a thread of its own while commits continue. It
+  implies `exact=true`, ignores `pause`, and is as temporary. Other engines
+  reject the setting.
 - `durable=false` weakens acknowledgement across all persistent engines.
   Keep these runs separate. Weak failure guarantees differ by engine.
 

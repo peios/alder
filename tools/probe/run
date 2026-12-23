@@ -52,6 +52,10 @@ def main() -> int:
                         help="a directory made by tools/probe/build; repeat to compare builds")
     parser.add_argument("--case", action="append", default=[], metavar="NAME=OPTIONS",
                         help="benchmark options for one workload; repeat for more")
+    parser.add_argument("--with", dest="extra", action="append", default=[],
+                        metavar="NAME=OPTIONS",
+                        help="more benchmark options for every run of one build, so that one "
+                             "directory can stand for two builds that differ in a setting")
     parser.add_argument("--engine", default="alder", help="benchmark engine; default alder")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seed", type=int, default=41001, help="workload seed of round one")
@@ -63,6 +67,9 @@ def main() -> int:
     builds, cases = pairs(args.build, "build"), pairs(args.case, "case")
     if not builds or not cases:
         raise SystemExit("give at least one --build and one --case")
+    extra = pairs(args.extra, "with")
+    if set(extra) - set(builds):
+        raise SystemExit(f"--with names no build: {', '.join(sorted(set(extra) - set(builds)))}")
     binaries = {name: (ROOT / path).resolve() / "alder-bench" for name, path in builds.items()}
     for binary in binaries.values():
         if not binary.is_file():
@@ -78,7 +85,8 @@ def main() -> int:
         order.shuffle(combos)
         for case, build in combos:
             name = f"{case}-{build}-{round_}"
-            command = [str(binaries[build]), args.engine, *cases[case].split(),
+            options = [*cases[case].split(), *extra.get(build, "").split()]
+            command = [str(binaries[build]), args.engine, *options,
                        f"seed={args.seed + round_}"]
             if args.memory_max:
                 command = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
@@ -107,7 +115,7 @@ def main() -> int:
                 "io_some_pct": round((io_after[0] - io_before[0]) / wall / 1e4, 2),
                 "io_full_pct": round((io_after[1] - io_before[1]) / wall / 1e4, 2),
                 "cpu_some_pct": round((cpu_after[0] - cpu_before[0]) / wall / 1e4, 2),
-                "command": " ".join(command[-(len(cases[case].split()) + 3):]),
+                "command": " ".join(command[-(len(options) + 3):]),
                 **rows[0],
             }
             if table is None:

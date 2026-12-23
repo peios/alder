@@ -20,6 +20,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = "alder/src/engine.rs"
 STORAGE = "alder/src/storage.rs"
+FLIGHT = "alder/src/storage/flight.rs"
 ARENA = "alder/src/storage/arena.rs"
 LOG = "alder/src/storage/log.rs"
 COMMIT = "alder/src/commit.rs"
@@ -224,12 +225,14 @@ EDITS: list[tuple[str, str, str]] = [
      "        let next = storage\n"
      "            .checkpoint(&self.pager)\n"
      "            .inspect_err(|_| self.stop())?;\n"
+     "        self.reap(storage);\n"
      "        self.publish_checkpoint(storage, next);\n",
      "        let probe_cause = crate::probe::claim();\n"
      f"        let probe_began = {NOW};\n"
      "        let next = storage\n"
      "            .checkpoint(&self.pager)\n"
      "            .inspect_err(|_| self.stop())?;\n"
+     "        self.reap(storage);\n"
      f"        let probe_sealed = {NOW};\n"
      "        self.publish_checkpoint(storage, next);\n"
      "        crate::probe::record(format_args!(\n"
@@ -246,8 +249,8 @@ EDITS: list[tuple[str, str, str]] = [
      "    fn publish_checkpoint(&self, storage: &Storage, next: Tree) {\n"
      f"        let probe_began = {NOW};\n"),
     (ENGINE,
-     "            .push((old, history));\n        self.pager.drain(prior);\n",
-     "            .push((old, history));\n"
+     "            .push((old, history, None));\n        self.pager.drain(prior);\n",
+     "            .push((old, history, None));\n"
      f"        let probe_dropped = {NOW};\n"
      "        self.pager.drain(prior);\n"
      "        crate::probe::record(format_args!(\n"
@@ -256,6 +259,98 @@ EDITS: list[tuple[str, str, str]] = [
      "            probe_dropped - probe_switched,\n"
      f"            {NOW} - probe_dropped\n"
      "        ));\n"),
+    # A checkpoint that commits overlap holds the writer at its cut and at its finish. The
+    # cut confirms the log and waits for readers. The steps between run on another thread.
+    (ENGINE,
+     "        if !storage.cut_due() || !storage.cut(&self.pager)? {\n"
+     "            return Ok(());\n"
+     "        }\n",
+     f"        let probe_began = {NOW};\n"
+     "        if !storage.cut_due() || !storage.cut(&self.pager)? {\n"
+     "            return Ok(());\n"
+     "        }\n"),
+    (ENGINE,
+     "        drop(view);\n        self.pager.drain(prior);\n        if storage.concurrent()\n",
+     "        drop(view);\n"
+     f"        let probe_cut = {NOW};\n"
+     "        self.pager.drain(prior);\n"
+     f"        let probe_drained = {NOW};\n"
+     "        if storage.concurrent()\n"),
+    (ENGINE,
+     "            *self.runner.lock().unwrap() = thread.ok();\n        }\n        Ok(())\n",
+     "            *self.runner.lock().unwrap() = thread.ok();\n"
+     "        }\n"
+     "        crate::probe::record(format_args!(\n"
+     "            \"cut,{probe_began},{},{},{}\",\n"
+     "            probe_cut - probe_began,\n"
+     "            probe_drained - probe_cut,\n"
+     f"            {NOW} - probe_began\n"
+     "        ));\n"
+     "        Ok(())\n"),
+    (STORAGE,
+     "        self.log.flush(d)?;\n"
+     "        // A second anchor left to a later barrier gets it here. From now\n",
+     f"        let probe_began = {NOW};\n"
+     "        self.log.flush(d)?;\n"
+     "        crate::probe::record(format_args!(\n"
+     "            \"cutlog,{probe_began},{}\",\n"
+     f"            {NOW} - probe_began\n"
+     "        ));\n"
+     "        // A second anchor left to a later barrier gets it here. From now\n"),
+    (ENGINE,
+     "            if let Some(done) = storage.finish()? {\n"
+     "                self.settled(storage, done);\n"
+     "            }\n",
+     f"            let probe_began = {NOW};\n"
+     "            if let Some(done) = storage.finish()? {\n"
+     "                self.settled(storage, done);\n"
+     "                crate::probe::record(format_args!(\n"
+     "                    \"finish,{probe_began},{}\",\n"
+     f"                    {NOW} - probe_began\n"
+     "                ));\n"
+     "            }\n"),
+    # A caller that cannot go on beside the checkpoint in flight waits for the rest of it.
+    (ENGINE,
+     "        let done = storage.land(&self.pager).inspect_err(|_| self.stop())?;\n"
+     "        if let Some(done) = done {\n"
+     "            self.settled(storage, done);\n"
+     "        }\n",
+     f"        let probe_began = {NOW};\n"
+     "        let done = storage.land(&self.pager).inspect_err(|_| self.stop())?;\n"
+     "        if let Some(done) = done {\n"
+     "            self.settled(storage, done);\n"
+     "            crate::probe::record(format_args!(\n"
+     "                \"land,{probe_began},{}\",\n"
+     f"                {NOW} - probe_began\n"
+     "            ));\n"
+     "        }\n"),
+    # A commit that grows the data file waits for the step in progress.
+    (STORAGE,
+     "        let mut job = flight.job.hold()?;\n"
+     "        if job.failed {\n"
+     "            return Err(job.error.take().unwrap_or(Error::Stopped));\n"
+     "        }\n"
+     "        self.log\n",
+     f"        let probe_began = {NOW};\n"
+     "        let mut job = flight.job.hold()?;\n"
+     "        crate::probe::record(format_args!(\n"
+     "            \"grow,{probe_began},{}\",\n"
+     f"            {NOW} - probe_began\n"
+     "        ));\n"
+     "        if job.failed {\n"
+     "            return Err(job.error.take().unwrap_or(Error::Stopped));\n"
+     "        }\n"
+     "        self.log\n"),
+    (FLIGHT,
+     "            match job.advance(self.device.as_ref(), pager) {\n",
+     f"            let probe_began = {NOW};\n"
+     "            let probe_step = job.step as u8;\n"
+     "            let probe_result = job.advance(self.device.as_ref(), pager);\n"
+     "            crate::probe::record(format_args!(\n"
+     "                \"step,{probe_began},{},{probe_step}\",\n"
+     f"                {NOW} - probe_began\n"
+     "            ));\n"
+     "            match probe_result {\n"),
     # What a commit pays when its group meets a full budget, and each bank rotation.
     (COMMIT,
      "        let mut result = self.publish(jobs, disk, buffers, waiting, try_batch);\n",

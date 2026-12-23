@@ -36,6 +36,22 @@ PHASES = (
     ("drain", "Wait for readers of the old bank"),
     ("other", "Everything else"),
 )
+# A checkpoint taken with `overlap=true`. The first six hold the writer or make a commit
+# wait. The steps run on the checkpoint's own thread.
+OVERLAP = (
+    ("cut", "Overlapped checkpoint: writer hold at the cut"),
+    ("cutlog", "of which confirming the log"),
+    ("cut_readers", "of which waiting for readers of the old bank"),
+    ("finish", "Overlapped checkpoint: writer hold at the finish"),
+    ("land", "Wait for the rest of an overlapped checkpoint"),
+    ("grow", "Wait of a growing commit for a step in progress"),
+    ("step0", "Off the writer: build, hash and write pages"),
+    ("step1", "Off the writer: data barrier"),
+    ("step2", "Off the writer: first anchor"),
+    ("step3", "Off the writer: its barrier"),
+    ("step4", "Off the writer: second anchor"),
+    ("step5", "Off the writer: its barrier"),
+)
 
 
 @dataclass
@@ -50,15 +66,23 @@ class Run:
     rotations: list[int] = field(default_factory=list)
     cuts: list[int] = field(default_factory=list)
     settles: list[int] = field(default_factory=list)
+    # Checkpoints that commits overlap. Lengths by kind, and each time a writer waited.
+    overlap: dict[str, list[int]] = field(default_factory=dict)
+    waits: list[tuple[int, int]] = field(default_factory=list)
     appends: list[int] = field(default_factory=list)
     weak_appends: list[int] = field(default_factory=list)
     writes: list[tuple[int, int, int]] = field(default_factory=list)
     slow_reads: list[tuple[int, int, int]] = field(default_factory=list)
     reads: dict[str, dict[int, int]] = field(default_factory=lambda: {"e": {}, "s": {}})
 
+    def stalls(self) -> list[int]:
+        """Every time the writer position was held for a checkpoint, blocking or not."""
+        return [c["hold"] for c in self.checkpoints] + [length for _, length in self.waits]
+
     def crossing(self) -> list[bool]:
         """Whether each write was outstanding during any part of a checkpoint hold."""
-        holds = sorted((c["began"], c["began"] + c["hold"]) for c in self.checkpoints)
+        holds = sorted([(c["began"], c["began"] + c["hold"]) for c in self.checkpoints]
+                       + [(began, began + length) for began, length in self.waits])
         starts = [h[0] for h in holds]
         out = []
         for index, _wait, elapsed in self.writes:
@@ -109,6 +133,17 @@ def load(path: Path, name: str, rate: int) -> Run:
         elif kind == "settle":
             run.cuts.append(int(f[1]))
             run.settles.append(int(f[2]))
+        elif kind == "cut":
+            run.overlap.setdefault("cut", []).append(int(f[3]))
+            run.overlap.setdefault("cut_readers", []).append(int(f[2]))
+            run.waits.append((int(f[0]), int(f[3])))
+        elif kind in ("finish", "land", "grow"):
+            run.overlap.setdefault(kind, []).append(int(f[1]))
+            run.waits.append((int(f[0]), int(f[1])))
+        elif kind == "cutlog":
+            run.overlap.setdefault(kind, []).append(int(f[1]))
+        elif kind == "step":
+            run.overlap.setdefault("step" + f[2], []).append(int(f[1]))
         elif kind == "append":
             (run.appends if f[2] == "true" else run.weak_appends).append(int(f[1]))
     if not run.start or not run.end:
@@ -200,6 +235,10 @@ def describe(case: str, build: str, runs: list[Run], rows: list[dict]) -> None:
     if cuts:
         extra += [["Cut before an exact checkpoint", str(len(cuts)), *spread(cuts, 1e3, 1)],
                   ["Settling after it", str(len(settles)), *spread(settles, 1e3, 1)]]
+    for key, title in OVERLAP:
+        values = [ns for run in runs for ns in run.overlap.get(key, [])]
+        if values:
+            extra.append([title, str(len(values)), *spread(values, 1e3, 1)])
     rotations = [ns for run in runs for ns in run.rotations]
     appends = [ns for run in runs for ns in run.appends]
     weak = [ns for run in runs for ns in run.weak_appends]
@@ -245,6 +284,9 @@ METRICS = (
     ("mean hold, ms", lambda run: (statistics.fmean(c["hold"] for c in run.checkpoints)
                                    if run.checkpoints else None), 1e6),
     ("checkpoints", lambda run: len(run.checkpoints), 1),
+    ("overlapped checkpoints", lambda run: len(run.overlap.get("cut", [])) or None, 1),
+    ("longest writer wait, ms", lambda run: max(run.stalls(), default=None), 1e6),
+    ("all writer waits, ms", lambda run: sum(run.stalls()) or None, 1e6),
     ("write p50, ms", lambda run: rank([w[2] for w in run.writes], 0.5), 1e6),
     ("write p99, ms", lambda run: rank([w[2] for w in run.writes], 0.99, 100), 1e6),
     ("write p99.9, ms", lambda run: rank([w[2] for w in run.writes], 0.999, 1000), 1e6),
@@ -285,7 +327,14 @@ def compare(case: str, a: str, b: str, runs: dict, rows: dict) -> None:
             int(c["submitted_bytes"]) for c in cells) if "submitted_bytes" in cells[0] else None
     if all(written.values()):
         print(f"- Median bytes passed to `write` per run: {written[a] / 1e6:.1f} MB for {a}, "
-              f"{written[b] / 1e6:.1f} MB for {b}.\n")
+              f"{written[b] / 1e6:.1f} MB for {b}.")
+    # Under a fixed arrival rate this shows only whether a build kept up.
+    rates = {build: statistics.median(float(rows[case, build][r]["tx_s"]) for r in rounds)
+             for build in (a, b) if all("tx_s" in rows[case, build][r] for r in rounds)}
+    if len(rates) == 2:
+        print(f"- Median transactions per second in the timed window: {rates[a]:.0f} for "
+              f"{a}, {rates[b]:.0f} for {b}.")
+    print()
 
 
 def main() -> int:

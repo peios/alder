@@ -9,7 +9,7 @@
 //! A checkpoint switches both anchors before the log can start another chain.
 mod arena;
 mod flight;
-pub(crate) use flight::{Finished, Runner};
+pub(crate) use flight::{Finished, Runner, Spent};
 mod log;
 mod meta;
 #[cfg(test)]
@@ -23,7 +23,7 @@ pub(crate) use private::Private;
 mod tests;
 
 use self::arena::Arena;
-use self::flight::{Flight, Job, Spent};
+use self::flight::{Flight, Job, Shared};
 use self::log::Log;
 use self::meta::{Anchor, Record, Tip, Witness};
 use self::pace::Pace;
@@ -33,7 +33,7 @@ use crate::pager::Pager;
 use crate::tree::{Frozen, Plan, Prewrite, Tree};
 use crate::{Error, LogLayout, PageChecks, Result, SpaceReserve, redo};
 use std::panic::resume_unwind;
-use std::sync::{Arc, Mutex, TryLockError, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use std::{io, thread};
 
@@ -362,6 +362,13 @@ impl Storage {
         self.seq() != self.checkpoint_seq()
     }
 
+    /// A blocking checkpoint would free something: dirty memory and
+    /// retired slots where commits are pending, and the log wherever the
+    /// anchor sits inside a chain.
+    pub(crate) fn reclaimable(&self) -> bool {
+        self.pending() || self.log_used() != 0
+    }
+
     /// Reuse the existing log when a durable group would grow it. Require
     /// the dirty blocks to fit in both 1 MiB and a third of the used log.
     /// Limit the data file too, bounding retirements and map construction.
@@ -417,7 +424,6 @@ impl Storage {
 
     /// Whether commits may overlap a checkpoint. A checkpoint already in
     /// flight carries on either way.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the engine cuts next"))]
     pub(crate) fn set_overlap(&mut self, overlap: bool) {
         self.overlap = overlap;
         if overlap {
@@ -427,7 +433,6 @@ impl Storage {
 
     /// Half the dirty budget is in use and no checkpoint is in flight. The
     /// other half takes the commits that overlap the next one.
-    #[expect(dead_code, reason = "the engine cuts next")]
     pub(crate) fn cut_due(&self) -> bool {
         self.overlap
             && self.flight.is_none()
@@ -452,14 +457,21 @@ impl Storage {
 
     /// The pause target asks for a checkpoint before the next group. A
     /// private tree forbids one, and then the dirty budget still bounds it.
+    ///
+    /// An overlapped checkpoint leaves the log where it is, so the pause
+    /// target does not apply and the log grows instead. Eight dirty
+    /// budgets of log then ask for the one checkpoint that moves it back.
     pub(crate) fn due(&self) -> bool {
-        self.pending()
-            && !self.overlap
-            && self.private.strong_count() == 0
-            && self
-                .pace
-                .pages()
-                .is_some_and(|pages| self.current.dirty_count() >= pages)
+        if !self.pending() || self.private.strong_count() != 0 {
+            return false;
+        }
+        if self.overlap {
+            let bound = (self.limits.dirty as u64).saturating_mul(8);
+            return self.log_used() >= bound;
+        }
+        self.pace
+            .pages()
+            .is_some_and(|pages| self.current.dirty_count() >= pages)
     }
 
     /// Dirty bytes at which the next checkpoint is expected.
@@ -604,7 +616,7 @@ impl Storage {
         let Some(flight) = self.flight.as_ref().filter(|_| grows) else {
             return self.log.ensure(d, self.limits, slots, bytes);
         };
-        let mut job = flight::hold(&flight.job)?;
+        let mut job = flight.job.hold()?;
         if job.failed {
             return Err(job.error.take().unwrap_or(Error::Stopped));
         }
@@ -821,7 +833,6 @@ impl Storage {
     /// does so before it lets go of the writer position or makes another
     /// call here. The next checkpoint writes over the slots retired so far,
     /// and a blocking one can land this one and start at once.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the engine cuts next"))]
     pub(crate) fn cut(&mut self, pager: &Pager) -> Result<bool> {
         if self.stopped {
             return Err(Error::Stopped);
@@ -880,7 +891,7 @@ impl Storage {
         self.flight = Some(Flight {
             held: job.arena.bytes() + job.retired_bytes(),
             dirty: job.tree.dirty_count(),
-            job: Arc::new(Mutex::new(job)),
+            job: Arc::new(Shared::new(job)),
             before,
             base,
             peak: base,
@@ -894,13 +905,36 @@ impl Storage {
         Ok(())
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "the engine cuts next"))]
     pub(crate) fn in_flight(&self) -> bool {
         self.flight.is_some()
     }
 
+    /// Whether a thread may run the job while commits write the log. A
+    /// device that records one ordered trace takes calls from the writer
+    /// alone, and then the writer takes the steps.
+    pub(crate) fn concurrent(&self) -> bool {
+        self.device.concurrent()
+    }
+
+    /// Let the job take no further step. For an instance that has stopped
+    /// and must leave its files as they are. A step in progress completes.
+    pub(crate) fn abandon(&mut self) {
+        self.stopped = true;
+        if let Some(flight) = &self.flight
+            && let Ok(mut job) = flight.job.hold()
+        {
+            job.failed = true;
+        }
+    }
+
+    /// Whether the checkpoint in flight has taken its last step.
+    #[cfg(test)]
+    pub(crate) fn landed(&self) -> bool {
+        let job = self.flight.as_ref().map(|flight| flight.job.peek());
+        matches!(job, Some(Ok(Some(job))) if job.done())
+    }
+
     /// For a thread that runs the checkpoint in flight to its end.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the engine cuts next"))]
     pub(crate) fn runner(&self) -> Option<Runner> {
         self.flight.as_ref().map(|flight| Runner {
             job: flight.job.clone(),
@@ -917,7 +951,9 @@ impl Storage {
         let Some(flight) = &self.flight else {
             return Ok(false);
         };
-        flight::hold(&flight.job)
+        flight
+            .job
+            .hold()
             .and_then(|mut job| job.advance(self.device.as_ref(), pager))
             .inspect_err(|_| self.stopped = true)
     }
@@ -932,13 +968,9 @@ impl Storage {
         let Some(flight) = &self.flight else {
             return Ok(None);
         };
-        match flight.job.try_lock() {
-            Ok(job) if job.failed || job.done() => (),
-            Ok(_) | Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Poisoned(_)) => {
-                self.stopped = true;
-                return Err(Error::Stopped);
-            }
+        match flight.job.peek().inspect_err(|_| self.stopped = true)? {
+            Some(job) if job.failed || job.done() => (),
+            _ => return Ok(None),
         }
         self.complete()
             .inspect_err(|_| self.stopped = true)
@@ -948,7 +980,15 @@ impl Storage {
     /// Run whatever is left of the checkpoint in flight and finish it.
     pub(crate) fn land(&mut self, pager: &Pager) -> Result<Option<Finished>> {
         while self.advance(pager)? {}
-        self.finish()
+        if self.flight.is_none() {
+            return Ok(None);
+        }
+        // Wait for the job here. Its thread may hold it for a moment after
+        // the last step, and a look that gave up would leave the flight in
+        // place under a caller that believes it has landed.
+        self.complete()
+            .inspect_err(|_| self.stopped = true)
+            .map(Some)
     }
 
     /// Move the books from the old anchor to the new one. Both anchors are
@@ -957,7 +997,7 @@ impl Storage {
         let Some(flight) = self.flight.take() else {
             return Err(Error::Corrupt("no checkpoint in flight"));
         };
-        let mut job = flight::hold(&flight.job)?;
+        let mut job = flight.job.hold()?;
         if job.failed || !job.done() {
             return Err(job.error.take().unwrap_or(Error::Stopped));
         }

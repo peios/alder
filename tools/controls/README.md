@@ -11,7 +11,9 @@ retiring every block written for a replaced node.
 
 The controls named `flight-` cover a checkpoint that commits overlap. They
 remove one barrier from its job, reorder one of its steps, or drop one of
-the rules that tie it to the commits beside it.
+the rules that tie it to the commits beside it. Three act in the engine: a
+cut that doesn't wait for readers, a stopped database that goes on writing
+when it closes, and verification beside a checkpoint in flight.
 
 ## Run the controls
 

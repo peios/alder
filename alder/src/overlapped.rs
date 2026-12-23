@@ -1,0 +1,602 @@
+//! Checkpoints that commits overlap, through the public interface.
+//!
+//! The storage tests take the steps of such a checkpoint in chosen orders
+//! on one thread. Here a thread of the database takes them while callers
+//! commit and read. The device is the fault device behind a wrapper that
+//! accepts calls from two threads and can make a barrier on the data file
+//! slow, so that a checkpoint is still in flight when the test wants it.
+//! Its trace then has no fixed order, but an image of it is what storage
+//! would hold at that moment, with a step of the checkpoint half done.
+//!
+//! Expected contents come from [`edits`], never from the database.
+use crate::device::{Device, FileId};
+use crate::fault::{Call, Fault, FaultDevice, Image, Survivors};
+use crate::{Database, Error, MaintenanceOptions, MemoryBudget, Options, Result, Scan, Store};
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread;
+use std::time::Duration;
+
+type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// The fault device for two threads. A barrier on the data file takes
+/// `pause`, and only checkpoints and growth ask for one.
+struct Threaded {
+    inner: FaultDevice,
+    pause: Duration,
+    gate: Gate,
+}
+
+/// Holds one read of the data file inside the device until released.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<Hold>,
+    changed: Condvar,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Hold {
+    #[default]
+    Open,
+    /// The next read of the data file waits.
+    Armed,
+    /// A read is waiting.
+    Held,
+}
+
+impl Gate {
+    fn set(&self, hold: Hold) {
+        *self.state.lock().unwrap() = hold;
+        self.changed.notify_all();
+    }
+
+    fn wait_until(&self, hold: Hold) {
+        let state = self.state.lock().unwrap();
+        drop(self.changed.wait_while(state, |s| *s != hold).unwrap());
+    }
+
+    fn pass(&self) {
+        let mut state = self.state.lock().unwrap();
+        if *state == Hold::Armed {
+            *state = Hold::Held;
+            self.changed.notify_all();
+            drop(
+                self.changed
+                    .wait_while(state, |s| *s == Hold::Held)
+                    .unwrap(),
+            );
+        }
+    }
+}
+
+impl Device for Threaded {
+    fn len(&self, file: FileId) -> io::Result<u64> {
+        self.inner.len(file)
+    }
+    fn read(&self, file: FileId, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if file == FileId::Data {
+            self.gate.pass();
+        }
+        self.inner.read(file, offset, buf)
+    }
+    fn write(&self, file: FileId, offset: u64, buf: &[u8]) -> io::Result<()> {
+        self.inner.write(file, offset, buf)
+    }
+    fn grow(&self, file: FileId, minimum: u64) -> io::Result<()> {
+        self.inner.grow(file, minimum)
+    }
+    fn recover_length(&self, file: FileId, through: u64) -> io::Result<()> {
+        self.inner.recover_length(file, through)
+    }
+    fn sync(&self, file: FileId) -> io::Result<()> {
+        self.wait(file);
+        self.inner.sync(file)
+    }
+    fn sync_contents(&self, file: FileId) -> io::Result<()> {
+        self.wait(file);
+        self.inner.sync_contents(file)
+    }
+    fn start_writeback(&self, offset: u64, bytes: usize) -> io::Result<()> {
+        self.inner.start_writeback(offset, bytes)
+    }
+    fn concurrent(&self) -> bool {
+        true
+    }
+}
+
+impl Threaded {
+    fn wait(&self, file: FileId) {
+        if file == FileId::Data && !self.pause.is_zero() {
+            thread::sleep(self.pause);
+        }
+    }
+}
+
+struct Run {
+    device: FaultDevice,
+    db: Database,
+    store: Store,
+    options: Options,
+    /// The sequence of the commit that created the store.
+    base: u64,
+    done: u64,
+    flights: usize,
+    flying: bool,
+    /// Alive for as long as the database or its thread holds the device.
+    held: Weak<Threaded>,
+}
+
+fn options(dirty: usize) -> Options {
+    Options {
+        cache_bytes: 0,
+        dirty_bytes: dirty,
+        ..Options::default()
+    }
+}
+
+/// What commit `n` writes: a few rows among 600 keys, with values on both
+/// sides of the inline limit, and a removal.
+fn edits(n: u64) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let mut seed = n.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    let mut out = Vec::new();
+    for i in 0..6 {
+        let key = ((next() % 600) as u32).to_be_bytes().to_vec();
+        let value = match i {
+            0 => None,
+            1 => Some(vec![n as u8; 2500 + next() % 4000]),
+            _ => Some(vec![n as u8; 100 + next() % 700]),
+        };
+        out.push((key, value));
+    }
+    out
+}
+
+fn model(through: u64) -> Rows {
+    let mut rows = Rows::new();
+    for n in 1..=through {
+        for (key, value) in edits(n) {
+            match value {
+                Some(value) => rows.insert(key, value),
+                None => rows.remove(&key),
+            };
+        }
+    }
+    rows
+}
+
+fn contents(db: &Database, store: &Store) -> Result<(u64, Rows)> {
+    let view = db.read()?;
+    let rows = view.scan(store, Scan::all())?.into_iter().collect();
+    Ok((view.sequence(), rows))
+}
+
+impl Run {
+    fn new(dirty: usize, pause: Duration) -> Self {
+        Self::with(options(dirty), pause)
+    }
+
+    fn with(options: Options, pause: Duration) -> Self {
+        let device = FaultDevice::new(Image::empty());
+        let threaded = Arc::new(Threaded {
+            inner: device.clone(),
+            pause,
+            gate: Gate::default(),
+        });
+        let held = Arc::downgrade(&threaded);
+        let db = Database::from_device(options.clone(), Some((threaded, true))).unwrap();
+        let store = db.create_store("rows").unwrap();
+        db.overlapped_checkpoints(true).unwrap();
+        let base = db.stats().sequence;
+        Self {
+            device,
+            db,
+            store,
+            options,
+            base,
+            done: 0,
+            flights: 0,
+            flying: false,
+            held,
+        }
+    }
+
+    /// Whether a checkpoint is in flight. Asking takes the writer position
+    /// for a moment and changes nothing.
+    fn in_flight(&self) -> bool {
+        let writer = self.db.inner.lock_writer().unwrap();
+        writer.as_ref().unwrap().in_flight()
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        let mut tx = self.db.write()?;
+        for (key, value) in edits(self.done + 1) {
+            match value {
+                Some(value) => tx.put(&self.store, key, value)?,
+                None => tx.remove(&self.store, key)?,
+            };
+        }
+        let receipt = tx.commit()?;
+        self.done += 1;
+        assert_eq!(receipt.sequence(), self.base + self.done);
+        let flying = self.in_flight();
+        self.flights += usize::from(flying && !self.flying);
+        self.flying = flying;
+        Ok(())
+    }
+
+    /// Commit until a cut has just started a checkpoint.
+    fn until_in_flight(&mut self) {
+        let flights = self.flights;
+        while self.flights == flights {
+            self.commit().unwrap();
+        }
+    }
+
+    fn check(&self) {
+        let (sequence, rows) = contents(&self.db, &self.store).unwrap();
+        assert_eq!(sequence, self.base + self.done);
+        assert_eq!(rows, model(self.done));
+        assert!(!self.db.stats().stopped);
+    }
+
+    /// Reopen what storage would hold after a power loss at this moment,
+    /// on one thread, and check that it holds every commit so far.
+    fn recover(&self, survivors: Survivors) {
+        let image = self.device.image().after_power_loss(survivors);
+        let device = Arc::new(FaultDevice::new(image));
+        let db = Database::from_device(self.options.clone(), Some((device, false)))
+            .unwrap_or_else(|e| panic!("after commit {}, {survivors:?}: {e}", self.done));
+        db.verify().unwrap();
+        let (sequence, rows) = contents(&db, &db.store("rows").unwrap()).unwrap();
+        assert_eq!(sequence, self.base + self.done, "{survivors:?}");
+        assert_eq!(rows, model(self.done), "{survivors:?}");
+    }
+}
+
+#[test]
+fn a_thread_checkpoints_while_callers_commit_and_read() {
+    let mut run = Run::new(512 << 10, Duration::from_millis(2));
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(AtomicU64::new(0));
+    let readers: Vec<_> = (0..3)
+        .map(|_| {
+            let (db, store, base) = (run.db.clone(), run.store.clone(), run.base);
+            let (stop, seen) = (stop.clone(), seen.clone());
+            thread::spawn(move || {
+                // Every view is one whole commit, whichever tree it read
+                // and whatever the checkpoint thread had written by then.
+                while !stop.load(Relaxed) {
+                    let (sequence, rows) = contents(&db, &store).unwrap();
+                    assert_eq!(rows, model(sequence - base), "at {sequence}");
+                    seen.fetch_max(sequence, Relaxed);
+                }
+            })
+        })
+        .collect();
+    for n in 1..=700u64 {
+        run.commit().unwrap();
+        // Power fails with the checkpoint thread wherever it happens to be.
+        if n % 20 == 0 {
+            let seed = n / 20;
+            for survivors in [
+                Survivors::Nothing,
+                Survivors::Everything,
+                Survivors::Newest,
+                Survivors::Sectors(seed),
+                Survivors::Torn(seed),
+            ] {
+                run.recover(survivors);
+            }
+        }
+    }
+    stop.store(true, Relaxed);
+    readers.into_iter().for_each(|r| r.join().unwrap());
+    assert!(run.flights >= 8, "{} checkpoints overlapped", run.flights);
+    assert!(seen.load(Relaxed) > run.base + 100);
+    run.check();
+    run.db.verify().unwrap();
+    run.check();
+    run.recover(Survivors::Nothing);
+}
+
+/// Each checkpoint frees slots for the ones after it to write over, and
+/// the page cache is keyed by slot. A view opened before them must go on
+/// reading its own rows, and a new view the newest, whichever pages the
+/// cache holds and whichever tree a view reads.
+#[test]
+fn an_old_view_keeps_its_rows_while_later_checkpoints_reuse_slots() {
+    let cached = Options {
+        cache_bytes: 256 << 10,
+        ..options(256 << 10)
+    };
+    let mut run = Run::with(cached, Duration::from_millis(1));
+    for _ in 0..40 {
+        run.commit().unwrap();
+    }
+    let mut views = Vec::new();
+    for _ in 0..6 {
+        views.push((run.done, run.db.read().unwrap()));
+        // Half the views open with a checkpoint in flight.
+        run.until_in_flight();
+        views.push((run.done, run.db.read().unwrap()));
+        while run.in_flight() {
+            run.commit().unwrap();
+        }
+        for (done, view) in &views {
+            let rows: Rows = view
+                .scan(&run.store, Scan::all())
+                .unwrap()
+                .into_iter()
+                .collect();
+            assert_eq!(view.sequence(), run.base + done);
+            assert_eq!(rows, model(*done), "the view of commit {done}");
+        }
+        run.check();
+    }
+    drop(views);
+    run.db.verify().unwrap();
+    run.check();
+    run.recover(Survivors::Nothing);
+}
+
+/// A reader holds the tree it began with and reads that tree's pages from
+/// the device. Commits retire those pages, a checkpoint frees their slots
+/// and the checkpoint after it writes over them. So a cut waits for every
+/// read that began before it, and only then does its checkpoint start.
+#[test]
+fn a_cut_waits_for_a_reader_still_inside_a_page() {
+    let mut run = Run::new(256 << 10, Duration::ZERO);
+    for _ in 0..20 {
+        run.commit().unwrap();
+    }
+    run.db.checkpoint().unwrap();
+    let fill = run.db.create_store("fill").unwrap();
+    run.base += 1;
+    let wanted = (run.base + run.done, model(run.done));
+
+    let device = run.held.upgrade().unwrap();
+    device.gate.set(Hold::Armed);
+    let reader = {
+        let (db, store) = (run.db.clone(), run.store.clone());
+        thread::spawn(move || contents(&db, &store))
+    };
+    device.gate.wait_until(Hold::Held);
+    let entered = run.device.calls().len();
+
+    // Each commit alone is half the dirty budget, so the one after it cuts.
+    // Smaller commits would first end a bank of the page cache, which waits
+    // for readers as well, and the cut would never be the one waiting.
+    let progress = Arc::new(AtomicU64::new(0));
+    let writer = {
+        let (db, progress) = (run.db.clone(), progress.clone());
+        thread::spawn(move || {
+            for n in 0..12u32 {
+                let mut tx = db.write().unwrap();
+                tx.put(&fill, n.to_be_bytes(), vec![n as u8; 140_000])
+                    .unwrap();
+                tx.commit().unwrap();
+                progress.store(u64::from(n) + 1, Relaxed);
+            }
+        })
+    };
+    // The commit that cuts does not return while the reader is inside.
+    let mut seen = (0, 0);
+    while seen.1 < 30 {
+        thread::sleep(Duration::from_millis(10));
+        let now = progress.load(Relaxed);
+        seen = if now == seen.0 {
+            (now, seen.1 + 1)
+        } else {
+            (now, 0)
+        };
+    }
+    assert!((1..12).contains(&seen.0), "{} commits returned", seen.0);
+    let during = &run.device.calls()[entered..];
+    let wrote = during.iter().filter(|c| **c == (Call::Write, FileId::Data));
+    assert_eq!(
+        wrote.count(),
+        0,
+        "a checkpoint wrote pages beside the reader"
+    );
+
+    device.gate.set(Hold::Open);
+    let (sequence, rows) = reader.join().unwrap().unwrap();
+    assert_eq!((sequence, rows), wanted);
+    writer.join().unwrap();
+    run.base += 12;
+    run.check();
+    run.db.verify().unwrap();
+    run.recover(Survivors::Nothing);
+}
+
+#[test]
+fn closing_waits_for_the_checkpoint_thread() {
+    for stopped in [false, true] {
+        let mut run = Run::new(256 << 10, Duration::from_millis(40));
+        // A commit that grew the data file has waited for a step, and by
+        // then the checkpoint may be over. Take one that is still going.
+        loop {
+            run.until_in_flight();
+            let writer = run.db.inner.lock_writer().unwrap();
+            if !writer.as_ref().unwrap().landed() {
+                break;
+            }
+        }
+        let Run {
+            device,
+            db,
+            store,
+            options,
+            base,
+            done,
+            held,
+            ..
+        } = run;
+        if stopped {
+            db.inner.stop();
+        }
+        drop(store);
+        drop(db);
+        // The thread has ended and let go of the device, and nothing writes
+        // after the last handle is gone, so whoever opens the files next
+        // is alone with them.
+        assert!(held.upgrade().is_none(), "the device is still open");
+        let calls = device.calls().len();
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(device.calls().len(), calls, "a write followed the close");
+        // A close lands the checkpoint, which ends with the barrier of its
+        // second anchor. A stopped instance starts no further step.
+        let all = device.calls();
+        let last: Vec<_> = all.iter().rev().take(4).rev().copied().collect();
+        let landed = [Call::Write, Call::Sync, Call::Write, Call::Sync].map(|c| (c, FileId::Data));
+        assert_eq!(last == landed, !stopped, "{last:?}");
+        let image = device.image().after_power_loss(Survivors::Nothing);
+        let reopened = Arc::new(FaultDevice::new(image));
+        let db = Database::from_device(options, Some((reopened, false))).unwrap();
+        db.verify().unwrap();
+        let (sequence, rows) = contents(&db, &db.store("rows").unwrap()).unwrap();
+        assert_eq!(sequence, base + done);
+        assert_eq!(rows, model(done));
+    }
+}
+
+#[test]
+fn commits_that_fill_the_budget_wait_for_the_checkpoint_in_flight() {
+    // The checkpoint thread is slow and the budget small, so commits fill
+    // the half left to them long before a checkpoint ends. None is refused.
+    let mut run = Run::new(192 << 10, Duration::from_millis(15));
+    for _ in 0..260 {
+        run.commit().unwrap();
+        let stats = run.db.stats();
+        assert!(
+            stats.dirty_bytes <= 192 << 10,
+            "{} dirty bytes",
+            stats.dirty_bytes
+        );
+    }
+    assert!(run.flights >= 6, "{} checkpoints overlapped", run.flights);
+    run.check();
+    run.recover(Survivors::Nothing);
+}
+
+#[test]
+fn whatever_needs_a_finished_checkpoint_lands_the_one_in_flight() {
+    let mut run = Run::new(256 << 10, Duration::from_millis(10));
+    let small = MaintenanceOptions::default();
+    type Call<'a> = &'a dyn Fn(&Run) -> Result<()>;
+    let checks: [(&str, Call); 6] = [
+        ("verify", &|run| run.db.verify()),
+        ("checkpoint", &|run| run.db.checkpoint()),
+        ("trim", &|run| run.db.trim_files().map(drop)),
+        ("compact", &|run| run.db.compact_files().map(drop)),
+        ("maintenance", &|run| {
+            let mut tx = run.db.maintenance(small)?;
+            tx.put(&tx.store("rows")?, [0xff; 9], [1; 300])?;
+            tx.stage()?;
+            // Dropped unpublished: the rows stay as the model has them.
+            Ok(())
+        }),
+        ("a smaller budget", &|run| {
+            let budget = MemoryBudget {
+                dirty_bytes: 200 << 10,
+                ..run.db.stats().budget
+            };
+            run.db.set_memory_budget(budget)
+        }),
+    ];
+    for (name, call) in checks {
+        run.until_in_flight();
+        call(&run).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!run.in_flight(), "{name} left a checkpoint in flight");
+        run.flying = false;
+        run.check();
+        run.recover(Survivors::Nothing);
+    }
+    run.db.verify().unwrap();
+}
+
+#[test]
+fn the_log_returns_to_its_start_after_eight_dirty_budgets() {
+    let dirty = 512 << 10;
+    let mut run = Run::new(dirty, Duration::ZERO);
+    // A database of a few megabytes checkpoints sooner than grow its log,
+    // whatever the mode. Make this one larger than that.
+    let filler = run.db.create_store("filler").unwrap();
+    run.base += 1;
+    for n in 0..170u32 {
+        let mut tx = run.db.write().unwrap();
+        for i in 0..32u32 {
+            let key = (n * 32 + i).to_be_bytes();
+            tx.put(&filler, key, vec![7; 4000]).unwrap();
+        }
+        tx.commit().unwrap();
+        run.base += 1;
+    }
+    run.db.checkpoint().unwrap();
+    let (mut most, mut resets, mut last) = (0, 0, 0);
+    for _ in 0..2400 {
+        run.commit().unwrap();
+        let used = run.db.stats().log_used;
+        resets += usize::from(used < last);
+        most = most.max(used);
+        last = used;
+    }
+    // Overlapped checkpoints leave the log alone, so it passes the point
+    // where a blocking one would have emptied it. It never passes eight
+    // budgets by more than the group that found it there.
+    assert!(run.flights >= 20, "{} checkpoints overlapped", run.flights);
+    assert!(most > 4 * dirty as u64, "the log reached {most} bytes");
+    assert!(most < 9 * dirty as u64, "the log reached {most} bytes");
+    assert!(resets >= 2, "{resets} returns to the start");
+    assert!(
+        run.flights > 4 * resets,
+        "{} cuts for {resets}",
+        run.flights
+    );
+    run.check();
+    run.recover(Survivors::Nothing);
+}
+
+#[test]
+fn a_failed_checkpoint_thread_stops_the_database_at_the_next_commit() {
+    let mut run = Run::new(256 << 10, Duration::from_millis(40));
+    run.until_in_flight();
+    // The checkpoint thread is waiting to ask for its first barrier, and a
+    // commit that grows the data file meanwhile asks while holding the job.
+    // Whichever of the two hears of the failure, both stop.
+    run.device.inject(Fault::on(Call::Sync).file(FileId::Data));
+    let mut refused = None;
+    for _ in 0..400 {
+        if let Err(e) = run.commit() {
+            refused = Some(e);
+            break;
+        }
+    }
+    run.device.clear_faults();
+    // Commits went on until a writer looked at the job. Each of them is
+    // in the log, and the anchor behind them was never touched.
+    assert!(
+        matches!(refused, Some(Error::Io(_) | Error::Stopped)),
+        "{refused:?}"
+    );
+    assert!(run.flights >= 1);
+    assert!(run.db.stats().stopped);
+    assert!(matches!(run.db.write().err(), Some(Error::Stopped)));
+    let (done, base, options) = (run.done, run.base, run.options.clone());
+    let device = run.device.clone();
+    drop(run);
+    let image = device.image().after_power_loss(Survivors::Nothing);
+    let reopened = Arc::new(FaultDevice::new(image));
+    let db = Database::from_device(options, Some((reopened, false))).unwrap();
+    let (sequence, rows) = contents(&db, &db.store("rows").unwrap()).unwrap();
+    assert_eq!(sequence, base + done);
+    assert_eq!(rows, model(done));
+}

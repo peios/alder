@@ -26,6 +26,15 @@ the host's load average, and the share of each run in which a task stalled on
 I/O or CPU. `--memory-max` runs each benchmark in a systemd user scope with
 that memory limit and no swap.
 
+To compare two settings of one build, name its directory twice and give one
+name more options with `--with`:
+
+```sh
+tools/probe/run target/probe/runs/overlap \
+  --build blocking=target/probe/tree/bin --build overlap=target/probe/tree/bin \
+  --with overlap="overlap=true" --case d4="rows=65536 clients=8 dirty=4"
+```
+
 Set `ALDER_PROBE_FLUSH_US` when you call `run` to make a probed build wait
 that many microseconds before every barrier. This stands in for storage with
 a slow flush. It doesn't reproduce how such storage queues or combines
@@ -51,6 +60,12 @@ record of the process.
 | `pressure` | Start, the attempt discarded before the checkpoint, the checkpoint, the repeated attempt, requests in the group, reason |
 | `rotate` | Start and length of the wait for readers when a commit ends a bank |
 | `settle` | Start, the cut and the settling of a checkpoint taken with `exact=true` |
+| `cut` | Start, the cut itself, wait for readers of the old bank, whole writer hold, for the start of a checkpoint taken with `overlap=true` |
+| `cutlog` | Start and length of the log confirmation inside that cut |
+| `step` | Start, length and number of one step of such a checkpoint on its own thread: 0 pages, 1 data barrier, 2 first anchor, 3 its barrier, 4 second anchor, 5 its barrier |
+| `finish` | Start and length of the writer hold that ends such a checkpoint |
+| `land` | Start and length of a wait for the rest of such a checkpoint, by a commit that the dirty budget cannot hold beside it, or by a call that needs it finished |
+| `grow` | Start and length of the wait of a commit that grows the data file for the step in progress |
 | `append` | Start, length, and whether the group was durable, for the log write of one commit group |
 | `confirm` | Start, length and kind of each witness update |
 | `w`, `r` | Request index, how late it started, and latency from its planned arrival. Every write, and each read over 1 ms |

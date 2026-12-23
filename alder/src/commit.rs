@@ -635,6 +635,11 @@ impl Inner {
         }
         match self.lock_writer() {
             Ok(mut writer) => {
+                // A failure here stops the instance, and the group below
+                // then reports that to each caller.
+                if let Some(storage) = writer.as_mut() {
+                    let _ = self.tend(storage);
+                }
                 self.process(&mut jobs, &mut writer, &mut turn.1, &waiting, try_batch);
                 // Admission has reopened. Serve the finite set of callers
                 // paused by this turn before the next publisher takes over.
@@ -671,8 +676,20 @@ impl Inner {
         try_batch: bool,
     ) {
         let mut result = self.publish(jobs, disk, buffers, waiting, try_batch);
+        if matches!(result, Err(Error::Pressure(Pressure::Dirty { .. })))
+            && let Some(storage) = disk.as_mut().filter(|d| d.in_flight() && !d.stopped())
+        {
+            // The budget is paying for two trees: the one that takes
+            // commits and the frozen one being written. Wait for that
+            // checkpoint, which lets go of the frozen tree, and cut again
+            // if what was built meanwhile is itself half the budget.
+            result = self
+                .land(storage)
+                .and_then(|_| self.tend(storage))
+                .and_then(|_| self.publish(jobs, disk, buffers, waiting, try_batch));
+        }
         if matches!(result, Err(Error::Pressure(reason)) if reason.checkpoint_can_help())
-            && let Some(storage) = disk.as_mut().filter(|d| d.pending() && !d.stopped())
+            && let Some(storage) = disk.as_mut().filter(|d| d.reclaimable() && !d.stopped())
         {
             // An unsuccessful admission has installed nothing. A checkpoint
             // can free capacity. Rebuild the entire decision on its new root.
@@ -828,7 +845,7 @@ impl Inner {
             let newest = self.newest_other(jobs);
             let load = |v: &Published| {
                 v.required(newest, &group.changes, None)?
-                    .load(&tree, &(&self.pager).into())
+                    .load(&tree, &self.pager.as_ref().into())
             };
             let before = match load(&view) {
                 Err(Error::Pressure(_)) => {

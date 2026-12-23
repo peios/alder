@@ -269,8 +269,8 @@ CONTROLS = [
         "checkpoint-no-reader-wait",
         "a checkpoint returns while a reader is still inside a page of the replaced tree",
         ENGINE,
-        ("            .push((old, history));\n        self.pager.drain(prior);\n",
-         "            .push((old, history));\n        let _ = prior;\n"),
+        ("            .push((old, history, None));\n        self.pager.drain(prior);\n",
+         "            .push((old, history, None));\n        let _ = prior;\n"),
     ),
     control(
         "rotation-no-reader-wait",
@@ -509,6 +509,27 @@ CONTROLS = [
         PRIVATE,
         ("        if self.pending()\n            || self.log_used() != 0\n",
          "        if self.pending()\n"),
+    ),
+    # The same checkpoint through the public interface, with a thread taking its steps.
+    control(
+        "flight-cut-no-reader-wait",
+        "a cut returns while a reader is still inside a page that its checkpoint retires",
+        ENGINE,
+        ("        drop(view);\n        self.pager.drain(prior);\n        if storage.concurrent()",
+         "        drop(view);\n        let _ = prior;\n        if storage.concurrent()"),
+    ),
+    control(
+        "flight-stopped-close-writes-on",
+        "closing a stopped database goes on writing the checkpoint in flight",
+        ENGINE,
+        ("            if self.stopped.load(Acquire) {\n                storage.abandon();\n",
+         "            if storage.stopped() {\n                storage.abandon();\n"),
+    ),
+    control(
+        "flight-verify-beside-checkpoint",
+        "verification reads the headers while a checkpoint in flight rewrites them",
+        ENGINE,
+        ("        db.land(storage)?;\n        storage.verify()", "        storage.verify()"),
     ),
 ]
 

@@ -7,7 +7,7 @@ use crate::history::History;
 use crate::lease::{Gate, Lease, Registration, Registry};
 use crate::pager::Pager;
 use crate::pending::Pending;
-use crate::storage::Storage;
+use crate::storage::{Finished, Spent, Storage};
 use crate::store::Catalog;
 use crate::tree::Tree;
 use crate::write::{Ordinary, Transaction};
@@ -26,6 +26,7 @@ use std::sync::{
         Ordering::{Acquire, Release},
     },
 };
+use std::thread::{self, JoinHandle};
 
 /// An embedded database. Clones share the same coordinator, caches and file
 /// locks. The last database handle, transaction or cursor releases ownership.
@@ -40,11 +41,16 @@ pub(crate) struct Inner {
     pub(crate) instance: Id,
     pub(crate) persistent: bool,
     pub(crate) options: Options,
-    pub(crate) pager: Pager,
+    /// Shared with the thread that writes a checkpoint beside commits.
+    pub(crate) pager: Arc<Pager>,
     pub(crate) visible: RwLock<Published>,
     pub(crate) registry: Mutex<Registry>,
     pub(crate) registration: Registration,
     writer: Mutex<Option<Storage>>,
+    /// The thread writing the checkpoint in flight. Only the holder of the
+    /// writer position starts or joins one, and closing joins the last, so
+    /// that no write to either file outlives this value.
+    runner: Mutex<Option<JoinHandle<()>>>,
     /// Filled only by the holder of the writer position, and emptied by
     /// the same holder after it has released that position.
     replaced: Mutex<Vec<Replaced>>,
@@ -57,9 +63,10 @@ pub(crate) struct Inner {
     stopped: AtomicBool,
 }
 
-/// What a checkpoint replaced in memory. Freeing a large tree takes
-/// milliseconds, and no other caller needs it done.
-pub(crate) type Replaced = (Tree, Option<History>);
+/// What a checkpoint replaced in memory, and what one that commits
+/// overlapped left behind. Freeing a large tree takes milliseconds, and no
+/// other caller needs it done.
+pub(crate) type Replaced = (Tree, Option<History>, Option<Spent>);
 
 /// Exclusive use of the writer position. Releasing it frees whatever its
 /// checkpoints replaced, once the next writer can start.
@@ -91,16 +98,27 @@ impl DerefMut for Writer<'_> {
     }
 }
 
-/// Closing confirms a second header copy that the last checkpoint left to
-/// a later flush. A failure here loses nothing, because the first copy is
-/// durable. A stopped instance never touches its files again.
+/// Closing lands a checkpoint in flight and confirms a second header copy
+/// that the last checkpoint left to a later flush. A failure here loses
+/// nothing: the log holds every commit, and one anchor is durable. A
+/// stopped instance starts no further step. Either way the thread that
+/// writes checkpoints has ended before this returns, so that whoever
+/// opens the files next is alone with them.
 impl Drop for Inner {
     fn drop(&mut self) {
-        if !self.stopped.load(Acquire)
-            && let Ok(disk) = self.writer.get_mut()
+        if let Ok(disk) = self.writer.get_mut()
             && let Some(storage) = disk
         {
-            let _ = storage.settle();
+            if self.stopped.load(Acquire) {
+                storage.abandon();
+            } else {
+                let _ = storage.land(&self.pager);
+                let _ = storage.settle();
+            }
+        }
+        let runner = self.runner.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(thread) = runner.take() {
+            let _ = thread.join();
         }
     }
 }
@@ -226,11 +244,89 @@ impl Inner {
     /// Hold the writer position until the prior readers have drained. New
     /// readers may already use the new physical root during this wait.
     pub(crate) fn checkpoint(&self, storage: &mut Storage) -> Result<()> {
+        // This lands a checkpoint in flight before it starts its own.
         let next = storage
             .checkpoint(&self.pager)
             .inspect_err(|_| self.stop())?;
+        self.reap(storage);
         self.publish_checkpoint(storage, next);
         Ok(())
+    }
+
+    /// Look after the checkpoint that commits overlap, at the start of a
+    /// writer's turn: finish one whose last step is done, and cut the next
+    /// when half the dirty budget is in use. Neither waits for a write.
+    pub(crate) fn tend(&self, storage: &mut Storage) -> Result<()> {
+        self.tend_inner(storage).inspect_err(|_| self.stop())
+    }
+
+    fn tend_inner(&self, storage: &mut Storage) -> Result<()> {
+        if storage.in_flight() {
+            // Without a thread the writer takes the steps, one each turn.
+            if self.runner.lock().unwrap().is_none() {
+                storage.advance(&self.pager)?;
+            }
+            if let Some(done) = storage.finish()? {
+                self.settled(storage, done);
+            }
+        }
+        if !storage.cut_due() || !storage.cut(&self.pager)? {
+            return Ok(());
+        }
+        // The cut confirmed the log. It also decided which slots the
+        // checkpoint after this one may write over, so every read that
+        // began before it must end before another storage call.
+        let mut view = self.visible.write().unwrap();
+        view.refresh(storage);
+        let prior = view.rotate();
+        view.advance();
+        drop(view);
+        self.pager.drain(prior);
+        if storage.concurrent()
+            && let Some(job) = storage.runner()
+        {
+            let pager = self.pager.clone();
+            let thread = thread::Builder::new()
+                .name("alder-checkpoint".into())
+                .spawn(move || job.run(&pager));
+            // Where no thread can start, the writer takes the steps.
+            *self.runner.lock().unwrap() = thread.ok();
+        }
+        Ok(())
+    }
+
+    /// Wait for the checkpoint in flight and finish it.
+    pub(crate) fn land(&self, storage: &mut Storage) -> Result<()> {
+        let done = storage.land(&self.pager).inspect_err(|_| self.stop())?;
+        if let Some(done) = done {
+            self.settled(storage, done);
+        }
+        Ok(())
+    }
+
+    /// The live tree has taken addresses in place of the frozen nodes.
+    /// Readers switch to it so that the frozen tree can be freed. Both
+    /// trees read the same rows and the same slots, so nobody is drained.
+    fn settled(&self, storage: &Storage, done: Finished) {
+        self.reap(storage);
+        let mut view = self.visible.write().unwrap();
+        let old = std::mem::replace(&mut view.tree, done.tree);
+        view.refresh(storage);
+        drop(view);
+        self.replaced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((old, None, Some(done.spent)));
+    }
+
+    /// Join the thread of a checkpoint that is no longer in flight. Its
+    /// last step is done, so this does not wait for a write.
+    fn reap(&self, storage: &Storage) {
+        if !storage.in_flight()
+            && let Some(thread) = self.runner.lock().unwrap().take()
+        {
+            let _ = thread.join();
+        }
     }
 
     /// A checkpoint that someone asked for by name. It never leaves the
@@ -258,7 +354,7 @@ impl Inner {
         self.replaced
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((old, history));
+            .push((old, history, None));
         self.pager.drain(prior);
     }
 
@@ -400,11 +496,12 @@ impl Database {
                 persistent: disk.is_some(),
                 staging: Staging::new(options.staging_bytes),
                 options,
-                pager,
+                pager: Arc::new(pager),
                 visible: RwLock::new(state),
                 registration: registry.registration(),
                 registry: Mutex::new(registry),
                 writer: Mutex::new(disk),
+                runner: Mutex::default(),
                 replaced: Mutex::default(),
                 queue: Queue::default(),
                 groups: AtomicU64::new(0),
@@ -520,6 +617,22 @@ impl Database {
         Ok(())
     }
 
+    /// Unstable, and not part of the interface. Let commits overlap a
+    /// checkpoint: freeze the tree when half the dirty budget is in use
+    /// and write it on another thread while commits carry on. Such
+    /// checkpoints are exact, and the pause target does not apply to them.
+    /// The log returns to its start only at a checkpoint that blocks, so it
+    /// grows to several times the dirty budget. Turning this off lets a
+    /// checkpoint already in flight finish.
+    #[doc(hidden)]
+    pub fn overlapped_checkpoints(&self, on: bool) -> Result<()> {
+        let db = &self.inner;
+        let mut writer = db.lock_writer()?;
+        db.check()?;
+        writer.as_mut().ok_or(Error::MemoryOnly)?.set_overlap(on);
+        Ok(())
+    }
+
     /// Checkpoint, then return unused space at the ends of the data and
     /// log files to the filesystem. Returns the reduction in total file
     /// length in bytes. This keeps the database identity, positions and
@@ -587,12 +700,14 @@ impl Database {
     /// Application-level invariants such as secondary indexes are separate.
     pub fn verify(&self) -> Result<()> {
         let db = &self.inner;
-        let writer = db.lock_writer()?;
+        let mut writer = db.lock_writer()?;
         db.check()?;
         if db.registry.lock().unwrap().gate() != Gate::Open {
             return Err(Error::Busy);
         }
-        let storage = writer.as_ref().ok_or(Error::MemoryOnly)?;
+        let storage = writer.as_mut().ok_or(Error::MemoryOnly)?;
+        // The headers change while a checkpoint is in flight. Wait for it.
+        db.land(storage)?;
         storage.verify().inspect_err(|_| db.stop())
     }
 
