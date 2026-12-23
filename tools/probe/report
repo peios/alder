@@ -64,6 +64,9 @@ class Run:
     end: int = 0
     checkpoints: list[dict] = field(default_factory=list)
     rotations: list[int] = field(default_factory=list)
+    # Growth of a file inside a commit, split by whether the log grew.
+    log_growths: list[int] = field(default_factory=list)
+    data_growths: list[int] = field(default_factory=list)
     cuts: list[int] = field(default_factory=list)
     settles: list[int] = field(default_factory=list)
     # Checkpoints that commits overlap. Lengths by kind, and each time a writer waited.
@@ -130,6 +133,8 @@ def load(path: Path, name: str, rate: int) -> Run:
             run.checkpoints[-1].update(discarded=int(f[1]), retry=int(f[3]), reason=f[5])
         elif kind == "rotate":
             run.rotations.append(int(f[1]))
+        elif kind == "reserve":
+            (run.log_growths if int(f[3]) else run.data_growths).append(int(f[1]))
         elif kind == "settle":
             run.cuts.append(int(f[1]))
             run.settles.append(int(f[2]))
@@ -256,6 +261,13 @@ def describe(case: str, build: str, runs: list[Run], rows: list[dict]) -> None:
     rotations = [ns for run in runs for ns in run.rotations]
     appends = [ns for run in runs for ns in run.appends]
     weak = [ns for run in runs for ns in run.weak_appends]
+    for title, values in (
+            ("Commit that grows the log, with its confirmation",
+             [ns for run in runs for ns in run.log_growths]),
+            ("Commit that grows only the data file, with its confirmation",
+             [ns for run in runs for ns in run.data_growths])):
+        if values:
+            extra.append([title, str(len(values)), *spread(values, 1e3, 1)])
     extra += [["Wait for readers at a bank rotation", str(len(rotations)),
                *spread(rotations, 1e3, 1)],
               ["Log write and barriers of a durable group", str(len(appends)),

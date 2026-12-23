@@ -220,6 +220,27 @@ EDITS: list[tuple[str, str, str]] = [
      f"            {NOW} - probe_began\n"
      "        ));\n"
      "        self.proof = next;\n"),
+    # Growth of either file inside a commit, with the sync and the witness that confirm it.
+    (LOG,
+     "        let mut next = self.proof;\n"
+     "        // Reserve the exact paired requirement first.",
+     f"        let probe_began = {NOW};\n"
+     "        let probe_old = self.proof;\n"
+     "        let mut next = self.proof;\n"
+     "        // Reserve the exact paired requirement first."),
+    (LOG,
+     "            self.install(d, next, Update::Reservation)?;\n"
+     "        }\n"
+     "        Ok(())\n",
+     "            self.install(d, next, Update::Reservation)?;\n"
+     "            crate::probe::record(format_args!(\n"
+     "                \"reserve,{probe_began},{},{},{}\",\n"
+     f"                {NOW} - probe_began,\n"
+     "                next.data_len - probe_old.data_len,\n"
+     "                next.log_len - probe_old.log_len\n"
+     "            ));\n"
+     "        }\n"
+     "        Ok(())\n"),
     # The whole writer hold of a checkpoint and what follows the seal.
     (ENGINE,
      "        let next = storage\n"

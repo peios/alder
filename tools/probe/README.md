@@ -74,6 +74,7 @@ record of the process.
 | `land` | Start and length of a wait for the rest of such a checkpoint, by a commit that the dirty budget cannot hold beside it, or by a call that needs it finished |
 | `grow` | Start and length of the wait of a commit that grows the data file for the step in progress |
 | `append` | Start, length, and whether the group was durable, for the log write of one commit group |
+| `reserve` | Start, length, and the bytes added to the data file and to the log, for a growth inside a commit with the sync and witness that confirm it |
 | `confirm` | Start, length and kind of each witness update |
 | `w`, `r` | Request index, how late it started, and latency from its planned arrival. Every write, and each read over 1 ms |
 | `rh` | Read histogram: `e` for latency from arrival or `s` for service time, bucket, count. Sixteen buckets per doubling |
