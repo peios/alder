@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Power cuts of Alder on ext4 and XFS in a QEMU guest. See README.md.
+# Power cuts of Alder on a filesystem in a QEMU guest. See README.md.
 #
 #   tools/powercut/run [packages|prep|pilot|head|controls|report|all]
 #   tools/powercut/run one VARIANT FILESYSTEM CASE CONFIG
@@ -8,7 +8,8 @@
 #
 # REV names the commit under test. WORK receives this campaign's source
 # copies, builds, images and logs. PKGS holds the unpacked guest packages.
-# K is the guest kernel release, which must match the host's XFS module.
+# K is the guest kernel release, which must match the host's modules.
+# FILESYSTEMS lists the filesystems a stage runs on, JOBS how many at once.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -19,27 +20,21 @@ WORK=${WORK:-$root/target/powercut/work}
 PKGS=${PKGS:-$root/target/powercut/packages}
 target=x86_64-unknown-linux-musl
 variants=(head nologsync nopagesync noanchorsync)
-lib=usr/lib/x86_64-linux-gnu
+# Every filesystem the rig can mount. ext4 is part of the guest kernel.
+known=(ext4 xfs overlay btrfs f2fs ntfs3 exfat zfs)
+FILESYSTEMS=${FILESYSTEMS:-ext4 xfs}
+JOBS=${JOBS:-2}
 
-# Download and unpack what the guest needs. Nothing is installed on the host.
-packages() {
-    mkdir -p "$PKGS/deb"
-    (cd "$PKGS/deb" && apt-get download "linux-image-$K" xfsprogs libinih1 liburcu8t64 \
-        libblkid1 libuuid1)
-    local deb name
-    for deb in "$PKGS"/deb/*.deb; do
-        name=$(dpkg-deb -f "$deb" Package)
-        mkdir -p "$PKGS/$name"
-        dpkg-deb -x "$deb" "$PKGS/$name"
-    done
-}
+# shellcheck source=tools/powercut/filesystems.sh
+source "$here/filesystems.sh"
 
 prep() {
-    if [[ ! -e $PKGS/linux-image-$K/boot/vmlinuz-$K ]]; then
-        echo "no guest kernel under $PKGS: run 'tools/powercut/run packages' or set PKGS" >&2
+    if [[ ! -e $PKGS/linux-image-$K/boot/vmlinuz-$K ||
+        ! -e $PKGS/zfsutils-linux/usr/sbin/zpool ]]; then
+        echo "no guest packages under $PKGS: run 'tools/powercut/run packages' or set PKGS" >&2
         exit 1
     fi
-    mkdir -p "$WORK"/{tmp,logs,img,pkg,src,build} "$WORK/root/bin"
+    mkdir -p "$WORK"/{tmp,logs,img,pkg,src,build} "$WORK"/root/{bin,modules}
     git -C "$root" rev-parse "$REV" | tee "$WORK/logs/revision.txt"
     mkdir "$WORK/src/head"
     git -C "$root" archive "$REV" alder alderec Cargo.toml Cargo.lock |
@@ -54,7 +49,12 @@ prep() {
     done | sed "s#$WORK/src/##" > "$WORK/logs/controls.diff"
     install -m755 "$(command -v busybox)" "$WORK/root/bin/busybox"
     install -m755 "$here/init" "$WORK/root/init"
-    zstd -dqf "/lib/modules/$K/kernel/fs/xfs/xfs.ko.zst" -o "$WORK/root/xfs.ko"
+    install -m755 "$here/mount" "$WORK/root/fs"
+    zfs_tools "$WORK/root"
+    local fs
+    for fs in "${known[@]:1}"; do
+        module "$fs" "$fs"
+    done
     for v in "${variants[@]}"; do
         mkdir -p "$WORK/src/$v/alder/examples"
         cp "$here/guest.rs" "$WORK/src/$v/alder/examples/pc.rs"
@@ -71,12 +71,26 @@ prep() {
         exit 1
     fi
     ln -sfn "$PKGS/linux-image-$K" "$WORK/pkg/linux-image-$K"
-    truncate -s 320M "$WORK/img/ext4.img" "$WORK/img/xfs.img"
-    mkfs.ext4 -q -F -m 0 -E lazy_itable_init=0,lazy_journal_init=0 "$WORK/img/ext4.img"
-    local libraries=$PKGS/libinih1/$lib:$PKGS/liburcu8t64/$lib
-    libraries+=:$PKGS/libblkid1/$lib:$PKGS/libuuid1/$lib
-    LD_LIBRARY_PATH=$libraries "$PKGS/xfsprogs/usr/sbin/mkfs.xfs" -q -f "$WORK/img/xfs.img"
+    for fs in "${known[@]}"; do
+        image "$fs" "$WORK/img/$fs.img" 320M
+    done
+    make_pool
     touch "$WORK/prepared"
+}
+
+# The ZFS pool must exist before the first recorded write, and only a guest
+# can make one. This guest has the image as an ordinary disk and ends cleanly.
+make_pool() {
+    local log=$WORK/logs/console-zfs-make.log
+    timeout 600 qemu-system-x86_64 -accel kvm -accel tcg -cpu max -smp 2 -m 1024 \
+        -nographic -no-reboot -nic none \
+        -kernel "$PKGS/linux-image-$K/boot/vmlinuz-$K" -initrd "$WORK/initrd-head.gz" \
+        -append "console=ttyS0 quiet panic=-1 F=zfs mode=make" \
+        -drive "file=$WORK/img/zfs.img,format=raw,if=virtio" < /dev/null > "$log" 2>&1 || true
+    if grep -q "MAKE FAILED" "$log" || ! grep -q "VM done" "$log"; then
+        echo "the guest did not make the ZFS pool, see $log" >&2
+        exit 1
+    fi
 }
 
 # Name, steps, room for log frames in KiB, layout, allocation map and header flush. guest.rs
@@ -145,16 +159,26 @@ controls() {
     run_case noanchorsync "$1" deferred-compact "$control_plan"
 }
 
-# Run one stage on both filesystems at once. LOG names the pair of log files.
-both() {
-    local log=$1 fs failed=0
+# Run one stage on every filesystem of FILESYSTEMS, JOBS of them at a time.
+# LOG names their log files.
+each() {
+    local log=$1 fs failed=0 running=0
     shift
-    for fs in ext4 xfs; do
+    for fs in $FILESYSTEMS; do
+        if ((running == JOBS)); then
+            wait -n || failed=1
+            running=$((running - 1))
+        fi
         (set -e; "$@" "$fs") >> "$WORK/logs/$log-$fs.txt" 2>&1 &
+        running=$((running + 1))
     done
-    wait -n || failed=1
-    wait -n || failed=1
-    tail -n 12 "$WORK/logs/$log-ext4.txt" "$WORK/logs/$log-xfs.txt"
+    while ((running > 0)); do
+        wait -n || failed=1
+        running=$((running - 1))
+    done
+    for fs in $FILESYSTEMS; do
+        tail -n 12 "$WORK/logs/$log-$fs.txt"
+    done
     return "$failed"
 }
 
@@ -175,22 +199,28 @@ if [[ $mode == packages ]]; then
     packages
     exit
 fi
+for fs in $FILESYSTEMS; do
+    if [[ " ${known[*]} " != *" $fs "* ]]; then
+        echo "unknown filesystem: $fs (known: ${known[*]})" >&2
+        exit 1
+    fi
+done
 mkdir -p "$WORK/tmp"
 export TMPDIR=$WORK/tmp
 [[ -f $WORK/prepared ]] || prep
 case $mode in
     prep) ;;
-    pilot) both pilot pilot ;;
-    head) both head head_ ;;
-    controls) both controls controls ;;
+    pilot) each pilot pilot ;;
+    head) each head head_ ;;
+    controls) each controls controls ;;
     one) shift; run_case "$@" ;;
-    main-case) both main main_case "$2" ;;
-    control-case) both controls control_case "$2" "$3" ;;
+    main-case) each main main_case "$2" ;;
+    control-case) each controls control_case "$2" "$3" ;;
     report) report ;;
     all)
-        both pilot pilot
-        both controls controls
-        both head head_
+        each pilot pilot
+        each controls controls
+        each head head_
         report
         ;;
     *)

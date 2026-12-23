@@ -25,6 +25,8 @@ place() {
     mkdir -p "$2"
     case $F in
         tmpfs) mount -t tmpfs -o "size=$4" tmpfs "$2" ;;
+        # A directory of the host, which QEMU serves under the tag NAME.
+        9p) mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 "$3" "$2" ;;
         # The host made one partition. Given a whole disk, zpool would label
         # it and then wait for a device node that only udev creates.
         zfs) zpool create -f -O "mountpoint=$2" "$3" "${1}1" ;;

@@ -2,10 +2,10 @@
 
 The in-process simulator in `alder/src/fault.rs` models one file at a time.
 It cannot show what a real filesystem does with extents, directory entries
-and its own journal when the power fails. This rig can. It runs Alder on ext4
-and XFS in a QEMU guest whose disk is an in-memory server on the host, cuts
-the power at chosen points, and requires every crash image to recover to a
-legal history.
+and its own journal when the power fails. This rig can. It runs Alder on a
+filesystem in a QEMU guest whose disk is an in-memory server on the host,
+cuts the power at chosen points, and requires every crash image to recover
+to a legal history. It runs on ext4 and XFS unless told otherwise.
 
 Nothing here needs root, a network connection after the packages are
 fetched, or a host block device.
@@ -20,37 +20,75 @@ tools/powercut/run packages
 tools/powercut/run all
 ```
 
-`packages` downloads the guest kernel, `mkfs.xfs` and its libraries with
-`apt-get download` and unpacks them under `target/powercut/packages`. Nothing
-is installed. The host needs `qemu-system-x86_64`, a static `busybox`,
-`mkfs.ext4`, `cpio`, `zstd` and the `x86_64-unknown-linux-musl` Rust target.
-The guest runs the host's kernel release, because it loads the host's XFS
-module.
+`packages` downloads the guest kernel, the tools that make XFS, btrfs and
+f2fs images and the ZFS tools with `apt-get download` and unpacks them under
+`target/powercut/packages`. Nothing is installed. The host needs
+`qemu-system-x86_64`, a static `busybox`, `mkfs.ext4`, `mkntfs`,
+`mkfs.exfat`, `sfdisk`, `cpio`, `zstd` and the `x86_64-unknown-linux-musl`
+Rust target.
+The guest runs the host's kernel release, because it loads the host's
+filesystem modules.
 
 `all` prepares the campaign, then runs the pilot, the controls, the main plan
 and the report. Each stage also runs alone:
 
 | Mode | What it does |
 |---|---|
-| `prep` | Copy the commit, build the guest program for it and for each control, and make the two filesystem images |
+| `prep` | Copy the commit, build the guest program for it and for each control, and make an image of every filesystem. A short guest makes the ZFS pool |
 | `pilot` | Every case with one image per flush interval. A quick check that the rig works |
 | `controls` | Each control on two or three cases. Every run must fail |
 | `head` | Every case with the main plan |
 | `report` | Summarise the logs. Exits with an error unless every expectation is met |
 | `one VARIANT FILESYSTEM CASE CONFIG` | One run. `CONFIG` is the inside of a JSON object, such as `'"plan":{"lost":1}'` |
-| `main-case CASE` | One case with the main plan, on both filesystems |
-| `control-case VARIANT CASE` | One control on one case, on both filesystems |
+| `main-case CASE` | One case with the main plan, on every chosen filesystem |
+| `control-case VARIANT CASE` | One control on one case, on every chosen filesystem |
 
-Three settings come from the environment.
+These settings come from the environment.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `REV` | `HEAD` | The commit under test. Uncommitted changes are not tested |
 | `WORK` | `target/powercut/work` | This campaign's sources, builds, images and logs |
 | `PKGS` | `target/powercut/packages` | The unpacked guest packages |
+| `FILESYSTEMS` | `ext4 xfs` | The filesystems a stage runs on, separated by spaces |
+| `JOBS` | `2` | How many filesystems run at once. Each takes two processors |
+| `ACCEL` | `tcg,thread=multi` | QEMU's accelerator. `kvm` is several times faster where the host allows it |
 
 A campaign directory belongs to one commit. Use a new `WORK` for another
 commit, or delete the old one.
+
+## Filesystems
+
+`FILESYSTEMS` takes any of these names. [`mount`](mount) holds how each is
+mounted.
+
+| Name | Filesystem | Mounted with |
+|---|---|---|
+| `ext4` | ext4 | `commit=300` |
+| `xfs` | XFS | The periodic sync of its log set to two hours |
+| `overlay` | overlayfs with all three directories on one ext4 | `commit=300` on the ext4 |
+| `btrfs` | btrfs | `commit=300` |
+| `f2fs` | f2fs | `background_gc=off`, and `cp_interval` set to 100,000 s |
+| `ntfs3` | NTFS through the kernel's `ntfs3` driver | Defaults |
+| `exfat` | exFAT | Defaults |
+| `zfs` | ZFS, one pool on one partition | `zfs_txg_timeout` set to 100,000 s |
+
+Every setting removes a write that the filesystem would start by itself. Such
+a write could make durable what Alder forgot to flush, and hide the defect.
+
+On `overlay` the database is created in the upper directory. No case starts
+with a database in the lower directory.
+
+On `zfs`, mounting means importing the pool and then mounting its dataset.
+The first image in a guest is found by scanning the partition, which takes
+three seconds. Later ones are imported from the cache file that the first
+import wrote, as a system does when it starts. The pool has
+`failmode=continue`, so a pool that can't write returns errors and the guest
+doesn't wait for ever.
+
+```sh
+FILESYSTEMS="overlay btrfs" tools/powercut/run pilot
+```
 
 ## How it works
 
@@ -61,8 +99,12 @@ commit, or delete the old one.
   follows a scripted history and announces each step on a second disk that
   serves as a mailbox. In `check` mode it mounts one crash image after
   another, opens the database and reports what it recovered.
-- [`init`](init) is the guest's init. It turns off periodic writeback and
-  journal commits, which could otherwise hide a missing flush.
+- [`init`](init) is the guest's init. It turns off periodic writeback, which
+  could otherwise hide a missing flush.
+- [`mount`](mount) mounts and unmounts the filesystem under test. The guest
+  calls it for the recording run and around every crash image.
+- [`filesystems.sh`](filesystems.sh) fetches the packages, unpacks the kernel
+  modules and makes the images. `tools/fsqual` uses it too.
 - [`mutate.py`](mutate.py) makes the controls: copies of the source with one
   barrier removed.
 - [`report.py`](report.py) checks the results.
@@ -108,10 +150,18 @@ directory. `report` prints one row per run.
   file names the images and the reason.
 - A control that does not fail means the rig cannot see that barrier. Fix
   that before trusting a clean campaign.
-- XFS sometimes cannot mount an image in which its own metadata is torn at
-  512 bytes. Alder never runs on such an image. The report counts these
-  separately. Add `"tear":4096` to a run's configuration to tear at 4 KiB
-  instead.
+- On btrfs and ZFS the control without the page barrier (`nopagesync`) has
+  not failed in any run. Neither overwrites in place, and the flush that
+  follows the anchor seems to make the pages and the anchor durable
+  together. The report still lists it as not met, so a clean campaign there
+  says nothing about that barrier.
+- A filesystem other than ext4 sometimes cannot mount an image in which its
+  own metadata is torn at 512 bytes. XFS is one. Alder never runs on such an
+  image. The report counts these separately and accepts up to 2% of the
+  images with torn writes. Add `"tear":4096` to a run's configuration to tear
+  at 4 KiB instead.
+- A pilot tears nothing: each of its images is what the filesystem had
+  flushed. An image there that does not mount is an error on any filesystem.
 
 ## Where the header copies land
 
@@ -138,8 +188,9 @@ change to the log format.
 
 ## Limits
 
-- QEMU runs under TCG with two processors. Timing differs from real
-  hardware, so races that need a particular schedule may not occur.
+- QEMU runs under TCG with two processors unless `ACCEL` says otherwise.
+  Timing differs from real hardware, so races that need a particular
+  schedule may not occur.
 - Tears happen only inside the range being written. The rig does not damage
   neighbouring blocks.
 - The disk never lies about a flush, misdirects a write or returns an error.

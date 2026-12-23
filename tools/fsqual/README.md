@@ -14,7 +14,7 @@ It answers two questions for each filesystem:
 
 It doesn't cut power. A filesystem that passes here has not been shown to keep
 committed data through a power cut. The [power-cut rig](../powercut/README.md)
-tests that, on ext4 and XFS only.
+tests that, on fewer filesystems.
 
 ## Run it
 
@@ -29,19 +29,24 @@ tools/fsqual/run report     # print the report again
   `target/powercut/packages`, which the power-cut rig shares. Nothing is
   installed.
 - The host needs QEMU with KVM, `busybox`, `zstd`, `sfdisk`, `mkfs.ext4`,
-  `mkntfs` and `mkfs.exfat`, a Rust toolchain with the
-  `x86_64-unknown-linux-musl` target,
-  and the modules of the running kernel under `/lib/modules`.
-- `REV` names the commit under test and defaults to `HEAD`. `WORK` receives the
-  source copy, builds, images and logs, and defaults to `target/fsqual`.
+  `mkfs.ext2`, `mkfs.ext3`, `mkfs.vfat`, `mkntfs` and `mkfs.exfat`, a Rust
+  toolchain with the `x86_64-unknown-linux-musl` target, and the modules of
+  the running kernel under `/lib/modules`.
+- `REV` names the commit under test and defaults to `HEAD`. `WORK` receives
+  the source copy, builds, images and logs, and defaults to `target/fsqual`.
 - One filesystem takes one to two minutes.
 
 ## Filesystems
 
 `ext4`, `xfs`, `tmpfs`, `overlay` (overlayfs over ext4), `zfs`, `ntfs3`,
-`btrfs`, `f2fs` and `exfat`. Each gets a new 4 GiB filesystem for the tests and
-a new 512 MiB one for the probes. Host tools make them, except ZFS, whose
-tools run in the guest.
+`btrfs`, `f2fs`, `exfat`, `vfat` (FAT32), `ext2`, `ext3`, `jfs`, `nilfs2`,
+`udf` and `9p`. Each gets a new 4 GiB filesystem for the tests and a new
+512 MiB one for the probes. Host tools make them, except ZFS, whose tools run
+in the guest.
+
+`9p` is a directory of the host that QEMU serves to the guest, as a shared
+folder of a virtual machine is. Only the tests run there. The `full` probe
+would fill the host's own filesystem.
 
 ## What the probes do
 

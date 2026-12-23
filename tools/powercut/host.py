@@ -5,7 +5,8 @@ Usage: host.py WORK VARIANT FILESYSTEM CASE STEPS LOG_LIMIT_KIB CONFIG_JSON
 
 A writeback NBD disk on a local Unix socket, owned by this process, with a
 complete ordered log of writes, flushes and application markers. QEMU runs
-under TCG without a network. Nothing here opens a host block device.
+without a network, under TCG unless ACCEL names another accelerator. Nothing
+here opens a host block device.
 
 Crash model. A flush makes durable every write that had been answered before
 the flush arrived. Answers are sent per batch of received requests, so a write
@@ -54,6 +55,8 @@ Marks = list[tuple[int, int]]
 # Set once by main() from the command line.
 SIZE = 0
 FS = ""
+# The filesystems whose disk starts with an ext4 superblock.
+ON_EXT4 = ("ext4", "overlay")
 TEAR_SUPER = False
 TEAR = 512
 
@@ -202,7 +205,8 @@ class Vm:
             listeners.append(listener)
         kernel = os.environ["K"]
         cmd = [
-            "nice", "-n", "15", "qemu-system-x86_64", "-accel", "tcg,thread=multi",
+            "nice", "-n", "15", "qemu-system-x86_64",
+            "-accel", os.environ.get("ACCEL", "tcg,thread=multi"),
             "-cpu", "max", "-smp", "2", "-m", "1024", "-nographic", "-no-reboot",
             "-nic", "none",
             "-kernel", f"{work}/pkg/linux-image-{kernel}/boot/vmlinuz-{kernel}",
@@ -370,7 +374,7 @@ def subset(
         _, off, data = ev[i]
         # ext4 overwrites its checksummed 1 KiB superblock in place and relies
         # on that being atomic. Tearing it makes ext4 itself unmountable.
-        whole = FS == "ext4" and not TEAR_SUPER and off < 2048 and off + len(data) > 1024
+        whole = FS in ON_EXT4 and not TEAR_SUPER and off < 2048 and off + len(data) > 1024
         if keep >= 1 or whole or rng.random() < 0.5:  # Whole request or nothing.
             if rng.random() < keep:
                 put(img, off, data)
@@ -449,7 +453,7 @@ def single(img: Image, ev: list[Event], pend: list[int], rng: random.Random, pol
         _, off, data = ev[i]
         if (i == x) == (pol == "only"):
             put(img, off, data)
-        elif i == x and tear and not (FS == "ext4" and off < 2048):
+        elif i == x and tear and not (FS in ON_EXT4 and off < 2048):
             for o in range(0, len(data), TEAR):
                 if rng.random() < 0.5:
                     put(img, off + o, data[o:o + TEAR])
@@ -564,7 +568,7 @@ def check(
             if "RIG" in t:
                 vm.kill()
                 raise SystemExit(t)
-            if t.startswith("BAD mount") and FS == "ext4":
+            if t.startswith("BAD mount") and FS in ON_EXT4:
                 t += f" [superblock checksum valid: {not torn_super(j.img)}]"
             st["seen"] = True
             st["err"] = st["err"] or t

@@ -1,0 +1,63 @@
+#!/bin/busybox sh
+# Mount or unmount the filesystem under test in the guest, as /fs.
+#
+#   /fs up | /fs down | /fs make
+#
+# init calls it for the recording run and guest.rs around every crash image,
+# so there is one place that says how each filesystem is mounted. F names the
+# filesystem. Each one is mounted so that it writes nothing by itself: a
+# periodic commit could hide a missing flush in Alder.
+disk=/dev/vda
+
+# The message tells the host which layer refused.
+fail() {
+    echo "$1" >&2
+    exit 1
+}
+
+case "$1 $F" in
+    "up ext4") mount -t ext4 -o rw,commit=300 $disk /m ;;
+    "up xfs") mount -t xfs $disk /m ;;
+    "up btrfs") mount -t btrfs -o rw,commit=300 $disk /m ;;
+    "up f2fs")
+        mount -t f2fs -o rw,background_gc=off $disk /m || exit 1
+        # f2fs writes a checkpoint by itself after this many seconds.
+        echo 100000 > /sys/fs/f2fs/vda/cp_interval || fail "f2fs: cp_interval"
+        ;;
+    "up ntfs3" | "up exfat") mount -t "$F" $disk /m ;;
+    "up overlay")
+        mount -t ext4 -o rw,commit=300 $disk /base || fail "the ext4 below the overlay"
+        if ! mount -t overlay overlay \
+            -o lowerdir=/base/lower,upperdir=/base/upper,workdir=/base/work /m; then
+            umount /base
+            fail "the overlay"
+        fi
+        ;;
+    "make zfs")
+        # Once, before the campaign: the pool is part of the base image.
+        # A pool that cannot write returns errors, where the default would
+        # leave the guest waiting for ever.
+        zpool create -f -o ashift=12 -o cachefile=none -o failmode=continue \
+            -O mountpoint=legacy -O atime=off alder ${disk}1 && zpool export alder
+        ;;
+    "up zfs")
+        # The disk was replaced under the guest, and with it the partition.
+        blockdev --rereadpt $disk || fail "zfs: no partition"
+        # Looking for the pool takes three seconds. A system that starts
+        # imports from a cache file too, so every image after the first does.
+        if [ -e /tmp/pool ]; then
+            zpool import -f -N -o cachefile=none -c /tmp/pool alder || fail "zfs: import"
+        else
+            zpool import -f -N -o cachefile=/tmp/cache -d ${disk}1 alder || fail "zfs: import"
+            cp /tmp/cache /tmp/pool
+        fi
+        if ! mount -t zfs alder /m; then
+            zpool export alder
+            fail "zfs: mount"
+        fi
+        ;;
+    "down zfs") umount /m && zpool export alder ;;
+    "down overlay") umount /m && umount /base ;;
+    "down "*) umount /m ;;
+    *) fail "usage: fs up|down|make, with F set" ;;
+esac

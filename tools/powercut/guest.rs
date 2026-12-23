@@ -416,7 +416,6 @@ fn inspect(db: &Database) -> std::result::Result<Option<Vec<String>>, String> {
 }
 fn check(limit: u64) {
     let m = Mail::new();
-    let fstype = std::env::var("F").unwrap();
     loop {
         m.say("NEXT");
         let job = m.hear();
@@ -435,17 +434,7 @@ fn check(limit: u64) {
             m.say("BAD RIG stale page cache");
             exit(1);
         }
-        let o = Command::new("/bin/mount")
-            .args([
-                "-t",
-                &fstype,
-                "-o",
-                &std::env::var("O").unwrap(),
-                "/dev/vda",
-                "/m",
-            ])
-            .output()
-            .unwrap();
+        let o = Command::new("/fs").arg("up").output().unwrap();
         if !o.status.success() {
             m.say(&format!(
                 "BAD mount: {}",
@@ -500,7 +489,7 @@ fn check(limit: u64) {
             Ok(Err(e)) => m.say(&format!("BAD {e}")),
             Err(_) => m.say("BAD panic"),
         }
-        let o = Command::new("/bin/umount").arg("/m").output().unwrap();
+        let o = Command::new("/fs").arg("down").output().unwrap();
         if !o.status.success() {
             m.say("BAD RIG umount");
             exit(1);

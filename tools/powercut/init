@@ -1,9 +1,9 @@
 #!/bin/busybox sh
 # The guest's init. It mounts the disk under test, runs one mode of the guest
 # program and powers off. The kernel command line carries the settings.
-/bin/busybox mkdir -p /proc /sys /dev /tmp /m
+/bin/busybox mkdir -p /proc /sys /dev /tmp /m /base
 /bin/busybox --install -s /bin
-export PATH=/bin
+export PATH=/bin:/sbin LD_LIBRARY_PATH=/lib
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
@@ -12,24 +12,35 @@ for word in $(cat /proc/cmdline); do
         mode=* | F=* | case=* | limit=* | layout=* | map=* | flush=*) export "${word?}" ;;
     esac
 done
-insmod /xfs.ko
+for module in $(cat "/modules/$F.order" 2> /dev/null); do
+    insmod "/modules/$module" || echo "MODULE FAILED $module"
+done
 # Remove periodic writeback and journal commits. They could hide a missing sync.
+# /fs does the same for what each filesystem sets when it is mounted.
 echo 0 > /proc/sys/vm/dirty_writeback_centisecs
 echo 360000 > /proc/sys/vm/dirty_expire_centisecs
-echo 720000 > /proc/sys/fs/xfs/xfssyncd_centisecs
-export O=rw
-[ "$F" = ext4 ] && export O=rw,commit=300
+[ "$F" = xfs ] && echo 720000 > /proc/sys/fs/xfs/xfssyncd_centisecs
+[ "$F" = zfs ] && echo 100000 > /sys/module/zfs/parameters/zfs_txg_timeout
 cache=$(cat /sys/block/vda/queue/write_cache)
 echo "VM up $(uname -r) $F ${mode?}; vda cache: $cache fua=$(cat /sys/block/vda/queue/fua)"
-if [ "$mode" != check ]; then
-    mount -t "$F" -o "$O" /dev/vda /m || echo MOUNTFAIL
-    grep /m /proc/mounts
+if [ "$mode" = make ]; then
+    /fs make || echo "MAKE FAILED"
+    echo "VM done"
+    poweroff -f
+fi
+if [ "$mode" = run ]; then
+    # Without the filesystem, the workload would run in the guest's memory.
+    if ! /fs up; then
+        echo "MOUNT FAILED"
+        poweroff -f
+    fi
+    grep -E " /(m|base) " /proc/mounts
 fi
 case $mode in
     run) /pc run "${case?}" "${limit?}" ;;
     check) /pc check "${limit?}" ;;
 esac
 echo "pc exit $?"
-dmesg | grep -iE "corrupt|xfs.*error|ext4.*error|oops|BUG|WARN" | head -20
+dmesg | grep -iE "corrupt|error|oops|BUG|WARN" | head -20
 echo "VM done"
 poweroff -f

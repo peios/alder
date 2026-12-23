@@ -17,49 +17,13 @@ REV=${REV:-HEAD}
 WORK=${WORK:-$root/target/fsqual}
 PKGS=${PKGS:-$root/target/powercut/packages}
 target=x86_64-unknown-linux-musl
-filesystems=(ext4 xfs tmpfs overlay zfs ntfs3 btrfs f2fs exfat)
+filesystems=(ext4 xfs tmpfs overlay zfs ntfs3 btrfs f2fs exfat vfat ext2 ext3 jfs nilfs2 udf 9p)
 # Where the test programs keep their files: the target directory of the
 # source copy they were built from. The guest mounts each filesystem there.
 tests=$WORK/src/target
 
-# Every library directory of the unpacked packages.
-libraries() {
-    local d
-    for d in "$PKGS"/*/usr/lib/x86_64-linux-gnu "$PKGS"/*/lib/x86_64-linux-gnu; do
-        [[ -d $d ]] && printf '%s:' "$d"
-    done
-}
-
-# Download and unpack what the guest needs. Nothing is installed on the host.
-packages() {
-    mkdir -p "$PKGS/deb"
-    (cd "$PKGS/deb" && apt-get download "linux-image-$K" xfsprogs libinih1 liburcu8t64 \
-        libblkid1 libuuid1 btrfs-progs f2fs-tools zfsutils-linux libnvpair3linux \
-        libuutil3linux libzfs7linux libzpool7linux)
-    local deb name
-    for deb in "$PKGS"/deb/*.deb; do
-        name=$(dpkg-deb -f "$deb" Package)
-        mkdir -p "$PKGS/$name"
-        dpkg-deb -x "$deb" "$PKGS/$name"
-    done
-}
-
-# module FILESYSTEM NAME... writes the load order of a filesystem's modules,
-# dependencies first, and unpacks them.
-module() {
-    local fs=$1 name path dep
-    shift
-    for name in "$@"; do
-        path=$(grep -E "/$name\.ko(\.zst)?:" "/lib/modules/$K/modules.dep" | cut -d: -f1)
-        for dep in $(grep -E "/$name\.ko(\.zst)?:" "/lib/modules/$K/modules.dep" |
-            cut -d: -f2 | tr ' ' '\n' | tac); do
-            zstd -dqf "/lib/modules/$K/$dep" -o "$WORK/root/modules/$(basename "${dep%.zst}")"
-            basename "${dep%.zst}" >> "$WORK/root/modules/$fs.order"
-        done
-        zstd -dqf "/lib/modules/$K/$path" -o "$WORK/root/modules/$name.ko"
-        echo "$name.ko" >> "$WORK/root/modules/$fs.order"
-    done
-}
+# shellcheck source=tools/powercut/filesystems.sh
+source "$here/../powercut/filesystems.sh"
 
 prep() {
     if [[ ! -e $PKGS/zfsutils-linux/usr/sbin/zpool ]]; then
@@ -102,47 +66,27 @@ PY
     module btrfs btrfs
     module f2fs f2fs
     module exfat exfat
-    # ZFS has no tool that prepares an image on the host, so its tools and
-    # their libraries go into the guest.
-    local tool library
-    for tool in zpool zfs; do
-        install -m755 "$PKGS/zfsutils-linux/usr/sbin/$tool" "$WORK/root/sbin/$tool"
-        LD_LIBRARY_PATH=$(libraries) ldd "$PKGS/zfsutils-linux/usr/sbin/$tool" |
-            awk '$2 == "=>" { print $3 } $1 ~ /^\/lib64\// { print $1 }'
-    done | sort -u | while read -r library; do
-        case $library in
-            /lib64/*) cp -L "$library" "$WORK/root/lib64/" ;;
-            *) cp -L "$library" "$WORK/root/lib/" ;;
-        esac
-    done
+    module vfat nls_iso8859-1
+    module jfs jfs
+    module nilfs2 nilfs2
+    module udf udf
+    module 9p 9p 9pnet_virtio
+    zfs_tools "$WORK/root"
     (cd "$WORK/root" && find . | cpio -o -H newc --quiet | gzip -1) > "$WORK/initrd.gz"
     touch "$WORK/prepared"
 }
 
-# image FILESYSTEM FILE SIZE makes an empty filesystem, where a host tool can.
-image() {
-    rm -f "$2"
-    truncate -s "$3" "$2"
-    case $1 in
-        ext4 | overlay) mkfs.ext4 -q -F -m 0 "$2" ;;
-        xfs) LD_LIBRARY_PATH=$(libraries) "$PKGS/xfsprogs/usr/sbin/mkfs.xfs" -q -f "$2" ;;
-        btrfs) LD_LIBRARY_PATH=$(libraries) "$PKGS/btrfs-progs/usr/sbin/mkfs.btrfs" -q -f "$2" ;;
-        f2fs) LD_LIBRARY_PATH=$(libraries) "$PKGS/f2fs-tools/usr/sbin/mkfs.f2fs" -q -f "$2" ;;
-        ntfs3) mkntfs -q -F -f "$2" ;;
-        exfat) mkfs.exfat -q "$2" ;;
-        # The guest makes the pool, on one partition that spans the disk.
-        zfs) echo 'type=83' | sfdisk -q "$2" > /dev/null ;;
-        tmpfs) ;;
-        *)
-            echo "unknown filesystem: $1" >&2
-            exit 1
-            ;;
-    esac
-}
-
 # one FILESYSTEM [tests|probes] runs the guest once. Its console is the result.
 one() {
-    local fs=$1 only=${2:-} log
+    local fs=$1 only=${2:-} log shared=()
+    if [[ $fs == 9p ]]; then
+        # The guest's files are in a directory of the host, which the probe
+        # that fills its filesystem must not fill.
+        only=tests
+        rm -rf "${WORK:?}/9p"
+        mkdir -p "$WORK/9p"
+        shared=(-virtfs "local,path=$WORK/9p,mount_tag=base,security_model=none")
+    fi
     log=$WORK/logs/console-$fs${only:+-$only}.log
     image "$fs" "$WORK/img/$fs.img" 4G
     image "$fs" "$WORK/img/$fs-small.img" 512M
@@ -153,8 +97,10 @@ one() {
         -kernel "$PKGS/linux-image-$K/boot/vmlinuz-$K" -initrd "$WORK/initrd.gz" \
         -append "console=ttyS0 quiet panic=-1 F=$fs T=$tests C=$tests/$target/tmp only=$only" \
         -drive "$(drive "$WORK/img/$fs.img")" -drive "$(drive "$WORK/img/$fs-small.img")" \
+        "${shared[@]}" \
         < /dev/null > "$log" 2>&1 || echo "$fs: the guest did not finish" >&2
     rm -f "$WORK/img/$fs.img" "$WORK/img/$fs-small.img"
+    rm -rf "${WORK:?}/9p"
     grep -c "VM done" "$log" > /dev/null || echo "$fs: no clean end, see $log" >&2
 }
 
