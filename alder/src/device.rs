@@ -402,7 +402,9 @@ impl Device for Files {
                 "requested length exceeds the supported maximum",
             ));
         }
-        match sys::allocate(&handle.file, current, minimum) {
+        // Only the log is synced after every small write. The data file is
+        // synced once per checkpoint, so its first use of a range costs little.
+        match sys::allocate(&handle.file, current, minimum, file == FileId::Log) {
             Ok(()) => {
                 handle.len.store(minimum, Ordering::Release);
                 Ok(())
@@ -828,8 +830,15 @@ mod sys {
         file.write_all_at(buf, offset)
     }
 
-    /// Reserves `from..to`, extending the file to `to`.
-    pub(super) fn allocate(file: &File, from: u64, to: u64) -> io::Result<()> {
+    /// Reserves `from..to`, extending the file to `to`. With `written` the
+    /// range is also filled with zeros.
+    ///
+    /// A filesystem that keeps extents marks a reserved range as unwritten.
+    /// The first sync after a write into such a range must also commit the
+    /// change of that mark, which costs a second flush of the device. The log
+    /// is synced once per durable commit, so its space is written when it is
+    /// reserved and each range pays that cost once instead.
+    pub(super) fn allocate(file: &File, from: u64, to: u64, written: bool) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             // The length is set first, and by itself. ZFS keeps a length
@@ -840,7 +849,7 @@ mod sys {
             loop {
                 let reserve = rustix::fs::FallocateFlags::empty();
                 match rustix::fs::fallocate(file, reserve, from, to - from) {
-                    Ok(()) if written_when_reserved(file_system(file)?) => break,
+                    Ok(()) if written || written_when_reserved(file_system(file)?) => break,
                     Ok(()) => return Ok(()),
                     Err(rustix::io::Errno::INTR) => continue,
                     Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => break,
@@ -1016,7 +1025,7 @@ mod sys {
 
     /// Extends the file to `to`. On NTFS, extending a non-sparse file's end of
     /// file allocates its clusters; this is unverified here.
-    pub(super) fn allocate(file: &File, _from: u64, to: u64) -> io::Result<()> {
+    pub(super) fn allocate(file: &File, _from: u64, to: u64, _written: bool) -> io::Result<()> {
         file.set_len(to)
     }
 }
@@ -1052,7 +1061,7 @@ mod sys {
         Err(unsupported())
     }
 
-    pub(super) fn allocate(_: &File, _: u64, _: u64) -> io::Result<()> {
+    pub(super) fn allocate(_: &File, _: u64, _: u64, _: bool) -> io::Result<()> {
         Err(unsupported())
     }
 }
@@ -1301,8 +1310,34 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().len(), to);
     }
 
-    /// Only NTFS has its reservations written. Elsewhere a growth must stay
-    /// a reservation, which costs no writes.
+    /// The log's new space is written when it is reserved, so the first
+    /// commit into a range needs no change of its extents. The data file's
+    /// stays a reservation. Checked only where an unwritten range is known to
+    /// be reported as a hole.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn new_log_space_is_written_and_new_data_space_is_only_reserved() {
+        use rustix::fs::{SeekFrom, fstatfs, seek};
+        let dir = scratch();
+        let files = Files::create(&dir.path().join("db")).unwrap();
+        let size = 1 << 20;
+        for file in [FileId::Data, FileId::Log] {
+            files.grow(file, size).unwrap();
+            files.sync(file).unwrap();
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let magic = fstatfs(&files.log.file).unwrap().f_type as u64;
+        // ext4, XFS and tmpfs.
+        if !matches!(magic, 0xef53 | 0x5846_5342 | 0x0102_1994) {
+            return;
+        }
+        assert_eq!(seek(&files.log.file, SeekFrom::Data(0)).unwrap(), 0);
+        assert_eq!(seek(&files.log.file, SeekFrom::Hole(0)).unwrap(), size);
+        assert!(seek(&files.data.file, SeekFrom::Data(0)).is_err());
+    }
+
+    /// Only NTFS has every reservation written. Elsewhere the data file's
+    /// growth must stay a reservation, which costs no writes.
     #[test]
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn only_ntfs_reservations_are_written() {
