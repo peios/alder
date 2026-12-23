@@ -208,20 +208,28 @@ def describe(case: str, build: str, runs: list[Run], rows: list[dict]) -> None:
         causes[label] = causes.get(label, 0) + 1
     print(f"- {len(runs)} runs, {seconds:.0f} s of timed windows, {len(checkpoints)} checkpoints "
           f"({', '.join(f'{n} {k}' for k, n in sorted(causes.items())) or 'none'}).")
+    load_values = [float(r["load_before"]) for r in rows]
+    io_values = [float(r["io_some_pct"]) for r in rows]
+    print(f"- Host: load average {min(load_values)} to {max(load_values)} at the start of "
+          f"a run; some task stalled on I/O for {min(io_values)}% to {max(io_values)}% of "
+          f"a run.")
+    if all("tx_s" in r for r in rows):
+        # A run that falls short of a fixed arrival rate did not keep up. Its latencies
+        # from planned arrival then measure the backlog, not the engine.
+        done = [float(r["tx_s"]) for r in rows]
+        offered = runs[0].rate
+        print(f"- Transactions per second in the timed window: {min(done):.0f} to "
+              f"{max(done):.0f}, " + (f"against {offered} offered." if offered
+                                      else "with no arrival rate set."))
     if not checkpoints:
-        print("- No checkpoint fell in a timed window, so nothing below describes one.\n")
+        print("- No blocking checkpoint fell in a timed window, so no table describes one.\n")
     else:
         pages = [c["pages"] for c in checkpoints]
         helped = sum(c["helper"] for c in checkpoints)
         per_run = sorted(len(run.checkpoints) for run in runs)
         print(f"- Dirty pages per checkpoint: median {rank(pages, 0.5)}, "
               f"range {min(pages)} to {max(pages)}. The helper thread wrote {helped} of them. "
-              f"Checkpoints per run: {per_run[0]} to {per_run[-1]}.")
-        load_values = [float(r["load_before"]) for r in rows]
-        io_values = [float(r["io_some_pct"]) for r in rows]
-        print(f"- Host: load average {min(load_values)} to {max(load_values)} at the start of "
-              f"a run; some task stalled on I/O for {min(io_values)}% to {max(io_values)}% of "
-              f"a run.\n")
+              f"Checkpoints per run: {per_run[0]} to {per_run[-1]}.\n")
         total = sum(c["hold"] for c in checkpoints)
         body = []
         for key, title in PHASES:
@@ -293,6 +301,10 @@ METRICS = (
     ("overlapped checkpoints", lambda run: len(run.overlap.get("cut", [])) or None, 1),
     ("longest writer wait, ms", lambda run: max(run.stalls(), default=None), 1e6),
     ("all writer waits, ms", lambda run: sum(run.stalls()) or None, 1e6),
+    # The log shares a device with the data file, so a checkpoint written beside commits
+    # can lengthen their barriers without ever holding the writer.
+    ("durable log group p99, ms", lambda run: rank(run.appends, 0.99, 100), 1e6),
+    ("all durable log groups, ms", lambda run: sum(run.appends) or None, 1e6),
     ("write p50, ms", lambda run: rank([w[2] for w in run.writes], 0.5), 1e6),
     ("write p99, ms", lambda run: rank([w[2] for w in run.writes], 0.99, 100), 1e6),
     ("write p99.9, ms", lambda run: rank([w[2] for w in run.writes], 0.999, 1000), 1e6),

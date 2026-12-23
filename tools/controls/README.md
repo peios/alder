@@ -26,7 +26,9 @@ tools/controls/run
 The command builds the unchanged tests first, then applies one control at a
 time. It prints `caught` with the number of failing tests, or `MISSED` when
 every test still passed. It exits with an error if any control was missed.
-A full run takes a few minutes. Your working tree is never changed.
+A full run of the 64 controls took 48 minutes on a 12-thread desktop. Your
+working tree is never changed, but the command restores each control's file
+from it, so don't edit the engine source while a run is in progress.
 
 To list the controls, or to run only some of them, name them.
 

@@ -44,6 +44,13 @@ flushes, so treat the results as an indication only.
 `--compare A B` pairs two builds round by round. `--csv` writes one row per
 checkpoint.
 
+For each build `report` prints the rate it achieved beside the arrival rate
+it was offered. A build that falls short did not keep up. Its latencies from
+planned arrival then measure its backlog, so don't compare them. The
+comparison also pairs the time in durable log groups: the log shares a device
+with the data file, so a checkpoint written beside commits can lengthen their
+barriers without holding the writer.
+
 ## Reading the records
 
 A probed `alder-bench` writes one record per line to the file named by
