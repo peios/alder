@@ -8,6 +8,8 @@
 //! contains two alternating length/flush witnesses and complete redo frames.
 //! A checkpoint switches both anchors before the log can start another chain.
 mod arena;
+mod flight;
+pub(crate) use flight::{Finished, Runner};
 mod log;
 mod meta;
 #[cfg(test)]
@@ -21,16 +23,17 @@ pub(crate) use private::Private;
 mod tests;
 
 use self::arena::Arena;
+use self::flight::{Flight, Job, Spent};
 use self::log::Log;
 use self::meta::{Anchor, Record, Tip, Witness};
 use self::pace::Pace;
 use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Changes, Id, fresh_id};
 use crate::pager::Pager;
-use crate::tree::{Plan, Prewrite, Tree};
+use crate::tree::{Frozen, Plan, Prewrite, Tree};
 use crate::{Error, LogLayout, PageChecks, Result, SpaceReserve, redo};
 use std::panic::resume_unwind;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, TryLockError, Weak};
 use std::time::Duration;
 use std::{io, thread};
 
@@ -95,6 +98,13 @@ pub(crate) struct Storage {
     /// Checkpoint through a cut: seal the tree in the shape it has in
     /// memory, then settle. No leaf is packed or written early.
     exact: bool,
+    /// Let commits overlap a checkpoint: cut when half the dirty budget is
+    /// in use, then write the frozen tree away from the writer position.
+    overlap: bool,
+    /// A checkpoint between its cut and its finish. The anchor, the peak
+    /// and the retirements above still describe the checkpoint before it.
+    /// Its job has the allocation map.
+    flight: Option<Flight>,
     stopped: bool,
 }
 
@@ -152,6 +162,8 @@ impl Storage {
             defer: false,
             exposed: false,
             exact: false,
+            overlap: false,
+            flight: None,
             stopped: false,
         })
     }
@@ -249,6 +261,8 @@ impl Storage {
             defer: false,
             exposed: false,
             exact: false,
+            overlap: false,
+            flight: None,
             stopped: false,
         };
         while storage.log.tip != end {
@@ -307,6 +321,10 @@ impl Storage {
     }
 
     fn verify_and_count(&self) -> Result<u64> {
+        // The anchors are changing and the job has the allocation map.
+        if self.flight.is_some() {
+            return Err(Error::Busy);
+        }
         let d = self.device.as_ref();
         for slot in 0..2 {
             if Anchor::read(d, slot)? != Some(self.anchor) || Witness::read(d, slot)?.is_none() {
@@ -389,11 +407,33 @@ impl Storage {
 
     /// Whether a checkpoint goes through a cut and keeps the exact shape.
     /// Early page writes stop, because such a checkpoint cannot claim them.
+    /// Overlapped checkpoints are always exact.
     pub(crate) fn set_exact(&mut self, exact: bool) {
-        self.exact = exact;
-        if exact {
+        self.exact = exact || self.overlap;
+        if self.exact {
             self.prewrite = None;
         }
+    }
+
+    /// Whether commits may overlap a checkpoint. A checkpoint already in
+    /// flight carries on either way.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the engine cuts next"))]
+    pub(crate) fn set_overlap(&mut self, overlap: bool) {
+        self.overlap = overlap;
+        if overlap {
+            self.set_exact(true);
+        }
+    }
+
+    /// Half the dirty budget is in use and no checkpoint is in flight. The
+    /// other half takes the commits that overlap the next one.
+    #[expect(dead_code, reason = "the engine cuts next")]
+    pub(crate) fn cut_due(&self) -> bool {
+        self.overlap
+            && self.flight.is_none()
+            && self.pending()
+            && self.private.strong_count() == 0
+            && self.current.memory() + 8 * self.retired.len() >= self.limits.dirty / 2
     }
 
     /// Confirm a second anchor that a checkpoint left to a later barrier.
@@ -414,6 +454,7 @@ impl Storage {
     /// private tree forbids one, and then the dirty budget still bounds it.
     pub(crate) fn due(&self) -> bool {
         self.pending()
+            && !self.overlap
             && self.private.strong_count() == 0
             && self
                 .pace
@@ -436,15 +477,24 @@ impl Storage {
         self.log.tip.offset - self.layout().start()
     }
     pub(crate) fn overhead(&self) -> usize {
-        self.arena.bytes()
-            + 8 * self.retired.capacity()
-            + self.prewrite.as_ref().map_or(0, |p| p.bytes())
+        let map = match &self.flight {
+            Some(flight) => flight.held + 8 * flight.replaced.capacity(),
+            None => self.arena.bytes(),
+        };
+        map + 8 * self.retired.capacity() + self.prewrite.as_ref().map_or(0, |p| p.bytes())
     }
     pub(crate) fn retirement_bytes(&self) -> usize {
-        self.retired.len() * size_of::<u64>()
+        let flying = self
+            .flight
+            .as_ref()
+            .map_or(0, |flight| flight.before + flight.replaced.len());
+        (self.retired.len() + flying) * size_of::<u64>()
     }
+    /// Blocks in use. While a checkpoint is in flight the retirements from
+    /// before its cut still count against the anchor behind it.
     pub(crate) fn live(&self) -> u64 {
-        self.anchor.live - self.retired.len() as u64 + self.current.dirty_count()
+        let before = self.flight.as_ref().map_or(0, |flight| flight.before);
+        self.anchor.live - (before + self.retired.len()) as u64 + self.current.dirty_count()
     }
 
     pub(crate) fn reserve(&self) -> SpaceReserve {
@@ -465,6 +515,7 @@ impl Storage {
         if self.log.tip != self.anchor.tip
             || self.log_used() != 0
             || self.private.strong_count() != 0
+            || self.flight.is_some()
         {
             return Err(Error::Busy);
         }
@@ -533,21 +584,49 @@ impl Storage {
         // emergency-only blocks need identity, ownership or recovery rules.
         let slots = self.live() + reserve.data_bytes / BLOCK;
         let bytes = reserve.log_bytes.saturating_sub(self.log_used());
-        self.log
-            .ensure(self.device.as_ref(), self.limits, slots, bytes)
-            .inspect_err(|e| {
-                if !matches!(e, Error::Pressure(_)) {
-                    self.stopped = true;
-                }
-            })?;
+        self.ensure(slots, bytes).inspect_err(|e| {
+            if !matches!(e, Error::Pressure(_)) {
+                self.stopped = true;
+            }
+        })?;
         self.reserve = reserve;
         Ok(())
     }
 
+    /// Provision both files. Growing the data file ends with a barrier on
+    /// it. While a checkpoint is in flight that barrier goes between two of
+    /// its steps, and a failure of either stops the other: the system
+    /// reports a lost write to one of them only.
+    fn ensure(&mut self, slots: u64, bytes: u64) -> Result<()> {
+        let d = self.device.as_ref();
+        let end = slots.saturating_mul(BLOCK).saturating_add(DATA_START);
+        let grows = end > self.log.proof.data_len;
+        let Some(flight) = self.flight.as_ref().filter(|_| grows) else {
+            return self.log.ensure(d, self.limits, slots, bytes);
+        };
+        let mut job = flight::hold(&flight.job)?;
+        if job.failed {
+            return Err(job.error.take().unwrap_or(Error::Stopped));
+        }
+        self.log
+            .ensure(d, self.limits, slots, bytes)
+            .inspect_err(|e| job.failed = !matches!(e, Error::Pressure(_)))
+    }
+
+    /// Memory the dirty budget pays for. The frozen tree of a checkpoint in
+    /// flight keeps every node that an edit replaced, so those still count,
+    /// and so does each list that waits for the finish.
     fn dirty_cost(&self, plan: &Plan) -> usize {
+        let mut listed = self.retired.len() + plan.retired.len();
+        let mut kept = 0;
+        if let Some(flight) = &self.flight {
+            listed += flight.before + flight.replaced.len() + plan.replaced.len();
+            kept = flight.bytes + plan.replaced.iter().map(Frozen::bytes).sum::<usize>();
+        }
         plan.tree
             .memory()
-            .saturating_add((self.retired.len() + plan.retired.len()).saturating_mul(8))
+            .saturating_add(kept)
+            .saturating_add(listed.saturating_mul(8))
     }
 
     /// For a cut x followed by y, x occupies at most the previous peak.
@@ -557,12 +636,26 @@ impl Storage {
     /// checkpoints during recovery on a machine with less working memory.
     fn requirements(&self, plan: &Plan) -> Result<(u64, u64)> {
         let dirty = plan.tree.dirty_count();
+        let before = self.flight.as_ref().map_or(0, |flight| flight.before);
         let live = self
             .anchor
             .live
-            .checked_sub((self.retired.len() + plan.retired.len()) as u64)
+            .checked_sub((before + self.retired.len() + plan.retired.len()) as u64)
             .ok_or(Error::Corrupt("more retirements than live slots"))?
             + dirty;
+        // A checkpoint in flight will install an anchor that counts the
+        // frozen tree as live. From then on recovery replays only the
+        // commits after the cut, the replaced frozen nodes are retirements
+        // and the blocks built since the cut are the dirty ones. That count
+        // is the one above so long as every frozen block is still in the
+        // tree or was replaced. And it needs no more room: its peak began at
+        // the cut, and it writes no more than the tree has built since.
+        if let Some(flight) = &self.flight {
+            let replaced = plan.replaced.iter().map(Frozen::blocks).sum::<u64>();
+            if flight.dirty + plan.tree.fresh_count() != dirty + flight.blocks + replaced {
+                return Err(Error::Corrupt("frozen block neither kept nor replaced"));
+            }
+        }
         Ok((self.peak + dirty, live))
     }
 
@@ -657,9 +750,9 @@ impl Storage {
             ),
         };
         let (plan, before) = work?;
-        // Every checkpoint settles before it returns, so the tree that
-        // takes commits holds no frozen node for an edit to replace.
-        if !plan.replaced.is_empty() {
+        // Outside a flight every checkpoint settles before it returns, so
+        // the tree that takes commits holds no frozen node to replace.
+        if !plan.replaced.is_empty() && self.flight.is_none() {
             return Err(Error::Corrupt("edit replaced a frozen node"));
         }
         if self.dirty_cost(&plan) > self.limits.dirty {
@@ -702,6 +795,7 @@ impl Storage {
         let pages = plan.tree.dirty_count();
         if self.prewrite.is_none()
             && !self.exact
+            && self.flight.is_none()
             && durable
             && self.skip_prewrite == 0
             && self.groups >= 16
@@ -711,11 +805,197 @@ impl Storage {
         {
             self.prewrite = Some(Box::new(Prewrite::new(&plan.tree, self.groups)?));
         }
+        // The cut drops any batch: the job has the map these writes need.
         if let Some(batch) = self.prewrite.as_mut() {
             self.arena
                 .prewrite(self.device.as_ref(), self.log.slots(), batch)?;
         }
         Ok(())
+    }
+
+    /// Freeze the tree and start a checkpoint that later commits overlap.
+    /// False when nothing was committed since the last checkpoint. Nothing
+    /// is written here: [Self::runner] or [Self::advance] moves the job.
+    ///
+    /// The caller waits out every read that began before this call, and
+    /// does so before it lets go of the writer position or makes another
+    /// call here. The next checkpoint writes over the slots retired so far,
+    /// and a blocking one can land this one and start at once.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the engine cuts next"))]
+    pub(crate) fn cut(&mut self, pager: &Pager) -> Result<bool> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        if self.private.strong_count() != 0 || self.flight.is_some() {
+            return Err(Error::Busy);
+        }
+        if !self.exact {
+            return Err(Error::Invalid("a cut needs exact checkpoints"));
+        }
+        if !self.pending() {
+            return Ok(false);
+        }
+        self.start(pager).inspect_err(|_| self.stopped = true)?;
+        Ok(true)
+    }
+
+    fn start(&mut self, pager: &Pager) -> Result<()> {
+        let d = self.device.as_ref();
+        // The witness is never behind a durable anchor, and the job leaves
+        // the log alone. Confirm the tail before the new anchor exists.
+        self.log.flush(d)?;
+        // A second anchor left to a later barrier gets it here. From now
+        // to the finish only the job asks for barriers on the data file.
+        if self.exposed {
+            d.sync_contents(FileId::Data)?;
+            self.exposed = false;
+        }
+        let generation = self
+            .anchor
+            .generation
+            .checked_add(1)
+            .ok_or(Error::Limit("checkpoint generations exhausted"))?;
+        let frozen = self.current.clone();
+        let live = frozen.cut()?;
+        let before = self.retired.len();
+        let base = self
+            .anchor
+            .live
+            .checked_sub(before as u64)
+            .ok_or(Error::Corrupt("more retirements than live slots"))?
+            + frozen.dirty_count();
+        // The cut is a position inside the current chain. The log goes on
+        // from there, and only a blocking checkpoint starts another chain.
+        let anchor = Anchor {
+            db: self.anchor.db,
+            generation,
+            tip: self.log.tip,
+            live: base,
+            root: None,
+        };
+        pager.retire(&self.retired);
+        let retired = std::mem::take(&mut self.retired);
+        let arena = std::mem::take(&mut self.arena);
+        let job = Job::new(arena, frozen, retired, self.log.slots(), anchor);
+        self.flight = Some(Flight {
+            held: job.arena.bytes() + job.retired_bytes(),
+            dirty: job.tree.dirty_count(),
+            job: Arc::new(Mutex::new(job)),
+            before,
+            base,
+            peak: base,
+            replaced: Vec::new(),
+            blocks: 0,
+            bytes: 0,
+        });
+        self.current = live;
+        self.prewrite = None;
+        self.groups = 0;
+        Ok(())
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "the engine cuts next"))]
+    pub(crate) fn in_flight(&self) -> bool {
+        self.flight.is_some()
+    }
+
+    /// For a thread that runs the checkpoint in flight to its end.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the engine cuts next"))]
+    pub(crate) fn runner(&self) -> Option<Runner> {
+        self.flight.as_ref().map(|flight| Runner {
+            job: flight.job.clone(),
+            device: self.device.clone(),
+        })
+    }
+
+    /// Run the next step of the checkpoint in flight on this thread, after
+    /// any step that another thread is in. False once no step is left.
+    pub(crate) fn advance(&mut self, pager: &Pager) -> Result<bool> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        let Some(flight) = &self.flight else {
+            return Ok(false);
+        };
+        flight::hold(&flight.job)
+            .and_then(|mut job| job.advance(self.device.as_ref(), pager))
+            .inspect_err(|_| self.stopped = true)
+    }
+
+    /// Finish the checkpoint in flight if its last step is done. None when
+    /// there is none or it is still running. This frees nothing: the caller
+    /// drops what it gets after it has let go of the writer position.
+    pub(crate) fn finish(&mut self) -> Result<Option<Finished>> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        let Some(flight) = &self.flight else {
+            return Ok(None);
+        };
+        match flight.job.try_lock() {
+            Ok(job) if job.failed || job.done() => (),
+            Ok(_) | Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => {
+                self.stopped = true;
+                return Err(Error::Stopped);
+            }
+        }
+        self.complete()
+            .inspect_err(|_| self.stopped = true)
+            .map(Some)
+    }
+
+    /// Run whatever is left of the checkpoint in flight and finish it.
+    pub(crate) fn land(&mut self, pager: &Pager) -> Result<Option<Finished>> {
+        while self.advance(pager)? {}
+        self.finish()
+    }
+
+    /// Move the books from the old anchor to the new one. Both anchors are
+    /// durable, so everything counted from the old one is history.
+    fn complete(&mut self) -> Result<Finished> {
+        let Some(flight) = self.flight.take() else {
+            return Err(Error::Corrupt("no checkpoint in flight"));
+        };
+        let mut job = flight::hold(&flight.job)?;
+        if job.failed || !job.done() {
+            return Err(job.error.take().unwrap_or(Error::Stopped));
+        }
+        if job.anchor.live != flight.base || job.arena.live != flight.base {
+            return Err(Error::Corrupt("checkpoint wrote another number of pages"));
+        }
+        // Every frozen node now has the address its checkpoint gave it.
+        // The live tree takes those in place of the nodes, and the nodes
+        // that edits replaced give up their slots, as the same edits
+        // replayed from the new anchor would retire them.
+        let settled = self.current.settle()?;
+        if settled.dirty_count() != self.current.fresh_count() {
+            return Err(Error::Corrupt("settling changed the pages to write"));
+        }
+        let expected = self.retired.len() as u64 + flight.blocks;
+        self.retired
+            .try_reserve(flight.blocks as usize)
+            .map_err(|_| {
+                Error::Pressure(crate::Pressure::Retirements {
+                    additional: flight.blocks as usize,
+                })
+            })?;
+        for node in &flight.replaced {
+            node.slots(&mut self.retired)?;
+        }
+        if self.retired.len() as u64 != expected {
+            return Err(Error::Corrupt("replaced nodes sealed in another shape"));
+        }
+        self.arena = std::mem::take(&mut job.arena);
+        self.anchor = job.anchor;
+        self.peak = flight.peak;
+        let frozen = std::mem::take(&mut job.tree);
+        let live = std::mem::replace(&mut self.current, settled.clone());
+        drop(job);
+        Ok(Finished {
+            tree: settled,
+            spent: Spent::new(frozen, live, flight.replaced),
+        })
     }
 
     /// The caller must publish the returned disk tree in place of all
@@ -727,7 +1007,13 @@ impl Storage {
         if self.private.strong_count() != 0 {
             return Err(Error::Busy);
         }
-        if self.pending() {
+        // A checkpoint in flight lands first. Its leftovers are freed here:
+        // this caller waits for page writes and barriers in any case.
+        drop(self.land(pager)?);
+        // One that landed left its anchor inside the chain. Start another
+        // chain even when nothing was committed since. Maintenance and
+        // trimming need the log at its start.
+        if self.pending() || self.log_used() != 0 {
             pager.retire(&self.retired);
             let sealed = if self.exact {
                 self.checkpoint_exact(pager)
@@ -910,18 +1196,18 @@ impl Prepared<'_> {
             };
             slots = slots.max(live + plan.tree.height().max(extra));
         }
+        let pressure = |additional| Error::Pressure(crate::Pressure::Retirements { additional });
         storage
             .retired
             .try_reserve(plan.retired.len())
-            .map_err(|_| {
-                Error::Pressure(crate::Pressure::Retirements {
-                    additional: plan.retired.len(),
-                })
-            })?;
-        match storage
-            .log
-            .ensure(storage.device.as_ref(), storage.limits, slots, bytes)
-        {
+            .map_err(|_| pressure(plan.retired.len()))?;
+        if let Some(flight) = &mut storage.flight {
+            flight
+                .replaced
+                .try_reserve(plan.replaced.len())
+                .map_err(|_| pressure(plan.replaced.len()))?;
+        }
+        match storage.ensure(slots, bytes) {
             Ok(()) => (),
             Err(e @ Error::Pressure(_)) => return Err(e),
             Err(e) => {
@@ -943,6 +1229,12 @@ impl Prepared<'_> {
         }
         storage.groups += 1;
         storage.peak = storage.peak.max(live);
+        if let Some(flight) = &mut storage.flight {
+            flight.peak = flight.peak.max(live);
+            flight.blocks += plan.replaced.iter().map(Frozen::blocks).sum::<u64>();
+            flight.bytes += plan.replaced.iter().map(Frozen::bytes).sum::<usize>();
+            flight.replaced.extend(plan.replaced);
+        }
         storage.retired.extend(plan.retired);
         storage.current = plan.tree;
         Ok((storage.current.clone(), plan.built))

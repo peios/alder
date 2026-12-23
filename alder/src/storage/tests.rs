@@ -8,6 +8,7 @@ mod compact;
 mod deferred;
 mod exact;
 mod extended;
+mod flight;
 mod index;
 mod overlap;
 mod packing;

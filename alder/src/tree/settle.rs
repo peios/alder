@@ -28,16 +28,20 @@ impl Frozen {
         }
     }
 
+    /// Bytes charged for this node alone. The frozen tree holds a replaced
+    /// node until its checkpoint finishes, so its memory is still in use
+    /// though the live tree no longer counts it.
+    pub(crate) fn bytes(&self) -> usize {
+        let below = match &self.0.kind {
+            NodeKind::Leaf(leaf) => leaf.suffixes.iter().map(|s| s.cost().1).sum(),
+            NodeKind::Branch(edges) => edges.shared(),
+        };
+        self.0.memory - below
+    }
+
     /// The slots that left the tree with this node. A new leaf that kept a
     /// resident value holds it in memory and writes its chain again, so the
     /// old chain goes with the old page.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "storage retires these once edits overlap a checkpoint"
-        )
-    )]
     pub(crate) fn slots(&self, out: &mut Vec<u64>) -> Result<()> {
         let sealed = self
             .0

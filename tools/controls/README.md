@@ -9,6 +9,10 @@ The controls named `cut-` and `exact-` cover a checkpoint that is cut while
 edits carry on. They break one rule of its bookkeeping at a time, such as
 retiring every block written for a replaced node.
 
+The controls named `flight-` cover a checkpoint that commits overlap. They
+remove one barrier from its job, reorder one of its steps, or drop one of
+the rules that tie it to the commits beside it.
+
 ## Run the controls
 
 Run this from any directory in the repository. It needs the same toolchain as

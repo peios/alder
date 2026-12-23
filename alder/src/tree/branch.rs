@@ -179,6 +179,11 @@ impl Branch {
         run.recount(epoch);
     }
 
+    /// Bytes charged to the nodes below this branch.
+    pub(super) fn shared(&self) -> usize {
+        self.runs.iter().map(|r| r.shared).sum()
+    }
+
     /// Replace links run by run, where `next` gives a replacement. A run
     /// with nothing below it from before `epoch` is passed over unread, and a
     /// changed run is counted once.

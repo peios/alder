@@ -26,6 +26,7 @@ ENGINE = "alder/src/engine.rs"
 COMMIT = "alder/src/commit.rs"
 DEVICE = "alder/src/device.rs"
 ARENA = "alder/src/storage/arena.rs"
+FLIGHT = "alder/src/storage/flight.rs"
 TREE = "alder/src/tree.rs"
 BLOB = "alder/src/tree/blob.rs"
 BRANCH = "alder/src/tree/branch.rs"
@@ -419,6 +420,95 @@ CONTROLS = [
         "pages are written before the cut of a checkpoint that cannot claim them",
         STORAGE,
         ("            && !self.exact\n", ""),
+    ),
+    # A checkpoint that commits overlap: the cut, the steps of its job and the finish.
+    control(
+        "flight-witness-unconfirmed",
+        "a cut leaves a weak log tail unconfirmed behind the anchor it starts",
+        STORAGE,
+        ("        self.log.flush(d)?;\n        // A second anchor left", "        // A second anchor left"),
+    ),
+    control(
+        "flight-deferred-anchor-unconfirmed",
+        "a cut leaves a deferred second anchor to the barriers of its job",
+        STORAGE,
+        ("        if self.exposed {\n            d.sync_contents(FileId::Data)?;\n"
+         "            self.exposed = false;\n        }\n        let generation",
+         "        let generation"),
+    ),
+    control(
+        "flight-pages-without-barrier",
+        "the job writes its first anchor before a barrier covers its pages",
+        FLIGHT,
+        ("            Step::DataBarrier => {\n                d.sync_contents(FileId::Data)?;\n",
+         "            Step::DataBarrier => {\n"),
+    ),
+    control(
+        "flight-first-anchor-without-barrier",
+        "the job writes its second anchor while the first may be torn",
+        FLIGHT,
+        ("            Step::FirstBarrier => {\n                d.sync_contents(FileId::Data)?;\n",
+         "            Step::FirstBarrier => {\n"),
+    ),
+    control(
+        "flight-retired-freed-before-pages",
+        "the job writes its pages over slots that the durable anchor still names",
+        FLIGHT,
+        ("                self.anchor.root = self.arena.seal(d, self.slots, &self.tree, mode)?;\n"
+         "                self.arena.release(&self.retired)?;\n",
+         "                self.arena.release(&self.retired)?;\n"
+         "                self.anchor.root = self.arena.seal(d, self.slots, &self.tree, mode)?;\n"),
+    ),
+    control(
+        "flight-failed-step-retried",
+        "a job goes on to its anchors after one of its barriers failed",
+        FLIGHT,
+        (".inspect_err(|_| self.failed = true)?;", "?;"),
+    ),
+    control(
+        "flight-growth-failure-ignored",
+        "a failed barrier of a growing commit does not stop the checkpoint in flight",
+        STORAGE,
+        ("            .inspect_err(|e| job.failed = !matches!(e, Error::Pressure(_)))\n", ""),
+    ),
+    control(
+        "flight-full-disk-fails-checkpoint",
+        "a commit refused for lack of space fails the checkpoint in flight",
+        STORAGE,
+        ("job.failed = !matches!(e, Error::Pressure(_))", "job.failed = true"),
+    ),
+    control(
+        "flight-replaced-bytes-forgotten",
+        "frozen nodes replaced by earlier groups stop counting against the dirty budget",
+        STORAGE,
+        ("            flight.bytes += plan.replaced.iter().map(Frozen::bytes).sum::<usize>();\n", ""),
+    ),
+    control(
+        "flight-replaced-bytes-of-group-free",
+        "a group is admitted without the frozen nodes it replaces",
+        STORAGE,
+        ("kept = flight.bytes + plan.replaced.iter().map(Frozen::bytes).sum::<usize>();",
+         "kept = flight.bytes;"),
+    ),
+    control(
+        "flight-peak-not-followed",
+        "the finish starts the next provision from the cut, below the peak since",
+        STORAGE,
+        ("            flight.peak = flight.peak.max(live);\n", ""),
+    ),
+    control(
+        "flight-log-left-inside-chain",
+        "a blocking checkpoint with nothing to write leaves the log away from its start",
+        STORAGE,
+        ("        if self.pending() || self.log_used() != 0 {\n            pager.retire",
+         "        if self.pending() {\n            pager.retire"),
+    ),
+    control(
+        "flight-maintenance-inside-chain",
+        "maintenance starts while the anchor sits inside a log chain",
+        PRIVATE,
+        ("        if self.pending()\n            || self.log_used() != 0\n",
+         "        if self.pending()\n"),
     ),
 ]
 

@@ -39,6 +39,21 @@ fn resident_blocks(link: &Link) -> u64 {
     }
 }
 
+/// Bytes charged to each distinct node under this link, itself excluded
+/// from its parent's share.
+fn own_bytes(link: &Link, seen: &mut BTreeSet<usize>) -> usize {
+    let Link::Dirty(node) = link else { return 0 };
+    if !seen.insert(Arc::as_ptr(node) as usize) {
+        return 0;
+    }
+    let below: Vec<&Link> = match &node.kind {
+        NodeKind::Branch(edges) => edges.iter().map(|e| &e.target).collect(),
+        NodeKind::Leaf(leaf) => leaf.suffixes.iter().collect(),
+    };
+    let shared: usize = below.iter().map(|l| l.cost().1).sum();
+    node.memory - shared + below.into_iter().map(|l| own_bytes(l, seen)).sum::<usize>()
+}
+
 #[derive(Default)]
 struct Totals {
     /// Frozen nodes that an edit replaced before their checkpoint settled.
@@ -121,6 +136,18 @@ impl Overlap {
             self.buffers.collect(old, 32 << 20);
         }
         let root = root.expect("sealed");
+
+        // While the checkpoint is in flight both trees are in memory. The
+        // live tree's charge and that of the replaced nodes cover exactly
+        // the nodes the two hold between them.
+        let mut seen = BTreeSet::new();
+        let held = [&frozen, &live]
+            .into_iter()
+            .filter_map(|t| t.root.as_ref())
+            .map(|link| own_bytes(link, &mut seen))
+            .sum::<usize>();
+        let charged = live.memory() + replaced.iter().map(Frozen::bytes).sum::<usize>();
+        assert_eq!(charged, held, "charge during the overlap");
 
         let settled = live.settle().unwrap();
         assert_eq!(settled.dirty_count(), settled.fresh_count());

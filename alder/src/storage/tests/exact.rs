@@ -5,9 +5,9 @@ use crate::range::Interval;
 use crate::tree::Chunk;
 use std::collections::BTreeMap;
 
-type Rows = BTreeMap<Bytes, Bytes>;
+pub(super) type Rows = BTreeMap<Bytes, Bytes>;
 
-fn scan(t: &Trial) -> Rows {
+pub(super) fn scan(t: &Trial) -> Rows {
     let all = Chunk {
         reverse: false,
         keys_only: false,
@@ -20,7 +20,7 @@ fn scan(t: &Trial) -> Rows {
         .collect()
 }
 
-fn apply(rows: &mut Rows, edits: &Changes) {
+pub(super) fn apply(rows: &mut Rows, edits: &Changes) {
     for (k, v) in edits {
         match v {
             Some(v) => rows.insert(k.clone(), v.clone()),
@@ -31,7 +31,7 @@ fn apply(rows: &mut Rows, edits: &Changes) {
 
 /// Short keys, keys that end at and beyond one segment, and values on both
 /// sides of the inline limit and of one overflow block.
-fn changes(seed: &mut u64) -> Changes {
+pub(super) fn changes(seed: &mut u64) -> Changes {
     let mut next = || {
         *seed = seed
             .wrapping_mul(6364136223846793005)
