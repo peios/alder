@@ -48,6 +48,8 @@ class Run:
     end: int = 0
     checkpoints: list[dict] = field(default_factory=list)
     rotations: list[int] = field(default_factory=list)
+    cuts: list[int] = field(default_factory=list)
+    settles: list[int] = field(default_factory=list)
     appends: list[int] = field(default_factory=list)
     weak_appends: list[int] = field(default_factory=list)
     writes: list[tuple[int, int, int]] = field(default_factory=list)
@@ -104,6 +106,9 @@ def load(path: Path, name: str, rate: int) -> Run:
             run.checkpoints[-1].update(discarded=int(f[1]), retry=int(f[3]), reason=f[5])
         elif kind == "rotate":
             run.rotations.append(int(f[1]))
+        elif kind == "settle":
+            run.cuts.append(int(f[1]))
+            run.settles.append(int(f[2]))
         elif kind == "append":
             (run.appends if f[2] == "true" else run.weak_appends).append(int(f[1]))
     if not run.start or not run.end:
@@ -190,6 +195,11 @@ def describe(case: str, build: str, runs: list[Run], rows: list[dict]) -> None:
                  ["Attempt repeated after it", str(len(retried)), *spread(retried, 1e3, 1)]]
     if not checkpoints:
         extra = []
+    cuts = [ns for run in runs for ns in run.cuts]
+    settles = [ns for run in runs for ns in run.settles]
+    if cuts:
+        extra += [["Cut before an exact checkpoint", str(len(cuts)), *spread(cuts, 1e3, 1)],
+                  ["Settling after it", str(len(settles)), *spread(settles, 1e3, 1)]]
     rotations = [ns for run in runs for ns in run.rotations]
     appends = [ns for run in runs for ns in run.appends]
     weak = [ns for run in runs for ns in run.weak_appends]

@@ -50,6 +50,7 @@ record of the process.
 | `cp` | Start, time in storage, whole writer hold, what asked for the checkpoint |
 | `pressure` | Start, the attempt discarded before the checkpoint, the checkpoint, the repeated attempt, requests in the group, reason |
 | `rotate` | Start and length of the wait for readers when a commit ends a bank |
+| `settle` | Start, the cut and the settling of a checkpoint taken with `exact=true` |
 | `append` | Start, length, and whether the group was durable, for the log write of one commit group |
 | `confirm` | Start, length and kind of each witness update |
 | `w`, `r` | Request index, how late it started, and latency from its planned arrival. Every write, and each read over 1 ms |
