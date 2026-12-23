@@ -845,6 +845,53 @@ fn overlapped_interruptions(layout: LogLayout) {
     assert!(first > 1800 && again > 3000 && later > 3000);
 }
 
+/// Every device call of a history with three overlapped checkpoints fails in turn: inside a cut,
+/// inside each step that a commit takes for the checkpoint, inside a commit between two steps,
+/// and inside a call or a commit that has to land the checkpoint first. The commit whose turn
+/// met the failure has written nothing, so it must be refused outright.
+#[test]
+fn failures_beside_an_overlapped_checkpoint_tell_the_truth_about_the_commit() {
+    overlapped_failures(Compact);
+}
+
+#[test]
+fn extended_log_failures_beside_an_overlapped_checkpoint_tell_the_truth() {
+    overlapped_failures(Extended);
+}
+
+fn overlapped_failures(layout: LogLayout) {
+    let seen = fail_each_call_in(
+        &overlapping(layout),
+        &[
+            Op::Fill(1),
+            Op::Fill(2),
+            Op::Commit(1, Durable),
+            Op::Commit(3, Process),
+            Op::Commit(4, Volatile),
+            Op::Commit(8, Process),
+            Op::Commit(5, Durable),
+            Op::Commit(6, Process),
+            Op::Commit(7, Process),
+            Op::Fill(3),
+            Op::Fill(4),
+            Op::Commit(11, Process),
+            Op::Checkpoint,
+            Op::Fill(5),
+            Op::Fill(6),
+            Op::Commit(13, Durable),
+            Op::Fill(7),
+            Op::Fill(8),
+            Op::Commit(14, Durable),
+        ],
+        true,
+    );
+    assert!(seen.failed > 100 && seen.unknown > 20, "{seen:?}");
+    assert!(
+        seen.kept > 0 && seen.lost > 0 && seen.refused > 0,
+        "{seen:?}"
+    );
+}
+
 /// Names the case being checked if the check panics.
 struct Checking<T: std::fmt::Debug>(T);
 
@@ -976,6 +1023,12 @@ struct Outcomes {
 /// Fails each device call made by `ops` in turn. Every error is checked against what storage may
 /// then hold, and a refusal which leaves the database running must be safe to retry.
 fn fail_each_call(options: &Options, ops: &[Op]) -> Outcomes {
+    fail_each_call_in(options, ops, false)
+}
+
+/// [`fail_each_call`], with commits overlapping checkpoints if `overlap`. The fault device takes
+/// calls from one thread, so a failed step of such a checkpoint falls at the start of a commit.
+fn fail_each_call_in(options: &Options, ops: &[Op], overlap: bool) -> Outcomes {
     let (image, state) = base(options);
     // Recreating `extra` changes key order and sometimes the number of pages.
     // Start a separate ID stream at the same point on every pass, even for
@@ -983,6 +1036,7 @@ fn fail_each_call(options: &Options, ops: &[Op]) -> Outcomes {
     let seed = crate::campaign::store_id().unwrap();
     let begin = || {
         let mut run = Run::from_base(&image, &state, options);
+        run.db.overlapped_checkpoints(overlap).unwrap();
         run.quiet = true;
         run
     };

@@ -148,6 +148,12 @@ def load(path: Path, name: str, rate: int) -> Run:
             (run.appends if f[2] == "true" else run.weak_appends).append(int(f[1]))
     if not run.start or not run.end:
         raise SystemExit(f"{path}: no timed window")
+    if run.overlap:
+        # With `overlap=true` the pause target is ignored. What the engine asks for at
+        # that place is the blocking checkpoint that returns the log to its start.
+        for row in run.checkpoints:
+            if row["cause"] == "pause":
+                row["cause"] = "log bound"
     return run
 
 

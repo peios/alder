@@ -387,7 +387,11 @@ fn a_cut_waits_for_a_reader_still_inside_a_page() {
             }
         })
     };
-    // The commit that cuts does not return while the reader is inside.
+    // The first commit returns, however long it takes. The second cuts,
+    // and does not return while the reader is inside.
+    while progress.load(Relaxed) == 0 {
+        thread::sleep(Duration::from_millis(1));
+    }
     let mut seen = (0, 0);
     while seen.1 < 30 {
         thread::sleep(Duration::from_millis(10));
@@ -415,6 +419,29 @@ fn a_cut_waits_for_a_reader_still_inside_a_page() {
     run.check();
     run.db.verify().unwrap();
     run.recover(Survivors::Nothing);
+}
+
+/// The dirty budget stops paying for the frozen nodes at the finish, so
+/// the tree that readers are given must let go of them then, and not
+/// when the next commit happens to replace it. The frozen tree itself is
+/// freed once the writer position is.
+#[test]
+fn the_finish_takes_readers_off_the_frozen_nodes() {
+    let mut run = Run::new(256 << 10, Duration::from_millis(5));
+    run.until_in_flight();
+    let frozen = {
+        let view = run.db.inner.visible.read().unwrap();
+        view.tree.dirty_count() - view.tree.fresh_count()
+    };
+    assert!(frozen > 0, "the tree holds nothing from before the cut");
+    // No commit follows the landing.
+    run.db.verify().unwrap();
+    assert!(!run.in_flight());
+    let view = run.db.inner.visible.read().unwrap();
+    assert_eq!(view.tree.dirty_count(), view.tree.fresh_count());
+    drop(view);
+    assert_eq!(run.db.inner.replaced(), 0);
+    run.check();
 }
 
 #[test]

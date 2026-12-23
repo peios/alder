@@ -531,6 +531,32 @@ CONTROLS = [
         ENGINE,
         ("        db.land(storage)?;\n        storage.verify()", "        storage.verify()"),
     ),
+    control(
+        "flight-finish-keeps-frozen-nodes",
+        "after the finish, readers keep frozen nodes that the dirty budget no longer pays for",
+        ENGINE,
+        ("        let old = std::mem::replace(&mut view.tree, done.tree);\n"
+         "        view.refresh(storage);\n        drop(view);\n        self.replaced",
+         "        let old = done.tree;\n"
+         "        view.refresh(storage);\n        drop(view);\n        self.replaced"),
+    ),
+    # The thread ends within microseconds of the close either way, so the test catches this
+    # only because the closing thread looks first. If it is ever reported missed, run it again.
+    control(
+        "flight-close-leaves-thread",
+        "closing returns while the checkpoint thread still holds the device",
+        ENGINE,
+        ("        if let Some(thread) = runner.take() {\n            let _ = thread.join();\n"
+         "        }\n    }\n}\n\nimpl Drop for Writer",
+         "        drop(runner.take());\n    }\n}\n\nimpl Drop for Writer"),
+    ),
+    control(
+        "flight-failed-step-unreported",
+        "a commit whose turn met a failed step of the checkpoint in flight is not told why",
+        COMMIT,
+        ("                    Err(e) => self.conclude(&mut jobs, &writer, Err(e)),\n",
+         "                    Err(_) => self.conclude(&mut jobs, &writer, Err(Error::Stopped)),\n"),
+    ),
 ]
 
 

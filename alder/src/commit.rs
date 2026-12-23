@@ -635,12 +635,16 @@ impl Inner {
         }
         match self.lock_writer() {
             Ok(mut writer) => {
-                // A failure here stops the instance, and the group below
-                // then reports that to each caller.
-                if let Some(storage) = writer.as_mut() {
-                    let _ = self.tend(storage);
+                let tended = writer.as_mut().map_or(Ok(()), |d| self.tend(d));
+                match tended {
+                    Ok(()) => {
+                        self.process(&mut jobs, &mut writer, &mut turn.1, &waiting, try_batch)
+                    }
+                    // A step of the checkpoint in flight failed, or one
+                    // that failed on its thread was found. The instance
+                    // has stopped and this group has written nothing.
+                    Err(e) => self.conclude(&mut jobs, &writer, Err(e)),
                 }
-                self.process(&mut jobs, &mut writer, &mut turn.1, &waiting, try_batch);
                 // Admission has reopened. Serve the finite set of callers
                 // paused by this turn before the next publisher takes over.
                 // Never hold the queue or require a receiver to be scheduled
@@ -708,6 +712,12 @@ impl Inner {
             self.process(b, disk, buffers, waiting, false);
             return;
         }
+        self.conclude(jobs, disk, result);
+    }
+
+    /// Give every caller of a group its outcome and end its lease. After a
+    /// failure only the first caller learns the cause.
+    fn conclude(&self, jobs: &mut [Request], disk: &Option<Storage>, result: Result<()>) {
         if let Err(e) = result {
             // An unsuccessful attempt can still have provisioned space.
             if let Some(storage) = disk.as_ref().filter(|s| !s.stopped()) {
@@ -763,7 +773,9 @@ impl Inner {
                 && let Some(storage) = disk.as_mut().filter(|s| s.due())
             {
                 // The pause target wants the dirty pages written before
-                // they take longer than it allows. Decide again afterwards.
+                // they take longer than it allows. Or, beside overlapped
+                // checkpoints, the log has grown to its bound and only a
+                // blocking one moves it back. Decide again afterwards.
                 drop(view);
                 drop(group);
                 self.checkpoint(storage)?;
