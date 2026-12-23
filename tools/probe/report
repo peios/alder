@@ -266,13 +266,15 @@ def compare(case: str, a: str, b: str, runs: dict, rows: dict) -> None:
         ])
     table(["Per-run value", "pairs", f"median, {a}", f"median, {b}", "median ratio",
            "ratio range", f"{b} lower"], body)
+    # `write_bytes` is not used. With large checkpoints it came to two to
+    # three times what the same run passed to `write`.
     written = {}
     for build in (a, b):
         cells = [rows[case, build][r] for r in rounds]
         written[build] = statistics.median(
-            int(c["write_bytes"]) for c in cells) if "write_bytes" in cells[0] else None
+            int(c["submitted_bytes"]) for c in cells) if "submitted_bytes" in cells[0] else None
     if all(written.values()):
-        print(f"- Median bytes written per run: {written[a] / 1e6:.1f} MB for {a}, "
+        print(f"- Median bytes passed to `write` per run: {written[a] / 1e6:.1f} MB for {a}, "
               f"{written[b] / 1e6:.1f} MB for {b}.\n")
 
 
