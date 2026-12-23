@@ -31,8 +31,8 @@
 //!   provisioned range is rejected rather than extending the file sparsely.
 //! - **Provisioning.** [`Device::grow`] reserves space before the range
 //!   becomes usable: `ftruncate` then `fallocate` on Linux and Android,
-//!   explicit zero-filling where `fallocate` is unsupported and on other Unix
-//!   systems. Nothing is usable until `grow` returns successfully.
+//!   explicit zero-filling where `fallocate` is unsupported, on NTFS and on
+//!   other Unix systems. Nothing is usable until `grow` returns successfully.
 //! - **Barriers.** [`Device::sync`] is a full `fsync` (`sync_all`), covering
 //!   data and length changes. On Linux, log confirmations and checkpoint
 //!   writes inside a previously synced allocation use `fdatasync`.
@@ -49,13 +49,15 @@
 //!   [`Files::open`] refuses the database unless told to accept it. A note
 //!   from another boot or about other files is stale and is removed.
 //!
-//! Power cuts have been tested on ext4 and XFS only. On copy-on-write
+//! Power cuts have been tested on eight Linux filesystems, and only ext4, XFS
+//! and overlayfs on ext4 passed every part of that test. On copy-on-write
 //! filesystems such as ZFS and btrfs a successful reservation does not
 //! guarantee that a later overwrite succeeds: a full filesystem fails the
 //! write and poisons the instance. Not qualified: network filesystems (lock
 //! semantics and `fallocate` vary) and the Windows backend, which has been
 //! cross-compiled but needs runtime and storage qualification. The Learn page
-//! on file systems lists what `tools/fsqual` found on each one.
+//! on file systems lists what `tools/powercut` and `tools/fsqual` found on
+//! each one.
 
 use std::fmt;
 use std::fs::File;
@@ -838,6 +840,7 @@ mod sys {
             loop {
                 let reserve = rustix::fs::FallocateFlags::empty();
                 match rustix::fs::fallocate(file, reserve, from, to - from) {
+                    Ok(()) if written_when_reserved(file_system(file)?) => break,
                     Ok(()) => return Ok(()),
                     Err(rustix::io::Errno::INTR) => continue,
                     Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => break,
@@ -846,6 +849,30 @@ mod sys {
             }
         }
         zero_fill(file, from, to)
+    }
+
+    /// The type of the filesystem that holds `file`, as `statfs` names it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn file_system(file: &File) -> io::Result<u64> {
+        // The width and sign of the field differ between targets.
+        #[allow(clippy::unnecessary_cast)]
+        Ok(rustix::fs::fstatfs(file)?.f_type as u64)
+    }
+
+    /// Whether a reserved range must also be written before it is used.
+    ///
+    /// NTFS records how far each file has been written and reads everything
+    /// beyond that as zeros. The Linux driver can report a sync as done
+    /// before that record is on the disk, so a power cut loses data which
+    /// the sync covered. Writing the range when it is reserved moves the
+    /// record to the end of the file before anything depends on it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn written_when_reserved(file_system: u64) -> bool {
+        // The `ntfs3` driver, which the power-cut rig tested, reports the
+        // first. Other NTFS drivers in the kernel report the second.
+        const NTFS3: u64 = 0x7366_746e;
+        const NTFS: u64 = 0x5346_544e;
+        matches!(file_system, NTFS3 | NTFS)
     }
 
     /// Writes zeros over `from..to`; allocates on filesystems that do not
@@ -1272,6 +1299,30 @@ mod tests {
         assert!(contents[4..].iter().all(|&byte| byte == 0));
         sys::zero_fill(&file, to, to).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), to);
+    }
+
+    /// Only NTFS has its reservations written. Elsewhere a growth must stay
+    /// a reservation, which costs no writes.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn only_ntfs_reservations_are_written() {
+        // What `statfs` gives for a mounted `ntfs3` volume on Linux 7.0.
+        assert!(sys::written_when_reserved(0x7366_746e));
+        assert!(sys::written_when_reserved(0x5346_544e));
+        let others = [
+            ("ext4", 0xef53),
+            ("XFS", 0x5846_5342),
+            ("btrfs", 0x9123_683e),
+            ("tmpfs", 0x0102_1994),
+            ("overlay", 0x794c_7630),
+            ("ZFS", 0x2fc1_2fc1),
+            ("f2fs", 0xf2f5_2010),
+            ("exFAT", 0x2011_bab0),
+            ("FUSE", 0x6573_5546),
+        ];
+        for (name, magic) in others {
+            assert!(!sys::written_when_reserved(magic), "{name}");
+        }
     }
 
     #[test]
