@@ -30,9 +30,9 @@
 //!   short transfers and interruptions are retried, and an access outside the
 //!   provisioned range is rejected rather than extending the file sparsely.
 //! - **Provisioning.** [`Device::grow`] reserves space before the range
-//!   becomes usable: `fallocate` on Linux and Android, explicit zero-filling
-//!   where that is unsupported and on other Unix systems. Nothing is usable
-//!   until `grow` returns successfully.
+//!   becomes usable: `ftruncate` then `fallocate` on Linux and Android,
+//!   explicit zero-filling where `fallocate` is unsupported and on other Unix
+//!   systems. Nothing is usable until `grow` returns successfully.
 //! - **Barriers.** [`Device::sync`] is a full `fsync` (`sync_all`), covering
 //!   data and length changes. On Linux, log confirmations and checkpoint
 //!   writes inside a previously synced allocation use `fdatasync`.
@@ -829,13 +829,20 @@ mod sys {
     /// Reserves `from..to`, extending the file to `to`.
     pub(super) fn allocate(file: &File, from: u64, to: u64) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        loop {
-            match rustix::fs::fallocate(file, rustix::fs::FallocateFlags::empty(), from, to - from)
-            {
-                Ok(()) => return Ok(()),
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => break,
-                Err(error) => return Err(error.into()),
+        {
+            // The length is set first, and by itself. ZFS keeps a length
+            // through a power cut only if `ftruncate` set it: the one that
+            // `fallocate` sets is not in its intent log, so the `fsync` that
+            // follows a growth would not make it durable.
+            file.set_len(to)?;
+            loop {
+                let reserve = rustix::fs::FallocateFlags::empty();
+                match rustix::fs::fallocate(file, reserve, from, to - from) {
+                    Ok(()) => return Ok(()),
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => break,
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
         zero_fill(file, from, to)
