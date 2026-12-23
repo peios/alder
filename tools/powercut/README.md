@@ -190,7 +190,9 @@ change to the log format.
 
 - QEMU runs under TCG with two processors unless `ACCEL` says otherwise.
   Timing differs from real hardware, so races that need a particular
-  schedule may not occur.
+  schedule may not occur. One did not: on NTFS a build that reserved new
+  space without writing it lost committed data in every campaign under
+  `ACCEL=kvm` and in none under TCG. Run NTFS with `ACCEL=kvm`.
 - Tears happen only inside the range being written. The rig does not damage
   neighbouring blocks.
 - The disk never lies about a flush, misdirects a write or returns an error.

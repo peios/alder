@@ -32,28 +32,102 @@ OpenZFS 2.4.1. Each file system was new and local.
 
 | File system | Alder's tests | Power cuts | Full file system |
 |---|---|---|---|
-| ext4 | Pass | Tested | Growth stops with `StorageFull` |
-| XFS | Pass | Tested | Growth stops with `StorageFull` |
-| overlayfs over ext4 | Pass | Not tested | Growth stops with `StorageFull` |
-| f2fs | Pass | Not tested | Growth stops with `StorageFull` |
-| NTFS, with the `ntfs3` driver | Pass | Not tested | Growth stops with `StorageFull` |
-| exFAT | Pass, except four that need links | Not tested | Growth stops with `StorageFull` |
+| ext4 | Pass | Passed | Growth stops with `StorageFull` |
+| XFS | Pass | Passed | Growth stops with `StorageFull` |
+| overlayfs over ext4 | Pass | Passed | Growth stops with `StorageFull` |
+| ZFS | Pass, except one that checks the reservation | No loss found, with a gap | The database stops |
+| btrfs | Pass | No loss found, with a gap | The database stops |
+| NTFS, with the `ntfs3` driver | Pass | Failed: some images would not mount | Growth stops with `StorageFull` |
+| f2fs | Pass | Failed: lost data | Growth stops with `StorageFull` |
+| exFAT | Pass, except four that need links | Failed: I/O errors | Growth stops with `StorageFull` |
+| ext3 | Pass | Not tested | Growth stops with `StorageFull` |
+| ext2 | Pass | Not tested | Growth stops with `StorageFull` |
+| JFS | Pass | Not tested | Growth stops with `StorageFull` |
+| UDF | Pass | Not tested | Growth stops with `StorageFull` |
+| FAT32 | Pass, except four that need links | Not tested | Growth stops with `StorageFull` |
+| NILFS2 | Pass | Not tested | The database stops |
 | tmpfs | Pass | Nothing survives a restart | Growth stops with `StorageFull` |
-| ZFS | Pass, except one that checks the reservation | Not tested | The database stops |
-| btrfs | Pass | Not tested | The database stops |
 
 - **Alder's tests** are the whole test suite, run with its files on that
   file system.
-- **Power cuts** means a campaign that cuts power at recorded points, tears
-  the last writes and recovers every resulting image. Only ext4 and XFS have
-  been through it. Until another file system has, don't rely on it to keep
-  committed data through a power failure.
+- **Power cuts** is the result of the campaign that the next section
+  describes.
 - **Full file system** is what happens when the file system has no space
   left and the database keeps committing.
 
-A file system that isn't listed hasn't been tested. That includes network
-file systems such as NFS and SMB, and thinly provisioned disks below any
-file system.
+For data that must survive a power failure, use ext4, XFS, or overlayfs
+over ext4.
+
+A file system that isn't listed hasn't been tested. That includes NFS and
+SMB, and thinly provisioned disks below any file system.
+
+Three notes on the table:
+
+- FAT32 can't hold a file of 4 GiB or more, so a database on it can't grow
+  past that.
+- NILFS2 frees space with a cleaner process, which wasn't running in the
+  test. With it, a full file system may behave differently.
+- 9p, which shares a directory of a host with a virtual machine, doesn't
+  work. A second open of a database that was already open succeeded, so the
+  lock protects nothing, and an existing database failed to open. Don't keep
+  a database on it.
+
+## Power cuts
+
+The campaign records every write and flush that a workload sends to the
+disk. It then builds the disk as a power cut could have left it and
+recovers each of those images. It makes several kinds of image at each
+point between two flushes:
+
+- one that lost every write since the last flush
+- one that kept them all
+- several that kept only some of them, or only part of one write
+
+An image fails when the file system mounts but Alder can't open the
+database, or opens it without a commit that it had reported as durable.
+
+| File system | Images | Failed | Would not mount |
+|---|---|---|---|
+| ext4 | 12,000 | 0 | 0 |
+| overlayfs over ext4 | 13,089 | 0 | 0 |
+| XFS | 10,578 | 0 | 23 |
+| btrfs | 18,848 | 0 | 123 |
+| ZFS | 9,558 | 0 | 0 |
+| NTFS | 10,404 | 0 | 280 |
+| f2fs | 8,976 | 206 | 0 |
+| exFAT | 10,381 | 39 | 0 |
+
+An image that would not mount is the file system's own loss, and Alder
+never saw it. On XFS and btrfs every one of them had kept only some of the
+last writes. The campaign allows a file system other than ext4 to refuse up
+to 2% of its images.
+
+A further run on NTFS, f2fs, and exFAT cut the power a second time, while
+the database recovered from a first cut, and kept no partial writes at
+either cut. The notes below call this two clean cuts.
+
+The campaign also checks itself. It runs three builds of Alder that each
+leave out one flush, and it must find a failure in every one of them.
+
+- **ext4, XFS, and overlayfs over ext4** passed: no image failed, and all
+  three checks found their failures.
+- **ZFS and btrfs** had no failed image, but one of the three checks found
+  nothing on them. The campaign therefore can't show on these two that the
+  flush which that check leaves out does its work. The other two checks
+  found their failures.
+- **NTFS** had no failed image, but 2.7% of its images would not mount,
+  which is more than the campaign allows. After two clean cuts, 3 of 713
+  images would not mount. Alder writes zeros to new space on NTFS, which
+  makes growth slower there. Without that, a power cut lost committed data.
+- **f2fs** failed. No image failed after a single cut that lost all of the
+  writes since the last flush or kept all of them. Nearly every failed image
+  came from a cut that kept only some of them. After two clean cuts, 1 of
+  400 images had lost data. In the same run, one image made the kernel fail
+  while it mounted the file system. The cause hasn't been found.
+- **exFAT** failed. The file system returned I/O errors on the failed
+  images, sometimes only when the database was written to after it had
+  recovered. That happened after a single clean cut too, on 5 of 311
+  images. exFAT has no journal.
 
 ## ZFS and btrfs
 
