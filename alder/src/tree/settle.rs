@@ -94,11 +94,7 @@ impl Link {
         let next = match &node.kind {
             NodeKind::Branch(branch) => {
                 let mut next = branch.clone();
-                for (i, edge) in branch.iter().enumerate() {
-                    if let Some(link) = edge.target.settle(epoch)? {
-                        next.replace(i, link, epoch);
-                    }
-                }
+                next.relink(epoch, |link| link.settle(epoch))?;
                 next.finish(epoch).0
             }
             NodeKind::Leaf(leaf) => {

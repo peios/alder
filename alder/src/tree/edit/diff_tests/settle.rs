@@ -511,3 +511,76 @@ fn a_collapse_through_a_frozen_branch_retires_it() {
         assert_eq!(run.disk.live.len(), 1);
     }
 }
+
+/// How long the settling takes at the shape of the recorded benchmark: about
+/// 60,000 leaves on disk, 7,400 of them dirty at the cut, and a number of
+/// small commits between the cut and the settling. Also how long it takes to
+/// free what the settling leaves behind, which must not happen while writers
+/// wait. Set `TMPDIR` to a directory on disk: the tree takes about 300 MiB.
+///
+/// `cargo test --release -p alder --lib settle::settling_costs -- --ignored --nocapture`
+#[test]
+#[ignore = "timing; run in release with --nocapture"]
+fn settling_costs() {
+    use std::time::Instant;
+    let mut disk = DiskFixture::new();
+    let mut rng = Rng(0x2026_1223_0041_0009);
+    let n = 420_000u32;
+    let row = |i: u32, tag: u8| (wide_key(i), Some(Bytes::from(vec![tag; 512])));
+    let mut tree = Tree::default();
+    for start in (0..n).step_by(8192) {
+        let batch: Changes = (start..(start + 8192).min(n)).map(|i| row(i, 1)).collect();
+        tree = tree.edit(&disk.pager, &batch).unwrap().tree;
+    }
+    let flush = |tree: Tree, disk: &mut DiskFixture| {
+        let live = tree.cut().unwrap();
+        tree.seal_frozen(&mut Writer(&mut disk.at, &disk.device))
+            .unwrap();
+        live.settle().unwrap()
+    };
+    tree = flush(tree, &mut disk);
+    eprintln!("{} pages on disk", disk.at);
+    let commit = |tree: &Tree, disk: &DiskFixture, rng: &mut Rng, tag: u8| {
+        let batch: Changes = (0..4)
+            .map(|_| row(rng.below(n as usize) as u32, tag))
+            .collect();
+        tree.edit(&disk.pager, &batch).unwrap()
+    };
+    for after in [0usize, 50, 1000, 10_000, 40_000] {
+        for _ in 0..3700 {
+            tree = commit(&tree, &disk, &mut rng, 2).tree;
+        }
+        let frozen = tree;
+        let mut live = frozen.cut().unwrap();
+        let mut replaced = Vec::new();
+        for _ in 0..after {
+            let plan = commit(&live, &disk, &mut rng, 3);
+            replaced.extend(plan.replaced);
+            live = plan.tree;
+        }
+        let (dirty, fresh) = (live.dirty_count(), live.fresh_count());
+        frozen
+            .seal_frozen(&mut Writer(&mut disk.at, &disk.device))
+            .unwrap();
+        let began = Instant::now();
+        let settled = live.settle().unwrap();
+        let settling = began.elapsed();
+        let began = Instant::now();
+        let mut slots = Vec::new();
+        for node in &replaced {
+            node.slots(&mut slots).unwrap();
+        }
+        let resolving = began.elapsed();
+        let began = Instant::now();
+        drop((frozen, live, replaced));
+        let freeing = began.elapsed();
+        eprintln!(
+            "{after:>6} commits after the cut: {} frozen pages, {dirty} dirty of which {fresh} \
+             fresh, settling {settling:?}, {} slots resolved in {resolving:?}, freeing {freeing:?}",
+            dirty - fresh + slots.len() as u64,
+            slots.len(),
+        );
+        assert_eq!(settled.dirty_count(), settled.fresh_count());
+        tree = flush(settled, &mut disk);
+    }
+}

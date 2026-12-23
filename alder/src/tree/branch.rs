@@ -179,6 +179,33 @@ impl Branch {
         run.recount(epoch);
     }
 
+    /// Replace links run by run, where `next` gives a replacement. A run
+    /// with nothing below it from before `epoch` is passed over unread, and a
+    /// changed run is counted once.
+    pub(super) fn relink(
+        &mut self,
+        epoch: u32,
+        mut next: impl FnMut(&Link) -> crate::Result<Option<Link>>,
+    ) -> crate::Result<()> {
+        for run in self.runs.iter_mut() {
+            let fresh = if run.epoch == epoch { run.fresh } else { 0 };
+            if run.dirty == fresh {
+                continue;
+            }
+            let mut changed = false;
+            for i in 0..run.edges.len() {
+                if let Some(link) = next(&run.edges[i].target)? {
+                    Arc::make_mut(&mut run.edges)[i].target = link;
+                    changed = true;
+                }
+            }
+            if changed {
+                run.recount(epoch);
+            }
+        }
+        Ok(())
+    }
+
     /// Charge a whole logical branch even when its runs are shared.
     pub(super) fn finish(self, epoch: u32) -> (Node, usize) {
         let mut local = size_of::<Node>() + 16 + 16 + size_of_val(&*self.heads);
