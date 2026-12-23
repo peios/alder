@@ -17,6 +17,11 @@
 //! Both files are written in full and synced first, unless `fresh=true`
 //! leaves the data file as unwritten reserved space. Latency is counted from
 //! the planned arrival. Service time covers the log write and barrier alone.
+//!
+//! `group=N` lets one barrier confirm up to `N` commits that are already due,
+//! as Alder's group commit does. Without it a log thread that falls behind
+//! serves one commit per barrier, which overstates the queue. Each commit of
+//! a group has its own latency and shares the group's service time.
 
 #![forbid(unsafe_code)]
 
@@ -78,6 +83,7 @@ fn main() {
     let mut data_mib: u64 = 512;
     let mut fresh = false;
     let mut seed: u64 = 1;
+    let mut group: u64 = 1;
     for arg in std::env::args().skip(1) {
         let (key, raw) = arg.split_once('=').expect("expected name=value");
         match key {
@@ -91,11 +97,12 @@ fn main() {
             "data_mib" => data_mib = raw.parse().unwrap(),
             "fresh" => fresh = raw.parse().unwrap(),
             "seed" => seed = raw.parse().unwrap(),
+            "group" => group = raw.parse().unwrap(),
             _ => panic!("unknown argument {key}"),
         }
     }
     assert!(matches!(mode.as_str(), "alone" | "serial" | "overlap"));
-    assert!(seconds > 0 && rate > 0 && interval > 0 && pages > 0);
+    assert!(seconds > 0 && rate > 0 && interval > 0 && pages > 0 && group > 0);
     assert!(frame.is_multiple_of(BLOCK) && frame > 0 && frame as u64 <= log_mib << 19);
     let slots = (data_mib << 20) / BLOCK as u64 - 2;
     assert!(pages <= slots);
@@ -162,21 +169,35 @@ fn main() {
     let total = seconds * rate;
     // Planned arrival, start of service and end, in nanoseconds from the start.
     let mut commits = Vec::with_capacity(total as usize);
-    for i in 0..total {
-        let due = start + Duration::from_nanos(i * 1_000_000_000 / rate);
-        while let Some(delay) = due.checked_duration_since(Instant::now()) {
+    let planned = |i: u64| start + Duration::from_nanos(i * 1_000_000_000 / rate);
+    let (mut next, mut barriers) = (0, 0u64);
+    while next < total {
+        while let Some(delay) = planned(next).checked_duration_since(Instant::now()) {
             std::thread::sleep(delay);
         }
         let guard = (mode == "serial").then(|| turn.lock().unwrap());
+        // Everything due by now joins this barrier, up to the group limit.
+        let now = Instant::now();
+        let mut end = next + 1;
+        while end < total && end - next < group && planned(end) <= now {
+            end += 1;
+        }
         let began = start.elapsed().as_nanos() as u64;
-        let offset = 2 * BLOCK as u64 + (i * frame as u64) % (area - frame as u64 + 1);
-        log.write_all_at(&buffer, offset / BLOCK as u64 * BLOCK as u64)
+        for i in next..end {
+            let offset = 2 * BLOCK as u64 + (i * frame as u64) % (area - frame as u64 + 1);
+            log.write_all_at(&buffer, offset / BLOCK as u64 * BLOCK as u64)
+                .unwrap();
+        }
+        log.write_all_at(&witness, (barriers % 2) * BLOCK as u64)
             .unwrap();
-        log.write_all_at(&witness, (i % 2) * BLOCK as u64).unwrap();
         fdatasync(&log).unwrap();
-        let end = start.elapsed().as_nanos() as u64;
+        let done = start.elapsed().as_nanos() as u64;
         drop(guard);
-        commits.push(((due - start).as_nanos() as u64, began, end));
+        for i in next..end {
+            commits.push(((planned(i) - start).as_nanos() as u64, began, done));
+        }
+        next = end;
+        barriers += 1;
     }
     stop.store(true, Relaxed);
     let spans = checkpoints.map_or_else(Vec::new, |thread| thread.join().unwrap());
@@ -199,7 +220,7 @@ fn main() {
             .join(",")
     };
     println!(
-        "mode,pages,interval_ms,rate,frame,fresh,seed,checkpoints,{},{},{},{},{},{}",
+        "mode,pages,interval_ms,rate,frame,fresh,seed,group,log_barriers,checkpoints,{},{},{},{},{},{}",
         named("latency"),
         named("service"),
         named("service_beside"),
@@ -208,7 +229,7 @@ fn main() {
         named("checkpoint"),
     );
     println!(
-        "{mode},{pages},{interval},{rate},{frame},{fresh},{seed},{},{},{},{},{},{},{}",
+        "{mode},{pages},{interval},{rate},{frame},{fresh},{seed},{group},{barriers},{},{},{},{},{},{},{}",
         spans.len(),
         spread(commits.iter().map(|c| c.2 - c.0).collect()),
         spread(service(&|_, _| true)),
