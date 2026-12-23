@@ -25,6 +25,15 @@ PRIVATE = "alder/src/storage/private.rs"
 ENGINE = "alder/src/engine.rs"
 COMMIT = "alder/src/commit.rs"
 DEVICE = "alder/src/device.rs"
+ARENA = "alder/src/storage/arena.rs"
+TREE = "alder/src/tree.rs"
+BLOB = "alder/src/tree/blob.rs"
+BRANCH = "alder/src/tree/branch.rs"
+EDIT = "alder/src/tree/edit.rs"
+TEAM = "alder/src/tree/edit/team.rs"
+RECYCLING = "alder/src/tree/recycling.rs"
+SEAL = "alder/src/tree/seal.rs"
+SETTLE = "alder/src/tree/settle.rs"
 
 
 @dataclass(frozen=True)
@@ -297,6 +306,119 @@ CONTROLS = [
         DEVICE,
         (" else {\n        return true;\n    };\n    if noted_data !=",
          " else {\n        return false;\n    };\n    if noted_data !="),
+    ),
+    # A checkpoint through a cut seals the frozen tree while edits carry on. The tree that is
+    # left must be the one that replaying those edits from the sealed root would build, and every
+    # block written for a replaced frozen node must be retired exactly once.
+    control(
+        "cut-twice",
+        "a second cut is taken while frozen nodes of the first remain",
+        TREE,
+        ("        if self.dirty_count() != self.fresh_count() {\n"
+         "            return Err(Error::Invalid(\"a cut is already waiting to be settled\"));",
+         "        if false {\n"
+         "            return Err(Error::Invalid(\"a cut is already waiting to be settled\"));"),
+    ),
+    control(
+        "cut-sealed-twice",
+        "a frozen node can be given a second address",
+        SEAL,
+        ("                .map_err(|_| Error::Corrupt(\"node sealed twice\"))?;",
+         "                .ok();"),
+    ),
+    control(
+        "cut-recycled-keeps-address",
+        "a recycled leaf keeps the address its last checkpoint gave it",
+        RECYCLING,
+        ("                n.sealed = OnceLock::new();\n", ""),
+    ),
+    control(
+        "cut-recycled-keeps-epoch",
+        "a recycled leaf still belongs to the epoch that built it",
+        RECYCLING,
+        ("                n.epoch = epoch;\n", ""),
+    ),
+    control(
+        "cut-run-keeps-epoch",
+        "a recounted run of branch edges keeps the epoch of its first count",
+        BRANCH,
+        ("        self.epoch = epoch;\n        self.height = 0;", "        self.height = 0;"),
+    ),
+    control(
+        "cut-stale-suffix-counted-fresh",
+        "a suffix tree kept from before the cut is counted as built after it",
+        EDIT,
+        ("    suffixes.iter().map(|s| s.cost().0 - s.fresh(epoch)).sum()",
+         "    let _ = (suffixes, epoch);\n    0"),
+    ),
+    control(
+        "cut-frozen-not-retired",
+        "a replaced frozen node keeps the blocks its checkpoint writes",
+        EDIT,
+        ("        replaced.push(frozen);", "        drop(frozen);"),
+    ),
+    control(
+        "cut-collapsed-root-not-retired",
+        "a frozen root that a collapse removes keeps its page",
+        EDIT,
+        ("            self.unlink(&root)?;\n            root = child;",
+         "            if let Link::Disk(block) = &root {\n"
+         "                self.retire(block.slot)?;\n"
+         "            }\n"
+         "            root = child;"),
+    ),
+    control(
+        "cut-helper-branch-not-retired",
+        "a frozen branch rebuilt above parallel sections keeps its page",
+        TEAM,
+        ("                    retire_frozen(&top[i].target, epoch, left, replaced)?;\n", ""),
+    ),
+    control(
+        "cut-frozen-chain-not-retired",
+        "a replaced frozen leaf gives up its page but keeps the chains written with it",
+        SETTLE,
+        ("        if 1 + sealed.chains.len() as u64 != self.blocks() {\n"
+         "            return Err(Error::Corrupt(\"frozen node sealed in another shape\"));\n"
+         "        }\n", ""),
+        ("        out.extend_from_slice(&sealed.chains);\n", ""),
+    ),
+    control(
+        "cut-chain-slots-unrecorded",
+        "the seal of a frozen leaf does not record where its chains went",
+        BLOB,
+        ("                list.push(at.slot);", "                let _ = list;"),
+    ),
+    control(
+        "cut-suffix-trees-unrecorded",
+        "the suffix trees of a frozen leaf are sealed without recording their addresses",
+        SEAL,
+        ("            Output::Frozen\n        } else {\n            Output::Exact",
+         "            Output::Exact\n        } else {\n            Output::Exact"),
+    ),
+    control(
+        "cut-settle-leaf-counts",
+        "a settled leaf keeps the cost of suffix trees that are now on disk",
+        SETTLE,
+        ("                        counts.dirty = counts.dirty - old_dirty + dirty;\n", ""),
+    ),
+    control(
+        "cut-settle-stops-early",
+        "settling leaves every frozen node below the root in place",
+        SETTLE,
+        ("        if node.dirty == node.fresh {\n            return Ok(None);",
+         "        if node.dirty >= node.fresh {\n            return Ok(None);"),
+    ),
+    control(
+        "exact-seal-records-nothing",
+        "storage seals the frozen tree without giving its nodes their addresses",
+        ARENA,
+        ("(tree.seal_frozen(&mut writer)?, 0)", "(tree.seal(&mut writer)?, 0)"),
+    ),
+    control(
+        "exact-pages-written-early",
+        "pages are written before the cut of a checkpoint that cannot claim them",
+        STORAGE,
+        ("            && !self.exact\n", ""),
     ),
 ]
 

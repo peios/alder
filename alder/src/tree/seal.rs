@@ -3,7 +3,9 @@
 mod ahead;
 mod packing;
 use super::blob::{self, Blob, DESCRIPTOR};
-use super::{Branch, INLINE_LIMIT, Leaf, Link, MAX_DEPTH, NodeKind, Prewrite, SEGMENT, Tree};
+use super::{
+    Branch, INLINE_LIMIT, Leaf, Link, MAX_DEPTH, NodeKind, Prewrite, SEGMENT, Sealed, Tree,
+};
 use crate::format::{Block, INTERNAL_KEY};
 use crate::page::{Kind, Page, SplitEntry, View};
 use crate::pager::{Pager, Sink};
@@ -12,6 +14,8 @@ use ahead::Ahead;
 
 enum Output<'a> {
     Exact,
+    /// Exact, and each node keeps the address it was written at.
+    Frozen,
     Pack(&'a mut u64),
     Prewritten(&'a Prewrite),
 }
@@ -19,6 +23,14 @@ enum Output<'a> {
 impl Tree {
     pub(crate) fn seal(&self, sink: &mut impl Sink) -> Result<Option<Block>> {
         self.emit(sink, &mut Output::Exact)
+    }
+
+    /// Seal the tree that [Self::cut] left behind, in the exact shape.
+    /// Every node written records its slot and those of its overflow
+    /// chains, for [Self::settle] and for the nodes replaced since the cut.
+    /// A node can be sealed this way once.
+    pub(crate) fn seal_frozen(&self, sink: &mut impl Sink) -> Result<Option<Block>> {
+        self.emit(sink, &mut Output::Frozen)
     }
 
     /// Only when starting a new redo chain or staging a private tree.
@@ -96,7 +108,9 @@ impl Link {
             };
             return Ok(*block);
         };
-        match &node.kind {
+        let frozen = matches!(mode, Output::Frozen);
+        let mut chains = Vec::new();
+        let at = match &node.kind {
             NodeKind::Leaf(leaf) => {
                 if let Output::Prewritten(written) = mode
                     && let Some(at) = written.find(node)
@@ -104,7 +118,7 @@ impl Link {
                     sink.sealed(at, &leaf.page);
                     return Ok(at);
                 }
-                leaf.seal(sink, depth, node.height)
+                leaf.seal(sink, depth, node.height, frozen.then_some(&mut chains))?
             }
             NodeKind::Branch(edges) => {
                 // Each eligible leaf contributes exactly one dirty block, so
@@ -120,9 +134,19 @@ impl Link {
                 for edge in edges.iter() {
                     addresses.push(edge.target.seal(sink, depth + 1, mode)?.encode());
                 }
-                emit_branch(sink, edges, &addresses, node.height)
+                emit_branch(sink, edges, &addresses, node.height)?
             }
+        };
+        if frozen {
+            let record = Box::new(Sealed {
+                at,
+                chains: chains.into(),
+            });
+            node.sealed
+                .set(record)
+                .map_err(|_| Error::Corrupt("node sealed twice"))?;
         }
+        Ok(at)
     }
 }
 
@@ -165,17 +189,30 @@ fn put_view(sink: &mut impl Sink, page: &View, height: u8) -> Result<Block> {
 }
 
 impl Leaf {
-    fn seal(&self, sink: &mut impl Sink, depth: usize, height: u8) -> Result<Block> {
+    /// With `chains`, seal the suffix trees as frozen too and list the slot
+    /// of every overflow block written for this leaf.
+    fn seal(
+        &self,
+        sink: &mut impl Sink,
+        depth: usize,
+        height: u8,
+        mut chains: Option<&mut Vec<u64>>,
+    ) -> Result<Block> {
         if self.pending.is_empty() && self.suffixes.is_empty() {
             return put_view(sink, &self.page, height);
         }
+        let mut below = if chains.is_some() {
+            Output::Frozen
+        } else {
+            Output::Exact
+        };
         let mut children = Vec::with_capacity(self.suffixes.len());
         for child in &self.suffixes {
-            children.push(child.seal(sink, depth + 1, &mut Output::Exact)?.encode());
+            children.push(child.seal(sink, depth + 1, &mut below)?.encode());
         }
         let mut values = Vec::with_capacity(self.pending.len());
         for v in &self.pending {
-            values.push(Blob::write(v, sink)?.encode());
+            values.push(Blob::write(v, sink, chains.as_deref_mut())?.encode());
         }
         self.emit(sink, &children, &values, height)
     }

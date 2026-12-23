@@ -1,11 +1,11 @@
 //! Bottom-up copy-on-write preparation. Disjoint edits are sorted once by the
 //! transaction map. Each affected leaf is merged with its whole sub-batch.
-use super::Buffers;
 use super::blob::{self, Blob, DESCRIPTOR};
 use super::{
-    Branch, Child, Frame, INLINE_LIMIT, Leaf, LeafView, Link, MAX_DEPTH, Node, NodeKind, SEGMENT,
-    Tree,
+    Branch, Child, Counts, Frame, INLINE_LIMIT, Leaf, LeafView, Link, MAX_DEPTH, Node, NodeKind,
+    SEGMENT, Tree,
 };
+use super::{Buffers, Frozen};
 use crate::format::{Block, Bytes, Changes, INTERNAL_KEY, MAX_VALUE};
 use crate::page::{Kind, Page, SplitEntry};
 use crate::pager::{Input, Pager};
@@ -25,6 +25,10 @@ type Edit<'a> = (&'a [u8], Option<&'a Bytes>);
 pub(crate) struct Plan {
     pub(crate) tree: Tree,
     pub(crate) retired: Vec<u64>,
+    /// Frozen nodes made unreachable. The checkpoint that froze them gives
+    /// each a slot, which replay from that checkpoint would retire here.
+    /// Empty unless a cut is waiting to be settled.
+    pub(crate) replaced: Vec<Frozen>,
     /// New allocation charged by this edit, excluding shared subtrees.
     pub(crate) built: usize,
 }
@@ -32,7 +36,9 @@ pub(crate) struct Plan {
 struct Patch<'a, 'b> {
     buffers: &'b mut Buffers,
     src: &'a Input<'a>,
+    epoch: u32,
     retired: Vec<u64>,
+    replaced: Vec<Frozen>,
     remaining: usize,
     capture: capture::Capture<'a>,
 }
@@ -169,6 +175,7 @@ impl Tree {
                 Plan {
                     tree: self.clone(),
                     retired: Vec::new(),
+                    replaced: Vec::new(),
                     built: 0,
                 },
                 Some(Vec::new()),
@@ -177,7 +184,9 @@ impl Tree {
         let mut patch = Patch {
             buffers,
             src,
+            epoch: self.epoch,
             retired: Vec::new(),
+            replaced: Vec::new(),
             remaining: bytes,
             capture: capture::Capture::new(edits, before_bytes),
         };
@@ -204,12 +213,16 @@ impl Tree {
         {
             return Err(Error::Limit("tree depth"));
         }
-        let tree = Self { root };
+        let tree = Self {
+            root,
+            epoch: self.epoch,
+        };
         debug_assert!(tree.dirty_count() <= (tree.memory() / 64) as u64);
         Ok((
             Plan {
                 tree,
                 retired: patch.retired,
+                replaced: patch.replaced,
                 built: bytes - patch.remaining,
             },
             patch.capture.finish(),
@@ -241,7 +254,7 @@ impl Patch<'_, '_> {
                 if list.len() == 1 {
                     break list.pop().unwrap().target;
                 }
-                match parents(list, &mut self.remaining)? {
+                match parents(list, &mut self.remaining, self.epoch)? {
                     Rewritten::Empty => return Ok(None),
                     Rewritten::One(child) => break child.target,
                     Rewritten::Many(next) => list = next,
@@ -258,9 +271,7 @@ impl Patch<'_, '_> {
                 break;
             }
             let child = frame.child(0)?;
-            if let Link::Disk(block) = root {
-                self.retire(block.slot)?;
-            }
+            self.unlink(&root)?;
             root = child;
         }
         Ok(Some(root))
@@ -270,6 +281,16 @@ impl Patch<'_, '_> {
         charge(&mut self.remaining, 8)?;
         self.retired.push(slot);
         Ok(())
+    }
+
+    /// The node behind this link leaves the tree. A checkpointed node gives
+    /// up its slot. So does a frozen one, once its checkpoint has assigned
+    /// the slot. A node of this epoch was never written.
+    fn unlink(&mut self, old: &Link) -> Result<()> {
+        if let Link::Disk(block) = old {
+            return self.retire(block.slot);
+        }
+        retire_frozen(old, self.epoch, &mut self.remaining, &mut self.replaced)
     }
 
     fn rewrite(
@@ -282,9 +303,7 @@ impl Patch<'_, '_> {
         if depth >= MAX_DEPTH {
             return Err(Error::Limit("tree depth"));
         }
-        if let Link::Disk(block) = old {
-            self.retire(block.slot)?;
-        }
+        self.unlink(old)?;
         let frame = old.prepared_frame(self.src)?;
         match &frame {
             Frame::Resident(node) => {
@@ -353,7 +372,7 @@ impl Patch<'_, '_> {
                     if Arc::ptr_eq(&saved[index].minimum, &child.minimum)
                         || saved[index].minimum == child.minimum =>
                 {
-                    saved.replace(index, child.target);
+                    saved.replace(index, child.target, self.epoch);
                 }
                 (_, replacement) => {
                     // First shape change materialises the already edited
@@ -371,10 +390,11 @@ impl Patch<'_, '_> {
             cursor = index + 1;
         }
         if let Some(saved) = branch {
-            return Ok(Rewritten::One(finish_branch(saved, &mut self.remaining)?));
+            let child = finish_branch(saved, &mut self.remaining, self.epoch)?;
+            return Ok(Rewritten::One(child));
         }
         frame.copy_edges(cursor..frame.count(), &mut out)?;
-        parents(out, &mut self.remaining)
+        parents(out, &mut self.remaining, self.epoch)
     }
 
     fn merge_source<'a>(
@@ -443,7 +463,7 @@ impl Patch<'_, '_> {
         };
         Ok(Some(Rewritten::One(Child {
             minimum,
-            target: self.buffers.inline(&next),
+            target: self.buffers.inline(&next, self.epoch),
         })))
     }
 
@@ -524,15 +544,16 @@ impl Patch<'_, '_> {
         if pending.is_empty() && suffixes.is_empty() {
             return Ok(Some(Rewritten::One(Child {
                 minimum,
-                target: self.buffers.inline(&new_page),
+                target: self.buffers.inline(&new_page, self.epoch),
             })));
         }
-        let node = Node {
-            height,
-            kind: NodeKind::Leaf(Leaf::new(&new_page, pending, suffixes)),
-            memory,
+        let counts = Counts {
             dirty,
+            fresh: dirty - stale(&suffixes, self.epoch),
+            memory,
         };
+        let leaf = NodeKind::Leaf(Leaf::new(&new_page, pending, suffixes));
+        let node = Node::new(leaf, height, self.epoch, counts);
         Ok(Some(Rewritten::One(Child {
             minimum,
             target: Link::Dirty(Arc::new(node)),
@@ -594,7 +615,7 @@ impl Patch<'_, '_> {
                     out.push(view.existing(i)?);
                 }
             }
-            return leaves(out, &mut self.remaining, self.buffers).map(Some);
+            return leaves(out, &mut self.remaining, self.buffers, self.epoch).map(Some);
         };
         self.replace_suffix(old_node, old_leaf, known_min, s_idx, child)
             .map(Some)
@@ -633,16 +654,13 @@ impl Patch<'_, '_> {
             let (h, t) = old_leaf.page.key_parts(0);
             key_bytes(h, t)
         };
-        let node = Node {
-            height,
-            kind: NodeKind::Leaf(Leaf::new(
-                &old_leaf.page,
-                old_leaf.pending.clone(),
-                suffixes,
-            )),
-            memory,
+        let counts = Counts {
             dirty,
+            fresh: dirty - stale(&suffixes, self.epoch),
+            memory,
         };
+        let leaf = Leaf::new(&old_leaf.page, old_leaf.pending.clone(), suffixes);
+        let node = Node::new(NodeKind::Leaf(leaf), height, self.epoch, counts);
         Ok(Rewritten::One(Child {
             minimum,
             target: Link::Dirty(Arc::new(node)),
@@ -741,7 +759,7 @@ impl Patch<'_, '_> {
                 edits = &edits[1..];
             }
         }
-        leaves(out, &mut self.remaining, self.buffers)
+        leaves(out, &mut self.remaining, self.buffers, self.epoch)
     }
 }
 
@@ -851,9 +869,32 @@ fn charge(remaining: &mut usize, n: usize) -> Result<()> {
     Ok(())
 }
 
-fn finish_branch(edges: Branch, remaining: &mut usize) -> Result<Child> {
+/// Charge one retirement for each block the frozen node's checkpoint writes
+/// for it. Replay from that checkpoint retires the page, and a chain only
+/// when its value goes, so it never needs more than was charged here.
+fn retire_frozen(
+    old: &Link,
+    epoch: u32,
+    remaining: &mut usize,
+    replaced: &mut Vec<Frozen>,
+) -> Result<()> {
+    if let Some(node) = old.frozen(epoch) {
+        let frozen = Frozen::new(node);
+        let blocks = usize::try_from(frozen.blocks()).unwrap_or(usize::MAX);
+        charge(remaining, blocks.saturating_mul(8))?;
+        replaced.push(frozen);
+    }
+    Ok(())
+}
+
+/// Dirty blocks under these suffix trees that an earlier epoch built.
+fn stale(suffixes: &[Link], epoch: u32) -> u64 {
+    suffixes.iter().map(|s| s.cost().0 - s.fresh(epoch)).sum()
+}
+
+fn finish_branch(edges: Branch, remaining: &mut usize, epoch: u32) -> Result<Child> {
     let minimum = edges[0].minimum.clone();
-    let (node, local) = edges.finish();
+    let (node, local) = edges.finish(epoch);
     charge(remaining, local)?;
     Ok(Child {
         minimum,
@@ -861,7 +902,7 @@ fn finish_branch(edges: Branch, remaining: &mut usize) -> Result<Child> {
     })
 }
 
-fn parents(edges: Vec<Child>, remaining: &mut usize) -> Result<Rewritten> {
+fn parents(edges: Vec<Child>, remaining: &mut usize, epoch: u32) -> Result<Rewritten> {
     if edges.is_empty() {
         return Ok(Rewritten::Empty);
     }
@@ -878,8 +919,9 @@ fn parents(edges: Vec<Child>, remaining: &mut usize) -> Result<Rewritten> {
     if Page::fits_split(&entries) {
         drop(entries);
         return Ok(Rewritten::One(finish_branch(
-            Branch::new(edges),
+            Branch::new(edges, epoch),
             remaining,
+            epoch,
         )?));
     }
     let mut groups = Vec::new();
@@ -894,13 +936,18 @@ fn parents(edges: Vec<Child>, remaining: &mut usize) -> Result<Rewritten> {
     let mut iter = edges.into_iter();
     for n in groups {
         let group: Vec<Child> = iter.by_ref().take(n).collect();
-        result.push(finish_branch(Branch::new(group), remaining)?);
+        result.push(finish_branch(Branch::new(group, epoch), remaining, epoch)?);
     }
     Ok(Rewritten::Many(result))
 }
 
 #[inline(never)]
-fn leaves(items: Vec<Item<'_>>, remaining: &mut usize, buffers: &mut Buffers) -> Result<Rewritten> {
+fn leaves(
+    items: Vec<Item<'_>>,
+    remaining: &mut usize,
+    buffers: &mut Buffers,
+    epoch: u32,
+) -> Result<Rewritten> {
     if items.is_empty() {
         return Ok(Rewritten::Empty);
     }
@@ -930,6 +977,7 @@ fn leaves(items: Vec<Item<'_>>, remaining: &mut usize, buffers: &mut Buffers) ->
         let mut memory = Leaf::CHARGE;
         let mut shared = 0;
         let mut dirty = 1;
+        let mut fresh = 1;
         let mut pending = Vec::new();
         let mut suffixes = Vec::new();
         descriptors.clear();
@@ -942,12 +990,14 @@ fn leaves(items: Vec<Item<'_>>, remaining: &mut usize, buffers: &mut Buffers) ->
                     pending.push(bytes.clone());
                     memory += bytes.len() + size_of::<Bytes>() + 16;
                     dirty += blob::blocks(bytes.len());
+                    fresh += blob::blocks(bytes.len());
                 }
                 Cell::Suffix(target) => {
                     let (count, heap) = target.cost();
                     shared += heap;
                     memory += size_of::<Link>() + heap;
                     dirty += count;
+                    fresh += target.fresh(epoch);
                     let mut raw = [0u8; DESCRIPTOR];
                     raw[8..16].copy_from_slice(&(suffixes.len() as u64).to_le_bytes());
                     descriptors.push((offset, raw));
@@ -968,19 +1018,26 @@ fn leaves(items: Vec<Item<'_>>, remaining: &mut usize, buffers: &mut Buffers) ->
         }
         .ok_or(Error::Corrupt("invalid prepared leaf"))?;
         let target = if pending.is_empty() && suffixes.is_empty() {
-            buffers.inline(&page)
+            buffers.inline(&page, epoch)
         } else {
-            Link::Dirty(Arc::new(Node {
-                height: suffixes
-                    .iter()
-                    .map(Link::height)
-                    .max()
-                    .unwrap_or_default()
-                    .saturating_add(1),
-                kind: NodeKind::Leaf(Leaf::new(&page, pending.into(), suffixes.into())),
-                memory,
+            let height = suffixes
+                .iter()
+                .map(Link::height)
+                .max()
+                .unwrap_or_default()
+                .saturating_add(1);
+            let counts = Counts {
                 dirty,
-            }))
+                fresh,
+                memory,
+            };
+            let leaf = Leaf::new(&page, pending.into(), suffixes.into());
+            Link::Dirty(Arc::new(Node::new(
+                NodeKind::Leaf(leaf),
+                height,
+                epoch,
+                counts,
+            )))
         };
         let child = Child {
             minimum: key_bytes(items[start].key_head, items[start].key_tail),

@@ -1,8 +1,8 @@
 //! Reuse allocations across queued publishers, even on different threads.
 //! The buffer follows the active turn. It dies when the queue empties.
-use super::{Leaf, Link, Node, NodeKind};
+use super::{Counts, Leaf, Link, Node, NodeKind};
 use crate::page::View;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Default)]
 pub(crate) struct Buffers(Vec<Arc<Node>>);
@@ -55,7 +55,9 @@ impl Buffers {
     }
 
     /// Reuse a spare node and, when the sizes match, its page allocation.
-    pub(super) fn inline(&mut self, page: &View) -> Link {
+    /// A spare can come from a tree that a checkpoint froze and sealed. It
+    /// must not carry that epoch or that address into its new life.
+    pub(super) fn inline(&mut self, page: &View, epoch: u32) -> Link {
         while let Some(mut node) = self.0.pop() {
             if let Some(n) = Arc::get_mut(&mut node) {
                 let NodeKind::Leaf(leaf) = &mut n.kind else {
@@ -65,14 +67,18 @@ impl Buffers {
                     *leaf = Leaf::new(page, Box::default(), Box::default());
                 }
                 debug_assert_eq!(n.memory, Leaf::CHARGE);
+                debug_assert_eq!((n.dirty, n.fresh), (1, 1));
+                n.epoch = epoch;
+                n.sealed = OnceLock::new();
                 return Link::Dirty(node);
             }
         }
-        Link::Dirty(Arc::new(Node {
-            height: 1,
+        let counts = Counts {
             dirty: 1,
+            fresh: 1,
             memory: Leaf::CHARGE,
-            kind: NodeKind::Leaf(Leaf::new(page, Box::default(), Box::default())),
-        }))
+        };
+        let leaf = Leaf::new(page, Box::default(), Box::default());
+        Link::Dirty(Arc::new(Node::new(NodeKind::Leaf(leaf), 1, epoch, counts)))
     }
 }

@@ -29,6 +29,9 @@ fn coalesce(pages: u64) -> bool {
 pub(super) enum Seal<'a> {
     /// Both anchors will switch to a new log chain.
     Checkpoint(&'a Pager, Option<&'a mut Prewrite>),
+    /// A checkpoint of a tree that was cut. Written like any checkpoint,
+    /// but in the exact shape, and every node keeps its address.
+    Frozen(&'a Pager),
     /// Keep the exact shape used for admission.
     Replay,
     /// No allocation may overlap the original tree.
@@ -316,11 +319,17 @@ impl Arena {
         }
         // Never stream a bulk checkpoint through a smaller cache.
         let replay = matches!(&mode, Seal::Replay);
+        let frozen = matches!(&mode, Seal::Frozen(_));
         let (protected, seed, mut ready) = match mode {
             Seal::Checkpoint(p, batch) => (
                 None,
                 (tree.dirty_count() <= p.frames() as u64).then_some(p),
                 batch,
+            ),
+            Seal::Frozen(p) => (
+                None,
+                (tree.dirty_count() <= p.frames() as u64).then_some(p),
+                None,
             ),
             Seal::Private(arena) => (Some(arena), None, None),
             Seal::Replay => (None, None, None),
@@ -368,6 +377,8 @@ impl Arena {
             // Only replay has later frames admitted against the exact splits.
             let result = if let Some(batch) = ready {
                 (tree.seal_prewritten(&mut writer, batch)?, 0)
+            } else if frozen {
+                (tree.seal_frozen(&mut writer)?, 0)
             } else if !replay {
                 tree.seal_packed(&mut writer)?
             } else {

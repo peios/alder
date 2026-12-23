@@ -345,3 +345,26 @@ fn an_early_data_write_failure_precedes_the_new_frame() -> Result<()> {
     }
     panic!("no early write");
 }
+
+/// An exact checkpoint cannot claim a page written before its cut, so the
+/// switch stops early writes: the data file is untouched until the checkpoint.
+#[test]
+fn exact_checkpoints_write_nothing_early() -> Result<()> {
+    let mut usual = base()?;
+    let groups = until_prewrite(&mut usual)?;
+    let mut t = base()?;
+    t.disk.set_exact(true);
+    let calls = data_writes(&t);
+    for i in 0..groups + 4 {
+        touch(&mut t, i)?;
+    }
+    assert_eq!(data_writes(&t), calls);
+    assert!(t.disk.prewrite.is_none());
+    let live = t.disk.live();
+    t.seal()?;
+    assert!(data_writes(&t) > calls);
+    assert_eq!(t.disk.live(), live);
+    verify(&t, groups + 4, false)?;
+    let db = open(t.dev.image().after_power_loss(Survivors::Nothing))?;
+    verify(&db, groups + 4, false)
+}

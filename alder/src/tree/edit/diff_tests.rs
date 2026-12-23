@@ -1,4 +1,5 @@
 mod capture;
+mod settle;
 mod team;
 use super::*;
 use crate::device::{Device, FileId, Files};
@@ -31,7 +32,9 @@ fn group_len(entries: &[Entry<'_>]) -> usize {
 
 struct RefPatch<'a> {
     src: &'a Pager,
+    epoch: u32,
     retired: Vec<u64>,
+    replaced: Vec<Frozen>,
     remaining: usize,
 }
 
@@ -45,12 +48,15 @@ fn ref_edit_bounded(tree: &Tree, src: &Pager, edits: &Changes, bytes: usize) -> 
         return Ok(Plan {
             tree: tree.clone(),
             retired: Vec::new(),
+            replaced: Vec::new(),
             built: 0,
         });
     }
     let mut patch = RefPatch {
         src,
+        epoch: tree.epoch,
         retired: Vec::new(),
+        replaced: Vec::new(),
         remaining: bytes,
     };
     let mut rows = Vec::with_capacity(edits.len());
@@ -68,8 +74,12 @@ fn ref_edit_bounded(tree: &Tree, src: &Pager, edits: &Changes, bytes: usize) -> 
         return Err(Error::Limit("tree depth"));
     }
     Ok(Plan {
-        tree: Tree { root },
+        tree: Tree {
+            root,
+            epoch: tree.epoch,
+        },
         retired: patch.retired,
+        replaced: patch.replaced,
         built: bytes - patch.remaining,
     })
 }
@@ -89,7 +99,7 @@ impl RefPatch<'_> {
             Some(link) => self.rewrite(link, edits, depth)?,
         };
         while children.len() > 1 {
-            children = ref_parents(children, &mut self.remaining)?;
+            children = ref_parents(children, &mut self.remaining, self.epoch)?;
         }
         let Some(child) = children.pop() else {
             return Ok(None);
@@ -101,9 +111,7 @@ impl RefPatch<'_> {
                 break;
             }
             let child = frame.child(0)?;
-            if let Link::Disk(block) = root {
-                self.retire(block.slot)?;
-            }
+            self.unlink(&root)?;
             root = child;
         }
         Ok(Some(root))
@@ -115,13 +123,32 @@ impl RefPatch<'_> {
         Ok(())
     }
 
+    // A node of an earlier epoch has slots coming from the checkpoint that
+    // froze it. Charge one retirement for each and remember the node.
+    fn unlink(&mut self, old: &Link) -> Result<()> {
+        match old {
+            Link::Disk(block) => self.retire(block.slot),
+            Link::Dirty(node) if node.epoch != self.epoch => {
+                let blocks = match &node.kind {
+                    NodeKind::Branch(_) => 1,
+                    NodeKind::Leaf(leaf) => {
+                        let chains = leaf.pending.iter().map(|v| blob::blocks(v.len()));
+                        1 + chains.sum::<u64>()
+                    }
+                };
+                charge(&mut self.remaining, blocks as usize * 8)?;
+                self.replaced.push(Frozen::new(node));
+                Ok(())
+            }
+            Link::Dirty(_) => Ok(()),
+        }
+    }
+
     fn rewrite(&mut self, old: &Link, mut edits: &[Edit<'_>], depth: usize) -> Result<Vec<Child>> {
         if depth >= MAX_DEPTH {
             return Err(Error::Limit("tree depth"));
         }
-        if let Link::Disk(block) = old {
-            self.retire(block.slot)?;
-        }
+        self.unlink(old)?;
         let frame = old.frame(self.src)?;
         if let Some(leaf) = frame.leaf() {
             return self.merge(Some(leaf), edits, depth);
@@ -143,7 +170,7 @@ impl RefPatch<'_> {
                 edits = &edits[n..];
             }
         }
-        ref_parents(out, &mut self.remaining)
+        ref_parents(out, &mut self.remaining, self.epoch)
     }
 
     fn merge<'a>(
@@ -215,7 +242,7 @@ impl RefPatch<'_> {
                 edits = &edits[1..];
             }
         }
-        ref_leaves(out, &mut self.remaining)
+        ref_leaves(out, &mut self.remaining, self.epoch)
     }
 }
 
@@ -234,7 +261,7 @@ fn ref_existing<'a>(leaf: LeafView<'a>, i: usize) -> Result<RefItem<'a>> {
     Ok(RefItem { key, value })
 }
 
-fn ref_parents(edges: Vec<Child>, remaining: &mut usize) -> Result<Vec<Child>> {
+fn ref_parents(edges: Vec<Child>, remaining: &mut usize, epoch: u32) -> Result<Vec<Child>> {
     let mut result = Vec::new();
     let dummy = [0; Block::WIDTH];
     let entries: Vec<_> = edges
@@ -252,24 +279,28 @@ fn ref_parents(edges: Vec<Child>, remaining: &mut usize) -> Result<Vec<Child>> {
         let mut memory = size_of::<Node>() + 16 + Branch::overhead(n);
         let mut shared = 0;
         let mut dirty = 1;
+        let mut fresh = 1;
         for c in group {
             let (count, heap) = c.target.cost();
             dirty += count;
+            fresh += c.target.fresh(epoch);
             shared += heap;
             memory += size_of::<Child>() + 16 + c.minimum.len() + heap;
         }
         charge(remaining, memory - shared)?;
-        let node = Node {
-            height: group
-                .iter()
-                .map(|c| c.target.height())
-                .max()
-                .unwrap_or_default()
-                .saturating_add(1),
-            kind: NodeKind::Branch(Branch::new(group.to_vec())),
-            memory,
+        let height = group
+            .iter()
+            .map(|c| c.target.height())
+            .max()
+            .unwrap_or_default()
+            .saturating_add(1);
+        let counts = Counts {
             dirty,
+            fresh,
+            memory,
         };
+        let branch = NodeKind::Branch(Branch::new(group.to_vec(), epoch));
+        let node = Node::new(branch, height, epoch, counts);
         result.push(Child {
             minimum: group[0].minimum.clone(),
             target: Link::Dirty(Arc::new(node)),
@@ -279,7 +310,7 @@ fn ref_parents(edges: Vec<Child>, remaining: &mut usize) -> Result<Vec<Child>> {
     Ok(result)
 }
 
-fn ref_leaves(items: Vec<RefItem<'_>>, remaining: &mut usize) -> Result<Vec<Child>> {
+fn ref_leaves(items: Vec<RefItem<'_>>, remaining: &mut usize, epoch: u32) -> Result<Vec<Child>> {
     let dummy = [0; DESCRIPTOR];
     let entries: Vec<_> = items
         .iter()
@@ -304,6 +335,7 @@ fn ref_leaves(items: Vec<RefItem<'_>>, remaining: &mut usize) -> Result<Vec<Chil
         let mut memory = size_of::<Leaf<[u8; crate::page::SIZE]>>() + size_of::<Node>() + 16;
         let mut shared = 0;
         let mut dirty = 1;
+        let mut fresh = 1;
         let mut pending = Vec::new();
         let mut suffixes = Vec::new();
         for (dst, item) in descriptors[start..start + n]
@@ -318,12 +350,14 @@ fn ref_leaves(items: Vec<RefItem<'_>>, remaining: &mut usize) -> Result<Vec<Chil
                     pending.push(bytes.clone());
                     memory += bytes.len() + size_of::<Bytes>() + 16;
                     dirty += blob::blocks(bytes.len());
+                    fresh += blob::blocks(bytes.len());
                 }
                 Cell::Suffix(target) => {
                     let (count, heap) = target.cost();
                     shared += heap;
                     memory += size_of::<Link>() + heap;
                     dirty += count;
+                    fresh += target.fresh(epoch);
                     dst[8..16].copy_from_slice(&(suffixes.len() as u64).to_le_bytes());
                     suffixes.push(target.clone());
                 }
@@ -341,17 +375,19 @@ fn ref_leaves(items: Vec<RefItem<'_>>, remaining: &mut usize) -> Result<Vec<Chil
             }
         }
         let page = Page::pack(Kind::Leaf, &group).ok_or(Error::Corrupt("invalid prepared leaf"))?;
-        let node = Node {
-            height: suffixes
-                .iter()
-                .map(Link::height)
-                .max()
-                .unwrap_or_default()
-                .saturating_add(1),
-            kind: NodeKind::Leaf(Leaf::new(&page, pending.into(), suffixes.into())),
-            memory,
+        let height = suffixes
+            .iter()
+            .map(Link::height)
+            .max()
+            .unwrap_or_default()
+            .saturating_add(1);
+        let counts = Counts {
             dirty,
+            fresh,
+            memory,
         };
+        let leaf = NodeKind::Leaf(Leaf::new(&page, pending.into(), suffixes.into()));
+        let node = Node::new(leaf, height, epoch, counts);
         result.push(Child {
             minimum: items[start].key.clone(),
             target: Link::Dirty(Arc::new(node)),
@@ -365,7 +401,9 @@ fn ref_leaves(items: Vec<RefItem<'_>>, remaining: &mut usize) -> Result<Vec<Chil
 fn ref_exact_budget(tree: &Tree, src: &Pager, edits: &Changes) -> usize {
     let mut patch = RefPatch {
         src,
+        epoch: tree.epoch,
         retired: Vec::new(),
+        replaced: Vec::new(),
         remaining: usize::MAX,
     };
     let rows: Vec<_> = edits
@@ -385,7 +423,9 @@ fn assert_links_identical(got: &Link, want: &Link) {
         (Link::Disk(a), Link::Disk(b)) => assert_eq!(a, b, "disk block mismatch"),
         (Link::Dirty(a), Link::Dirty(b)) => {
             assert_eq!(a.height, b.height, "node height mismatch");
+            assert_eq!(a.epoch, b.epoch, "node epoch mismatch");
             assert_eq!(a.dirty, b.dirty, "node dirty count mismatch");
+            assert_eq!(a.fresh, b.fresh, "node fresh count mismatch");
             assert_eq!(a.memory, b.memory, "node memory mismatch");
             match (&a.kind, &b.kind) {
                 (NodeKind::Branch(ea), NodeKind::Branch(eb)) => {
@@ -426,6 +466,18 @@ fn assert_links_identical(got: &Link, want: &Link) {
 fn assert_plans_identical(got: &Plan, want: &Plan) {
     assert_eq!(got.built, want.built, "planning charge mismatch");
     assert_eq!(got.retired, want.retired, "retired slots mismatch");
+    // Helpers may report replaced nodes in another order.
+    let nodes = |plan: &Plan| -> BTreeSet<usize> {
+        let set: BTreeSet<_> = plan.replaced.iter().map(Frozen::address).collect();
+        assert_eq!(set.len(), plan.replaced.len(), "node replaced twice");
+        set
+    };
+    assert_eq!(nodes(got), nodes(want), "replaced frozen nodes mismatch");
+    assert_eq!(
+        got.tree.fresh_count(),
+        want.tree.fresh_count(),
+        "tree fresh count mismatch"
+    );
     assert_eq!(
         got.tree.memory(),
         want.tree.memory(),

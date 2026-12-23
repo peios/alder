@@ -107,6 +107,10 @@ and the counts that exceed the thresholds.
 - `defer=true` sets Alder's `HeaderFlush::Deferred`, which leaves the second
   header copy of an automatic checkpoint to a later flush. Other engines
   reject the setting.
+- `exact=true` makes Alder write each checkpoint in the shape the tree has
+  in memory, without packing sparse leaves or writing pages early. It is a
+  temporary switch for comparing the two while the checkpoint is reworked.
+  Other engines reject the setting.
 - `durable=false` weakens acknowledgement across all persistent engines.
   Keep these runs separate. Weak failure guarantees differ by engine.
 

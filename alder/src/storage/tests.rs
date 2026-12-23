@@ -6,6 +6,7 @@ use crate::format::Bytes;
 mod campaign;
 mod compact;
 mod deferred;
+mod exact;
 mod extended;
 mod index;
 mod overlap;

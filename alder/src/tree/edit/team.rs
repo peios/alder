@@ -21,6 +21,7 @@ struct Section {
     depth: usize,
     plan: usize,
     history: usize,
+    epoch: u32,
 }
 
 struct Piece {
@@ -28,6 +29,7 @@ struct Piece {
     replacements: Vec<Option<Rewritten>>,
     used: usize,
     retired: Vec<u64>,
+    replaced: Vec<Frozen>,
     before: Originals,
 }
 
@@ -95,11 +97,16 @@ impl Frontier {
         split
     }
 
+    /// The frontier may have opened the second level without a call to
+    /// `rewrite`. A frozen branch there that is rebuilt leaves the tree, as
+    /// its checkpointed page would on replay.
     fn rebuild(
         &self,
         top: &Branch,
         changes: Vec<Option<Rewritten>>,
         left: &mut usize,
+        epoch: u32,
+        replaced: &mut Vec<Frozen>,
     ) -> Result<Rewritten> {
         assert_eq!(changes.len(), self.children.len());
         let mut parts = changes.into_iter();
@@ -125,15 +132,16 @@ impl Frontier {
                     parts.nth(len - 1);
                     original.nth(len - 1);
                 } else {
+                    retire_frozen(&top[i].target, epoch, left, replaced)?;
                     let mut sub = Vec::with_capacity(len);
                     for part in parts.by_ref().take(len) {
                         apply(&mut sub, &mut original, part);
                     }
-                    parents(sub, left)?.extend_into(&mut edges);
+                    parents(sub, left, epoch)?.extend_into(&mut edges);
                 }
             }
         }
-        parents(edges, left)
+        parents(edges, left, epoch)
     }
 }
 
@@ -149,7 +157,9 @@ impl Section {
             src,
             buffers,
             remaining: self.plan,
+            epoch: self.epoch,
             retired: Vec::new(),
+            replaced: Vec::new(),
             capture: capture::Capture::piece(
                 changes,
                 self.edits.start,
@@ -184,6 +194,7 @@ impl Section {
             replacements,
             used: self.plan - patch.remaining,
             retired: patch.retired,
+            replaced: patch.replaced,
             before,
         }))
     }
@@ -216,6 +227,7 @@ impl Patch<'_, '_> {
             depth: if frontier.widths.is_empty() { 1 } else { 2 },
             plan,
             history,
+            epoch: self.epoch,
         };
         let mut waiting = Vec::with_capacity(lanes - 1);
         for i in 1..lanes {
@@ -257,11 +269,18 @@ impl Patch<'_, '_> {
         for part in pieces {
             self.remaining -= part.used;
             self.retired.extend(part.retired);
+            self.replaced.extend(part.replaced);
             self.capture.join(part.before);
             children.extend(part.replacements);
         }
         frontier
-            .rebuild(top, children, &mut self.remaining)
+            .rebuild(
+                top,
+                children,
+                &mut self.remaining,
+                self.epoch,
+                &mut self.replaced,
+            )
             .map(Some)
     }
 }

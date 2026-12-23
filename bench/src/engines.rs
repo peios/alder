@@ -78,6 +78,9 @@ impl Backend {
                     options.open(path)
                 }
                 .unwrap();
+                if cfg.exact {
+                    db.exact_checkpoints(true).unwrap();
+                }
                 if !create {
                     let mut budget = db.memory_budget();
                     budget.cache_bytes = cfg.cache;

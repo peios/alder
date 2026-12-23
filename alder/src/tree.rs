@@ -16,12 +16,14 @@ mod prewrite;
 mod recycling;
 mod relocate;
 mod seal;
+mod settle;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use edit::Plan;
 pub(crate) use prewrite::Prewrite;
 pub(crate) use recycling::Buffers;
+pub(crate) use settle::Frozen;
 
 use crate::format::{Block, Bytes};
 use crate::page::{Holder, Kind, Page, SIZE, View};
@@ -31,7 +33,7 @@ use crate::{Error, Result};
 use blob::Blob;
 use branch::Branch;
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 // Count routing nodes inside suffix trees as well. Long shared-key
 // families may need several levels per segment. Keep a ceiling even on
@@ -44,9 +46,13 @@ const SEGMENT: usize = 768;
 // slots fit even with disjoint keys. Part of the replay layout version.
 const INLINE_LIMIT: usize = 2039;
 
+/// Every node an edit builds carries the epoch of its tree. A cut starts the
+/// next epoch without touching a node. A resident node of an earlier epoch
+/// is then frozen: it belongs to the checkpoint that the cut began.
 #[derive(Clone, Default)]
 pub(crate) struct Tree {
     root: Option<Link>,
+    epoch: u32,
 }
 
 #[derive(Clone)]
@@ -58,7 +64,41 @@ enum Link {
 struct Node {
     kind: NodeKind,
     height: u8,
+    epoch: u32,
     dirty: u64,
+    /// The part of `dirty` that was born in this node's own epoch. The two
+    /// differ only while frozen nodes remain below.
+    fresh: u64,
+    memory: usize,
+    /// Where the seal of a frozen tree wrote this node. Written once.
+    sealed: OnceLock<Box<Sealed>>,
+}
+
+/// The slot of a sealed node, and every slot of the overflow chains written
+/// for a leaf's resident values. Its page names only the head of each chain.
+struct Sealed {
+    at: Block,
+    chains: Box<[u64]>,
+}
+
+impl Node {
+    fn new(kind: NodeKind, height: u8, epoch: u32, counts: Counts) -> Self {
+        Self {
+            kind,
+            height,
+            epoch,
+            dirty: counts.dirty,
+            fresh: counts.fresh,
+            memory: counts.memory,
+            sealed: OnceLock::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Counts {
+    dirty: u64,
+    fresh: u64,
     memory: usize,
 }
 
@@ -102,6 +142,16 @@ impl Leaf {
     // change checkpoint timing or admit redo that a build with full-sized
     // leaves could not replay under the same budget.
     const CHARGE: usize = size_of::<Leaf<[u8; SIZE]>>() + size_of::<Node>() + 16;
+
+    /// One block for the page and one for each block of a resident value.
+    /// Suffix trees are nodes of their own.
+    fn blocks(&self) -> u64 {
+        1 + self
+            .pending
+            .iter()
+            .map(|v| blob::blocks(v.len()))
+            .sum::<u64>()
+    }
 }
 
 #[derive(Clone)]
@@ -145,6 +195,23 @@ impl Link {
         match self {
             Self::Disk(_) => (0, 0),
             Self::Dirty(n) => (n.dirty, n.memory),
+        }
+    }
+
+    /// Dirty blocks below this link that were born in `epoch`. A node of
+    /// another epoch holds none, because nothing newer can lie below it.
+    fn fresh(&self, epoch: u32) -> u64 {
+        match self {
+            Self::Dirty(n) if n.epoch == epoch => n.fresh,
+            _ => 0,
+        }
+    }
+
+    /// A resident node that an earlier epoch built.
+    fn frozen(&self, epoch: u32) -> Option<&Arc<Node>> {
+        match self {
+            Self::Dirty(n) if n.epoch != epoch => Some(n),
+            _ => None,
         }
     }
 }
@@ -293,14 +360,35 @@ impl Tree {
         }
     }
 
+    /// No resident node survives, so the epoch can start again.
     pub(crate) fn from_disk(root: Option<Block>) -> Self {
         Self {
             root: root.map(Link::Disk),
+            epoch: 0,
         }
     }
 
     pub(crate) fn dirty_count(&self) -> u64 {
         self.root.as_ref().map_or(0, |x| x.cost().0)
+    }
+
+    /// Dirty blocks born since the last cut. Equal to [Self::dirty_count]
+    /// unless a cut is waiting for [Self::settle].
+    pub(crate) fn fresh_count(&self) -> u64 {
+        self.root.as_ref().map_or(0, |x| x.fresh(self.epoch))
+    }
+
+    /// Start the next epoch. This tree stays as the frozen one, for
+    /// [Self::seal_frozen]. The returned tree shares every node with it and
+    /// takes the edits that follow. At most one cut may be unsettled.
+    pub(crate) fn cut(&self) -> Result<Self> {
+        if self.dirty_count() != self.fresh_count() {
+            return Err(Error::Invalid("a cut is already waiting to be settled"));
+        }
+        Ok(Self {
+            root: self.root.clone(),
+            epoch: self.epoch.wrapping_add(1),
+        })
     }
 
     pub(crate) fn height(&self) -> u64 {

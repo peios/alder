@@ -507,6 +507,19 @@ impl Database {
         db.checkpoint_settled(writer.as_mut().ok_or(Error::MemoryOnly)?)
     }
 
+    /// Unstable, and not part of the interface. Write checkpoints page for
+    /// page as the tree stands in memory, without packing leaves or writing
+    /// any early. This exists to measure that path before checkpoints run
+    /// beside commits, and will go when they do.
+    #[doc(hidden)]
+    pub fn exact_checkpoints(&self, on: bool) -> Result<()> {
+        let db = &self.inner;
+        let mut writer = db.lock_writer()?;
+        db.check()?;
+        writer.as_mut().ok_or(Error::MemoryOnly)?.set_exact(on);
+        Ok(())
+    }
+
     /// Checkpoint, then return unused space at the ends of the data and
     /// log files to the filesystem. Returns the reduction in total file
     /// length in bytes. This keeps the database identity, positions and

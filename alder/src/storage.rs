@@ -92,6 +92,9 @@ pub(crate) struct Storage {
     /// The first anchor is then the only durable name for the tree, so it
     /// must not be rewritten until this is false again.
     exposed: bool,
+    /// Checkpoint through a cut: seal the tree in the shape it has in
+    /// memory, then settle. No leaf is packed or written early.
+    exact: bool,
     stopped: bool,
 }
 
@@ -148,6 +151,7 @@ impl Storage {
             pace: Pace::default(),
             defer: false,
             exposed: false,
+            exact: false,
             stopped: false,
         })
     }
@@ -244,6 +248,7 @@ impl Storage {
             pace: Pace::default(),
             defer: false,
             exposed: false,
+            exact: false,
             stopped: false,
         };
         while storage.log.tip != end {
@@ -380,6 +385,15 @@ impl Storage {
     /// second anchor.
     pub(crate) fn set_deferred(&mut self, defer: bool) {
         self.defer = defer;
+    }
+
+    /// Whether a checkpoint goes through a cut and keeps the exact shape.
+    /// Early page writes stop, because such a checkpoint cannot claim them.
+    pub(crate) fn set_exact(&mut self, exact: bool) {
+        self.exact = exact;
+        if exact {
+            self.prewrite = None;
+        }
     }
 
     /// Confirm a second anchor that a checkpoint left to a later barrier.
@@ -643,6 +657,11 @@ impl Storage {
             ),
         };
         let (plan, before) = work?;
+        // Every checkpoint settles before it returns, so the tree that
+        // takes commits holds no frozen node for an edit to replace.
+        if !plan.replaced.is_empty() {
+            return Err(Error::Corrupt("edit replaced a frozen node"));
+        }
         if self.dirty_cost(&plan) > self.limits.dirty {
             return Err(if self.pending() {
                 Error::Pressure(crate::Pressure::Dirty {
@@ -682,6 +701,7 @@ impl Storage {
     fn prewrite(&mut self, plan: &Plan, durable: bool) -> Result<()> {
         let pages = plan.tree.dirty_count();
         if self.prewrite.is_none()
+            && !self.exact
             && durable
             && self.skip_prewrite == 0
             && self.groups >= 16
@@ -709,11 +729,28 @@ impl Storage {
         }
         if self.pending() {
             pager.retire(&self.retired);
-            self.current = self
-                .seal(&self.current.clone(), true, Some(pager))
-                .inspect_err(|_| self.stopped = true)?;
+            let sealed = if self.exact {
+                self.checkpoint_exact(pager)
+            } else {
+                self.seal(&self.current.clone(), true, Some(pager))
+            };
+            self.current = sealed.inspect_err(|_| self.stopped = true)?;
         }
         Ok(self.current.clone())
+    }
+
+    /// Cut, seal the frozen tree and settle, without letting go of the
+    /// caller's hold. No edit falls between the cut and the settling, so
+    /// the settled tree must be the sealed root and nothing else.
+    fn checkpoint_exact(&mut self, pager: &Pager) -> Result<Tree> {
+        let frozen = self.current.clone();
+        let live = frozen.cut()?;
+        let sealed = self.seal(&frozen, true, Some(pager))?;
+        let settled = live.settle()?;
+        if settled.dirty_count() != 0 || settled.clean_root() != sealed.clean_root() {
+            return Err(Error::Corrupt("settled tree differs from its checkpoint"));
+        }
+        Ok(settled)
     }
 
     fn seal(&mut self, tree: &Tree, reset: bool, seed: Option<&Pager>) -> Result<Tree> {
@@ -737,6 +774,7 @@ impl Storage {
         let mut batch = self.prewrite.take();
         self.groups = 0;
         let mode = match seed {
+            Some(pager) if reset && self.exact => arena::Seal::Frozen(pager),
             Some(pager) if reset => arena::Seal::Checkpoint(pager, batch.as_deref_mut()),
             _ => arena::Seal::Replay,
         };

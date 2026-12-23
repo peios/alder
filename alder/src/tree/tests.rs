@@ -556,10 +556,11 @@ fn branch_routes_match_full_separators_after_run_replacement() {
                         target: target(i as u64 + 2),
                     })
                     .collect(),
+                0,
             );
             let mut next = branch.clone();
             for i in (0..count).step_by(3) {
-                next.replace(i, target(i as u64 + 999));
+                next.replace(i, target(i as u64 + 999), 0);
             }
             for (i, k) in keys.iter().enumerate() {
                 assert_eq!(branch.route(k), i);

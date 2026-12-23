@@ -122,7 +122,12 @@ impl Blob {
         }
     }
 
-    pub(super) fn write(bytes: &[u8], sink: &mut impl Sink) -> Result<Self> {
+    /// Append the slot of every block written to `slots`, when given.
+    pub(super) fn write(
+        bytes: &[u8],
+        sink: &mut impl Sink,
+        mut slots: Option<&mut Vec<u64>>,
+    ) -> Result<Self> {
         debug_assert!(!bytes.is_empty());
         let mut next = None;
         for chunk in bytes.chunks(PAYLOAD).rev() {
@@ -131,7 +136,11 @@ impl Blob {
                 block[..Block::WIDTH].copy_from_slice(&Block::encode(ptr));
             }
             block[Block::WIDTH..Block::WIDTH + chunk.len()].copy_from_slice(chunk);
-            next = Some(sink.put(&block)?);
+            let at = sink.put(&block)?;
+            if let Some(list) = slots.as_deref_mut() {
+                list.push(at.slot);
+            }
+            next = Some(at);
         }
         Ok(Self {
             len: bytes.len(),

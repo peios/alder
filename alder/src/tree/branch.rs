@@ -2,7 +2,7 @@
 //! therefore does not touch the reference counts of every other subtree.
 //! Runs are private to memory. They never affect page boundaries or disk
 //! layout, and a split or minimum-key change still uses the normal packer.
-use super::{Child, Link, Node, NodeKind};
+use super::{Child, Counts, Link, Node, NodeKind};
 use std::cmp::Ordering;
 use std::ops::Index;
 use std::sync::Arc;
@@ -34,16 +34,22 @@ struct Run {
     local: usize,
     shared: usize,
     dirty: u64,
+    /// Counted for `epoch` alone. A branch of a later epoch that still
+    /// shares this run finds nothing fresh in it.
+    fresh: u64,
+    epoch: u32,
     height: u8,
 }
 
 impl Run {
-    fn new(edges: Arc<[Child]>) -> Self {
+    fn new(edges: Arc<[Child]>, epoch: u32) -> Self {
         let mut run = Self {
             edges,
             local: 0,
             shared: 0,
             dirty: 0,
+            fresh: 0,
+            epoch,
             height: 0,
         };
         run.local = size_of::<Run>()
@@ -53,18 +59,21 @@ impl Run {
                 .iter()
                 .map(|e| size_of::<Child>() + 16 + e.minimum.len())
                 .sum::<usize>();
-        run.recount();
+        run.recount(epoch);
         run
     }
 
-    fn recount(&mut self) {
+    fn recount(&mut self, epoch: u32) {
         self.shared = 0;
         self.dirty = 0;
+        self.fresh = 0;
+        self.epoch = epoch;
         self.height = 0;
         for child in self.edges.iter() {
             let (count, bytes) = child.target.cost();
             self.shared += bytes;
             self.dirty += count;
+            self.fresh += child.target.fresh(epoch);
             self.height = self.height.max(child.target.height());
         }
     }
@@ -78,7 +87,7 @@ impl Index<usize> for Branch {
 }
 
 impl Branch {
-    pub(super) fn new(children: Vec<Child>) -> Self {
+    pub(super) fn new(children: Vec<Child>, epoch: u32) -> Self {
         debug_assert!(!children.is_empty());
         let mut runs = Vec::with_capacity(children.len().div_ceil(RUN));
         let prefix = children[0]
@@ -93,7 +102,7 @@ impl Branch {
             .collect();
         let mut source = children.into_iter();
         while source.len() != 0 {
-            runs.push(Run::new(source.by_ref().take(RUN).collect()));
+            runs.push(Run::new(source.by_ref().take(RUN).collect(), epoch));
         }
         Self {
             runs: runs.into_boxed_slice(),
@@ -164,31 +173,40 @@ impl Branch {
         lo.saturating_sub(1)
     }
 
-    pub(super) fn replace(&mut self, index: usize, next: Link) {
+    pub(super) fn replace(&mut self, index: usize, next: Link, epoch: u32) {
         let run = &mut self.runs[index / RUN];
         Arc::make_mut(&mut run.edges)[index % RUN].target = next;
-        run.recount();
+        run.recount(epoch);
     }
 
     /// Charge a whole logical branch even when its runs are shared.
-    pub(super) fn finish(self) -> (Node, usize) {
+    pub(super) fn finish(self, epoch: u32) -> (Node, usize) {
         let mut local = size_of::<Node>() + 16 + 16 + size_of_val(&*self.heads);
         let mut shared = 0;
         let mut dirty = 1;
+        let mut fresh = 1;
         let mut height = 0;
         for r in &self.runs {
             local += r.local;
             shared += r.shared;
             dirty += r.dirty;
+            if r.epoch == epoch {
+                fresh += r.fresh;
+            }
             height = height.max(r.height);
         }
+        let counts = Counts {
+            dirty,
+            fresh,
+            memory: local + shared,
+        };
         (
-            Node {
-                height: height.saturating_add(1),
-                kind: NodeKind::Branch(self),
-                dirty,
-                memory: local + shared,
-            },
+            Node::new(
+                NodeKind::Branch(self),
+                height.saturating_add(1),
+                epoch,
+                counts,
+            ),
             local,
         )
     }
