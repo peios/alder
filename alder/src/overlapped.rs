@@ -242,6 +242,20 @@ impl Run {
         }
     }
 
+    /// Wait until the thread has taken the last step of the checkpoint in
+    /// flight, if there is one. The next commit finishes it. What a test
+    /// then sees does not depend on the speed of the thread.
+    fn rest(&self) {
+        while let writer = self.db.inner.lock_writer().unwrap()
+            && let Some(storage) = writer.as_ref()
+            && storage.in_flight()
+            && !storage.landed()
+        {
+            drop(writer);
+            thread::yield_now();
+        }
+    }
+
     fn check(&self) {
         let (sequence, rows) = contents(&self.db, &self.store).unwrap();
         assert_eq!(sequence, self.base + self.done);
@@ -623,6 +637,7 @@ fn a_small_database_keeps_a_small_log_beside_overlapped_checkpoints() {
             .unwrap();
         tx.commit().unwrap();
         run.base += 1;
+        run.rest();
         let now = run.db.stats();
         if now.checkpoint_sequence != last {
             finished += 1;
