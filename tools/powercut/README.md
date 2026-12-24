@@ -36,7 +36,7 @@ and the report. Each stage also runs alone:
 |---|---|
 | `prep` | Copy the commit, build the guest program for it and for each control, and make an image of every filesystem. A short guest makes the ZFS pool |
 | `pilot` | Every case with one image per flush interval. A quick check that the rig works |
-| `controls` | Each control on two or three cases. Every run must fail |
+| `controls` | Each control on one to three cases. Every run must fail |
 | `head` | Every case with the main plan |
 | `report` | Summarise the logs. Exits with an error unless every expectation is met |
 | `one VARIANT FILESYSTEM CASE CONFIG` | One run. `CONFIG` is the inside of a JSON object, such as `'"plan":{"lost":1}'` |
@@ -106,7 +106,7 @@ FILESYSTEMS="overlay btrfs" tools/powercut/run pilot
 - [`filesystems.sh`](filesystems.sh) fetches the packages, unpacks the kernel
   modules and makes the images. `tools/fsqual` uses it too.
 - [`mutate.py`](mutate.py) makes the controls: copies of the source with one
-  barrier removed.
+  barrier or rule removed.
 - [`report.py`](report.py) checks the results.
 
 The host first records one run of a case. From that record it builds crash
@@ -140,6 +140,23 @@ explains the step letters.
 | `overlap-compact`, `overlap-extended` | Checkpoints that confirm a weak log tail beside their page writes |
 | `upkeep-walk`, `upkeep-map` | Compaction, trim, maintenance, repack and reopening, with and without the allocation map |
 | `deferred-compact`, `deferred-extended` | Checkpoints that Alder starts itself in a small log, with `HeaderFlush::Deferred`, so each leaves its second header copy to a later flush |
+| `flight-compact`, `flight-extended` | Commits that overlap checkpoints, in a small log that wraps at every second one. The guest fails the case if fewer than three wrap |
+
+The large frames in the `flight` cases come straight after a cut that wraps.
+They don't fit in the space that is free, so the commit has to wait for the
+checkpoint. Without them, no commit reaches the frames that a crash can still
+need, and `nowrapbound` does not fail.
+
+## The controls
+
+| Control | What it breaks |
+|---|---|
+| `nologsync` | No flush of the log file does anything |
+| `nopagesync` | A checkpoint writes its first anchor without flushing the pages |
+| `noanchorsync` | A checkpoint ends without flushing its anchors |
+| `noflightsync` | `nopagesync`, for a checkpoint that commits overlap |
+| `noflightanchor` | `noanchorsync`, for a checkpoint that commits overlap |
+| `nowrapbound` | Commits write over log frames that the older anchor still needs |
 
 ## Read the results
 
@@ -148,7 +165,7 @@ directory. `report` prints one row per run.
 
 - A failure on `head` is a defect in Alder or in the rig. `first` in the JSON
   file names the images and the reason.
-- A control that does not fail means the rig cannot see that barrier. Fix
+- A control that does not fail means the rig cannot see what it breaks. Fix
   that before trusting a clean campaign.
 - On btrfs and ZFS the control without the page barrier (`nopagesync`) has
   not failed in any run. Neither overwrites in place, and the flush that

@@ -144,11 +144,34 @@ fn options(limit_kib: u64) -> Options {
     }
     o.log_file_bytes = FILE_HEADER_BYTES + (limit_kib << 10);
     match std::env::var("flush").unwrap().as_str() {
-        "both" => (),
+        "both" | "overlap" => (),
         "deferred" => o.header_flush = HeaderFlush::Deferred,
         _ => panic!("bad flush"),
     }
     o
+}
+/// Whether commits overlap checkpoints in this case.
+fn overlap() -> bool {
+    std::env::var("flush").unwrap() == "overlap"
+}
+/// The case's settings that belong to an open database.
+fn tuned(db: Database) -> Database {
+    if overlap() {
+        db.overlapped_checkpoints(true).unwrap();
+    }
+    db
+}
+/// Where the newest frame that a witness names ends in the log.
+fn log_end() -> u64 {
+    let wal = File::open(WAL).unwrap();
+    let mut newest = (0, 0);
+    for slot in 0..2 {
+        let mut h = [0; 96];
+        wal.read_exact_at(&mut h, header(slot)).unwrap();
+        let n = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().unwrap());
+        newest = newest.max((n(32), n(48)));
+    }
+    newest.1
 }
 fn fill<M>(db: &Database, w: &mut Transaction<M>, x: Tx) -> Result<()> {
     let (kv, log) = (db.store("kv")?, db.store("log")?);
@@ -179,12 +202,13 @@ fn run(case: &str, limit: u64) {
     // A large checkpoint hands its page writes to a helper thread only with a second processor.
     assert!(std::thread::available_parallelism().unwrap().get() > 1);
     m.say("X create");
-    let mut db = options(limit).create(DB).unwrap();
+    let mut db = tuned(options(limit).create(DB).unwrap());
     db.create_store("kv").unwrap();
     db.create_journal("log").unwrap();
     assert_eq!(db.stats().log_layout, Some(layout()));
     m.say("C");
     let (mut t, mut used, mut check) = (0, db.stats().log_used, db.stats().checkpoint_sequence);
+    let (mut end, mut wraps) = (0, 0);
     let mut ops = Vec::new();
     for s in case.split(',') {
         let (s, n) = s
@@ -301,13 +325,20 @@ fn run(case: &str, limit: u64) {
             }
             "r" => {
                 drop(db);
-                db = options(limit).open(DB).unwrap();
+                db = tuned(options(limit).open(DB).unwrap());
                 settled(&db);
                 m.say(&format!("A {t}"));
             }
             _ => panic!("{s}"),
         }
         m.say(&format!("o {i}"));
+        if overlap() {
+            // Only a cut that wrapped sends a commit back, so count those.
+            let now = log_end();
+            wraps += usize::from(now < end && matches!(&s[..1], "s" | "w"));
+            end = now;
+            continue;
+        }
         // Report the frames this step appended, read from the log itself.
         let s = db.stats();
         if s.log_used < used || s.checkpoint_sequence != check {
@@ -324,6 +355,8 @@ fn run(case: &str, limit: u64) {
             used += n(72);
         }
     }
+    // The case is there to cut the power around these.
+    assert!(!overlap() || wraps >= 3, "{wraps} cuts sent the log back");
     m.say("END");
     loop {
         std::thread::park();
@@ -345,7 +378,7 @@ fn witnesses() -> String {
         let n = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().unwrap());
         assert_eq!(
             h[8],
-            if layout() == LogLayout::Compact { 4 } else { 5 },
+            if layout() == LogLayout::Compact { 6 } else { 7 },
             "log format version"
         );
         let frame = |at: u64, len: u64| {
@@ -451,6 +484,7 @@ fn check(limit: u64) {
             m.say(&format!("V {}", witnesses()));
             let db = options(limit)
                 .open(DB)
+                .map(tuned)
                 .map_err(|e| format!("open: {e:?}"))?;
             let Some(had) = inspect(&db)? else {
                 m.say("NOSTORE");

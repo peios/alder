@@ -19,7 +19,8 @@ REV=${REV:-HEAD}
 WORK=${WORK:-$root/target/powercut/work}
 PKGS=${PKGS:-$root/target/powercut/packages}
 target=x86_64-unknown-linux-musl
-variants=(head nologsync nopagesync noanchorsync)
+variants=(head nologsync nopagesync noanchorsync noflightsync noflightanchor
+    nowrapbound)
 # Every filesystem the rig can mount. ext4 is part of the guest kernel.
 known=(ext4 xfs overlay btrfs f2fs ntfs3 exfat zfs)
 FILESYSTEMS=${FILESYSTEMS:-ext4 xfs}
@@ -95,11 +96,15 @@ make_pool() {
 
 # Name, steps, room for log frames in KiB, layout, allocation map and header flush. guest.rs
 # explains the steps. The deferred cases have room for about four of their larger frames, so
-# that Alder starts checkpoints by itself. Only those defer the second header copy.
+# that Alder starts checkpoints by itself. Only those defer the second header copy. The flight
+# cases let commits overlap checkpoints, in a log that makes every second one wrap. There, eight
+# frames of 64 KiB from an empty log bring it to a cut that wraps, with 256 KiB free before the
+# frames a crash can still need. The frame of 304 KiB that follows has to wait for the checkpoint.
 cases() {
     local upkeep='s60*4,k,s8*16,w24,c,w16,s8,t,w8,m12,s8,p8,w16,r,s8,k,t,s8'
     local overlap='s12,k,w8,w24,k,w32,k,s16,w60,k,s8,w8,w12,k,w32'
     local deferred='s60*10,w24,s12*6,w60,r,s60*6,w16,s8*8,k,s60*5'
+    local flight='s60*8,s300,w24*4,s12*10,w8*3,k,s60*8,w300,k,s60*8,s300,s28*12,w60*4,s8*10,r,s60*8,s300,k,s60*8,w300,s60*6'
     cat <<EOF
 helper-weak s8,k,w8448,k,s8,w8448,k,s8 20480 extended 1 both
 helper-durable s8,k,s8448,k,s8,s8448,k,s8 20480 compact 0 both
@@ -109,6 +114,8 @@ upkeep-walk $upkeep 4096 compact 0 both
 upkeep-map $upkeep 4096 extended 1 both
 deferred-compact $deferred 256 compact 0 deferred
 deferred-extended $deferred 256 extended 1 deferred
+flight-compact $flight 640 compact 0 overlap
+flight-extended $flight 640 extended 1 overlap
 EOF
 }
 
@@ -157,6 +164,9 @@ controls() {
     run_case noanchorsync "$1" upkeep-walk "$control_plan"
     run_case nopagesync "$1" deferred-extended "$control_plan"
     run_case noanchorsync "$1" deferred-compact "$control_plan"
+    run_case noflightsync "$1" flight-extended "$control_plan"
+    run_case noflightanchor "$1" flight-compact "$control_plan"
+    run_case nowrapbound "$1" flight-compact "$control_plan"
 }
 
 # Run one stage on every filesystem of FILESYSTEMS, JOBS of them at a time.

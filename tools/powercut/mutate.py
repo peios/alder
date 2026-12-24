@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Break one barrier in each control's private copy of the source.
+"""Break one barrier or rule in each control's private copy of the source.
 
 Usage: mutate.py SOURCES
 
 SOURCES holds one copy of the tree per control, named after it. Each control
-must fail its campaign, or the rig is not sensitive to that barrier. Every
+must fail its campaign, or the rig is not sensitive to what it broke. Every
 replaced text must occur exactly once. Update the texts in the same commit as
 the source they match.
 """
@@ -68,6 +68,35 @@ def main() -> None:
         "storage.rs",
         "            d.sync_contents(FileId::Data)?;\n            2\n",
         "            2\n",
+    )
+    # The same for a checkpoint that commits overlap: its first anchor can
+    # reach the disk before its pages.
+    replace(
+        root,
+        "noflightsync",
+        "storage/flight.rs",
+        "            Step::DataBarrier => {\n"
+        "                d.sync_contents(FileId::Data)?;\n",
+        "            Step::DataBarrier => {\n",
+    )
+    # Such a checkpoint ends, and lets the log and the replaced pages be
+    # reused, while neither of its anchors is known to be durable.
+    for step in ("FirstBarrier", "SecondBarrier"):
+        replace(
+            root,
+            "noflightanchor",
+            "storage/flight.rs",
+            f"            Step::{step} => {{\n"
+            "                d.sync_contents(FileId::Data)?;\n",
+            f"            Step::{step} => {{\n",
+        )
+    # Commits write over log frames that the older anchor still needs.
+    replace(
+        root,
+        "nowrapbound",
+        "storage/log.rs",
+        "self.wrap.map_or(file, |wrap| wrap.bound)",
+        "self.wrap.map_or(file, |wrap| file.max(wrap.bound))",
     )
 
 
