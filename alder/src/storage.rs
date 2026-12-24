@@ -7,6 +7,8 @@
 //! The data file contains two anchors and immutable blocks. The log file
 //! contains two alternating length/flush witnesses and complete redo frames.
 //! A checkpoint switches both anchors before the log can start another chain.
+//! Commits that overlap one carry the chain on, and may take it back to the
+//! start of the file.
 mod arena;
 mod flight;
 pub(crate) use flight::{Finished, Runner, Spent};
@@ -266,7 +268,8 @@ impl Storage {
             stopped: false,
         };
         while storage.log.tip != end {
-            let (next, changes) = log::read(storage.device.as_ref(), storage.log.tip, end.offset)?
+            let (d, base) = (storage.device.as_ref(), storage.anchor.tip);
+            let (next, changes) = log::follow(d, base, storage.log.tip, proof.log_len)?
                 .ok_or(Error::Corrupt("log changed during recovery"))?;
             let plan = loop {
                 if !storage.pending() {
@@ -366,22 +369,41 @@ impl Storage {
     /// retired slots where commits are pending, and the log wherever the
     /// anchor sits inside a chain.
     pub(crate) fn reclaimable(&self) -> bool {
-        self.pending() || self.log_used() != 0
+        self.pending() || !self.log.at_start()
     }
 
-    /// Reuse the existing log when a durable group would grow it. Require
-    /// the dirty blocks to fit in both 1 MiB and a third of the used log.
-    /// Limit the data file too, bounding retirements and map construction.
-    pub(crate) fn recycle(&self, changes: &Changes) -> bool {
-        let left = self.log.proof.log_len - self.log.tip.offset;
-        if left >= 16 * BLOCK || !self.pending() {
-            return false;
-        }
+    /// A checkpoint would cost little beside the log it lets later commits
+    /// reuse. Require the dirty blocks to fit in both 1 MiB and a third of
+    /// the used log. Limit the data file too, bounding retirements and map
+    /// construction.
+    fn cheap(&self) -> bool {
         let used = self.log_used() / BLOCK;
         let pages = self.current.dirty_count();
-        if used < 64 || self.log.slots() > 4096 || pages > 256 || used < 3 * pages {
+        used >= 64 && self.log.slots() <= 4096 && pages <= 256 && used >= 3 * pages
+    }
+
+    /// The next few commits would grow the log.
+    fn crowded(&self) -> bool {
+        self.log.proof.log_len - self.log.tip.offset < 16 * BLOCK
+    }
+
+    /// A cut now would keep the log from growing. It has room for two
+    /// chains: the first ends half way, so that the second can end before
+    /// the log is full and send the third back into the space of the first.
+    fn fold(&self) -> bool {
+        let start = self.layout().start();
+        let half = (self.log.proof.log_len - start) / 2;
+        let first = self.anchor.tip.offset == start;
+        self.cheap() && (self.crowded() || first && self.log_used() >= half)
+    }
+
+    /// Reuse the existing log when a durable group would grow it. Beside
+    /// overlapped checkpoints a cut does that, see [Self::cut_due].
+    pub(crate) fn recycle(&self, changes: &Changes) -> bool {
+        if self.overlap || !self.pending() || !self.crowded() || !self.cheap() {
             return false;
         }
+        let left = self.log.proof.log_len - self.log.tip.offset;
         // Every frame occupies at least one block. With a short tail,
         // check the exact padded length only for a bounded group. The
         // normal preparation path still handles larger groups and errors.
@@ -431,14 +453,27 @@ impl Storage {
         }
     }
 
-    /// Half the dirty budget is in use and no checkpoint is in flight. The
-    /// other half takes the commits that overlap the next one.
+    /// Half the dirty budget is in use, or this checkpoint's share of the
+    /// log, and no checkpoint is in flight. The other half of the budget
+    /// takes the commits that overlap the next one.
     pub(crate) fn cut_due(&self) -> bool {
         self.overlap
             && self.flight.is_none()
             && self.pending()
             && self.private.strong_count() == 0
-            && self.current.memory() + 8 * self.retired.len() >= self.limits.dirty / 2
+            && (self.current.memory() + 8 * self.retired.len() >= self.limits.dirty / 2
+                || self.log_used() >= self.log_share()
+                || self.fold())
+    }
+
+    /// How long the chain may get before a cut. The log holds the chains of
+    /// two checkpoints before a cut can send it back to its start. A quarter
+    /// of the limit stays for the commits that overlap a slow checkpoint.
+    /// Eight dirty budgets are enough for both chains, because a page that
+    /// was rewritten so often costs little to write once.
+    fn log_share(&self) -> u64 {
+        let room = self.limits.log - self.layout().start();
+        (room / 8 * 3).min((self.limits.dirty as u64).saturating_mul(4))
     }
 
     /// Confirm a second anchor that a checkpoint left to a later barrier.
@@ -458,20 +493,16 @@ impl Storage {
     /// The pause target asks for a checkpoint before the next group. A
     /// private tree forbids one, and then the dirty budget still bounds it.
     ///
-    /// An overlapped checkpoint leaves the log where it is, so the pause
-    /// target does not apply and the log grows instead. Eight dirty
-    /// budgets of log then ask for the one checkpoint that moves it back.
+    /// Commits do not wait for an overlapped checkpoint, so the target does
+    /// not apply to one.
     pub(crate) fn due(&self) -> bool {
-        if !self.pending() || self.private.strong_count() != 0 {
-            return false;
-        }
-        if self.overlap {
-            let bound = (self.limits.dirty as u64).saturating_mul(8);
-            return self.log_used() >= bound;
-        }
-        self.pace
-            .pages()
-            .is_some_and(|pages| self.current.dirty_count() >= pages)
+        !self.overlap
+            && self.pending()
+            && self.private.strong_count() == 0
+            && self
+                .pace
+                .pages()
+                .is_some_and(|pages| self.current.dirty_count() >= pages)
     }
 
     /// Dirty bytes at which the next checkpoint is expected.
@@ -485,8 +516,9 @@ impl Storage {
     pub(crate) fn file_sizes(&self) -> (u64, u64) {
         (self.log.proof.data_len, self.log.proof.log_len)
     }
+    /// Bytes of log that recovery would replay.
     pub(crate) fn log_used(&self) -> u64 {
-        self.log.tip.offset - self.layout().start()
+        self.log.chain(self.anchor.tip)
     }
     pub(crate) fn overhead(&self) -> usize {
         let map = match &self.flight {
@@ -525,7 +557,7 @@ impl Storage {
             return Err(Error::Stopped);
         }
         if self.log.tip != self.anchor.tip
-            || self.log_used() != 0
+            || !self.log.at_start()
             || self.private.strong_count() != 0
             || self.flight.is_some()
         {
@@ -595,7 +627,8 @@ impl Storage {
         // The durable space proof is shared with normal admission. No
         // emergency-only blocks need identity, ownership or recovery rules.
         let slots = self.live() + reserve.data_bytes / BLOCK;
-        let bytes = reserve.log_bytes.saturating_sub(self.log_used());
+        let used = self.log.tip.offset - self.layout().start();
+        let bytes = reserve.log_bytes.saturating_sub(used);
         self.ensure(slots, bytes).inspect_err(|e| {
             if !matches!(e, Error::Pressure(_)) {
                 self.stopped = true;
@@ -720,14 +753,16 @@ impl Storage {
         if bytes > self.limits.log - self.layout().start() {
             return Err(Error::Limit("frame exceeds log capacity"));
         }
-        // A full log requires a new root and a fresh chain. Do not read
-        // cold paths, collect old values or encode a frame against a root
-        // we already know the caller will have to replace.
+        // A full log requires a new root and a fresh chain, or the end of
+        // the checkpoint in flight if that is what holds the space. Do not
+        // read cold paths, collect old values or encode a frame against a
+        // root we already know the caller will have to replace.
         let end = self.log.tip.offset + bytes;
-        if end > self.limits.log {
+        let limit = self.log.limit(self.limits.log);
+        if end > limit {
             return Err(Error::Pressure(crate::Pressure::LogFile {
                 required: end,
-                limit: self.limits.log,
+                limit,
             }));
         }
         // One plan, from the exact current physical root, in exactly the
@@ -875,8 +910,13 @@ impl Storage {
             .checked_sub(before as u64)
             .ok_or(Error::Corrupt("more retirements than live slots"))?
             + frozen.dirty_count();
-        // The cut is a position inside the current chain. The log goes on
-        // from there, and only a blocking checkpoint starts another chain.
+        // The cut is a position inside the current chain, and later frames
+        // carry the chain on from there. They go to the start of the file
+        // if enough of it was free before this cut. The new anchor names
+        // the place where its successor goes, and so its chain is one run.
+        if self.log.can_wrap(self.anchor.tip) {
+            self.log.wrap(self.anchor.tip);
+        }
         let anchor = Anchor {
             db: self.anchor.db,
             generation,
@@ -1028,6 +1068,7 @@ impl Storage {
         }
         self.arena = std::mem::take(&mut job.arena);
         self.anchor = job.anchor;
+        self.log.unbind();
         self.peak = flight.peak;
         let frozen = std::mem::take(&mut job.tree);
         let live = std::mem::replace(&mut self.current, settled.clone());
@@ -1050,10 +1091,10 @@ impl Storage {
         // A checkpoint in flight lands first. Its leftovers are freed here:
         // this caller waits for page writes and barriers in any case.
         drop(self.land(pager)?);
-        // One that landed left its anchor inside the chain. Start another
-        // chain even when nothing was committed since. Maintenance and
-        // trimming need the log at its start.
-        if self.pending() || self.log_used() != 0 {
+        // One that landed may have left its anchor inside the file. Start
+        // another chain even when nothing was committed since. Maintenance
+        // and trimming need the log at its start.
+        if self.reclaimable() {
             pager.retire(&self.retired);
             let sealed = if self.exact {
                 self.checkpoint_exact(pager)

@@ -47,7 +47,7 @@ impl Storage {
         // The switch starts a chain at a later sequence, so the log must be
         // at its start. An overlapped checkpoint leaves it further on.
         if self.pending()
-            || self.log_used() != 0
+            || !self.log.at_start()
             || self.flight.is_some()
             || self.private.strong_count() != 0
         {

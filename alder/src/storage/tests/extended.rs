@@ -41,10 +41,10 @@ fn new_layout_is_explicit_and_mismatches_fail_before_recovery() {
     let image = cold(&t);
     for file in [Data, Wal] {
         for at in [0, GUARD] {
-            assert_eq!(image.read(file, at + 8, 4), 5u32.to_le_bytes());
+            assert_eq!(image.read(file, at + 8, 4), 7u32.to_le_bytes());
             let mut bad = image.clone();
             let mut header = bad.read(file, at, BLOCK_SIZE);
-            header[8..12].copy_from_slice(&6u32.to_le_bytes());
+            header[8..12].copy_from_slice(&8u32.to_le_bytes());
             let (body, seal) = header.split_at_mut(BLOCK_SIZE - 16);
             seal.copy_from_slice(&hash(body));
             bad.overwrite(file, at, &header);

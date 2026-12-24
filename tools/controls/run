@@ -22,6 +22,7 @@ STORAGE = "alder/src/storage.rs"
 LOG = "alder/src/storage/log.rs"
 META = "alder/src/storage/meta.rs"
 PRIVATE = "alder/src/storage/private.rs"
+RESTORE = "alder/src/storage/restore.rs"
 ENGINE = "alder/src/engine.rs"
 COMMIT = "alder/src/commit.rs"
 DEVICE = "alder/src/device.rs"
@@ -500,14 +501,14 @@ CONTROLS = [
         "flight-log-left-inside-chain",
         "a blocking checkpoint with nothing to write leaves the log away from its start",
         STORAGE,
-        ("        if self.pending() || self.log_used() != 0 {\n            pager.retire",
+        ("        if self.reclaimable() {\n            pager.retire",
          "        if self.pending() {\n            pager.retire"),
     ),
     control(
         "flight-maintenance-inside-chain",
         "maintenance starts while the anchor sits inside a log chain",
         PRIVATE,
-        ("        if self.pending()\n            || self.log_used() != 0\n",
+        ("        if self.pending()\n            || !self.log.at_start()\n",
          "        if self.pending()\n"),
     ),
     # The same checkpoint through the public interface, with a thread taking its steps.
@@ -557,6 +558,92 @@ CONTROLS = [
         ("                    Err(e) => self.conclude(&mut jobs, &writer, Err(e)),\n",
          "                    Err(_) => self.conclude(&mut jobs, &writer, Err(Error::Stopped)),\n"),
     ),
+    # A cut can send the chain of frames back to the start of the log.
+    control(
+        "wrap-over-needed-run",
+        "commits write over frames that recovery from the older anchor still needs",
+        LOG,
+        ("self.wrap.map_or(file, |wrap| wrap.bound)",
+         "self.wrap.map_or(file, |wrap| file.max(wrap.bound))"),
+    ),
+    control(
+        "wrap-into-space-of-this-cut",
+        "a cut reuses the space that only its own checkpoint will free",
+        LOG,
+        ("        let free = anchor.offset - anchor.layout.start();",
+         "        let free = self.tip.offset - anchor.layout.start();"),
+        ("            bound: anchor.offset,", "            bound: self.tip.offset,"),
+    ),
+    control(
+        "wrap-not-followed",
+        "recovery ends where the chain went back to the start",
+        LOG,
+        ("[Some((here, physical)), back]", "[Some((here, physical)), back.filter(|_| false)]"),
+    ),
+    control(
+        "wrap-repair-in-place-only",
+        "a torn frame at the start of the log is not repaired from the witness",
+        LOG,
+        ("                    .flatten()\n                    .any(|(at, through)| {",
+         "                    .flatten()\n                    .take(1)\n"
+         "                    .any(|(at, through)| {"),
+    ),
+    control(
+        "wrap-restore-first-run-only",
+        "a restore leaves out the frames after the wrap",
+        RESTORE,
+        ("Some(left) => ((from, left), (anchor.tip.layout.start(), end)),",
+         "Some(left) => ((from, left), (end, end)),"),
+    ),
+    control(
+        "wrap-anchor-left-behind",
+        "the anchor of a cut that wrapped names the end of the old run",
+        STORAGE,
+        ("        if self.log.can_wrap(self.anchor.tip) {",
+         "        let tip = self.log.tip;\n        if self.log.can_wrap(self.anchor.tip) {"),
+        ("            tip: self.log.tip,\n            live: base,",
+         "            tip,\n            live: base,"),
+    ),
+    control(
+        "wrap-bound-outlives-finish",
+        "commits still avoid the old run after no crash can need it",
+        STORAGE,
+        ("        self.log.unbind();\n", ""),
+    ),
+    control(
+        "wrap-full-log-blocks",
+        "a commit without log space takes a blocking checkpoint and does not wait for the one "
+        "in flight",
+        COMMIT,
+        ("Pressure::Dirty { .. } | Pressure::LogFile { .. }", "Pressure::Dirty { .. }"),
+    ),
+    control(
+        "wrap-no-log-share",
+        "a long log does not ask for a cut",
+        STORAGE,
+        ("                || self.log_used() >= self.log_share()\n",
+         "                || self.log_used() >= self.log_share().max(u64::MAX)\n"),
+    ),
+    control(
+        "wrap-small-log-grows",
+        "a small database lets its log grow where a cheap cut would reuse it",
+        STORAGE,
+        ("                || self.fold())", "                || (false && self.fold()))"),
+    ),
+    control(
+        "wrap-first-chain-fills-log",
+        "a small database cuts only when its log is full, and then has no space to wrap into",
+        STORAGE,
+        ("(self.crowded() || first && self.log_used() >= half)",
+         "(self.crowded() || first && self.log_used() >= 2 * half)"),
+    ),
+    control(
+        "wrap-reserve-beside-checkpoint",
+        "a reserve is refused because a checkpoint in flight holds the log",
+        ENGINE,
+        ("        db.land(storage)?;\n        let result = storage.set_reserve(reserve);",
+         "        let result = storage.set_reserve(reserve);"),
+    ),
 ]
 
 
@@ -587,7 +674,7 @@ def copy_tree(tree: Path) -> None:
 
 
 def cargo_test(tree: Path, profile: list[str], *extra: str) -> subprocess.CompletedProcess[str]:
-    return run("cargo", "test", "--locked", *profile, "--target-dir", str(WORK / "build"),
+    return run("cargo", "test", "--locked", *profile, "--target-dir", str(tree.parent / "build"),
                "-p", "alder", "--lib", *extra, cwd=tree)
 
 
@@ -611,6 +698,8 @@ def main() -> int:
     parser.add_argument("names", nargs="*", help="controls to run; all by default")
     parser.add_argument("--list", action="store_true", help="list the controls and exit")
     parser.add_argument("--release", action="store_true", help="test optimised builds")
+    parser.add_argument("--shard", metavar="K/N",
+                        help="run every Nth control from the Kth on, in a copy of its own")
     args = parser.parse_args()
     known = {control.name: control for control in CONTROLS}
     if args.list:
@@ -621,8 +710,15 @@ def main() -> int:
         raise SystemExit(f"unknown control: {', '.join(unknown)}")
     selected = [known[name] for name in args.names] or CONTROLS
     profile = ["--release"] if args.release else []
+    work = WORK
+    if args.shard:
+        number, count = (int(part) for part in args.shard.split("/"))
+        if not 1 <= number <= count:
+            raise SystemExit("--shard takes K/N with K from 1 to N")
+        selected = selected[number - 1::count]
+        work = WORK / f"shard-{number}"
 
-    tree = WORK / "tree"
+    tree = work / "tree"
     tree.mkdir(parents=True, exist_ok=True)
     copy_tree(tree)
     baseline = cargo_test(tree, profile)

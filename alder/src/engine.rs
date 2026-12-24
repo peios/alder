@@ -621,9 +621,9 @@ impl Database {
     /// checkpoint: freeze the tree when half the dirty budget is in use
     /// and write it on another thread while commits carry on. Such
     /// checkpoints are exact, and the pause target does not apply to them.
-    /// The log returns to its start only at a checkpoint that blocks, so it
-    /// grows to several times the dirty budget. Turning this off lets a
-    /// checkpoint already in flight finish.
+    /// The log keeps the commits of two checkpoints, so its file grows
+    /// larger than it does with checkpoints that block. Turning this off
+    /// lets a checkpoint already in flight finish.
     #[doc(hidden)]
     pub fn overlapped_checkpoints(&self, on: bool) -> Result<()> {
         let db = &self.inner;
@@ -729,6 +729,8 @@ impl Database {
         let mut writer = db.lock_writer()?;
         db.check()?;
         let storage = writer.as_mut().ok_or(Error::MemoryOnly)?;
+        // A checkpoint in flight can keep the log from using its free space.
+        db.land(storage)?;
         let result = storage.set_reserve(reserve);
         if storage.stopped() {
             db.stop();

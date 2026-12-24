@@ -41,21 +41,87 @@ impl Encoded {
     }
 }
 
+/// The log. Frames form a chain, in which each names the one before it. A
+/// chain starts at the position that an anchor names and runs on from there.
+/// A cut may send it back to the start of the file, into space that was
+/// free before the cut. It does so at most once after any anchor that a
+/// crash can recover from, because the next cut waits until both anchors
+/// name this one.
 pub(super) struct Log {
     pub proof: Witness,
     slot: usize,
     pub tip: Tip,
+    wrap: Option<Wrap>,
+}
+
+/// A chain that went back to the start of the file, seen from the anchor
+/// before that.
+#[derive(Clone, Copy)]
+struct Wrap {
+    /// Where the first run ends.
+    left: u64,
+    /// Where the first run begins. The anchor there may still be the one a
+    /// crash recovers from, so the second run must end before it.
+    bound: u64,
 }
 
 pub(super) struct Verified {
     pub(super) end: Tip,
     // Only the frame ending exactly at the latest witness can need repair.
     pub(super) repair: Option<(u64, Box<[u8]>)>,
+    /// Where the first run ends if the chain went back to the start.
+    pub(super) left: Option<u64>,
 }
 
 impl Log {
     pub(super) fn new(proof: Witness, slot: usize, tip: Tip) -> Self {
-        Self { proof, slot, tip }
+        Self {
+            proof,
+            slot,
+            tip,
+            wrap: None,
+        }
+    }
+
+    /// Whether a cut here can send the chain back to the start. Only space
+    /// that the anchor behind the cut already left free counts. Half the
+    /// length of the chain is enough: commits take less than that while a
+    /// checkpoint is in flight, or they wait for it.
+    pub(super) fn can_wrap(&self, anchor: Tip) -> bool {
+        let free = anchor.offset - anchor.layout.start();
+        free != 0 && free * 2 >= self.tip.offset - anchor.offset
+    }
+
+    /// Go on at the start of the file. Everything up to the tip belongs to
+    /// the chain of `anchor`, and stays until that is no longer needed.
+    pub(super) fn wrap(&mut self, anchor: Tip) {
+        self.wrap = Some(Wrap {
+            left: self.tip.offset,
+            bound: anchor.offset,
+        });
+        self.tip.offset = anchor.layout.start();
+    }
+
+    /// Both anchors now name a position after the first run.
+    pub(super) fn unbind(&mut self) {
+        self.wrap = None;
+    }
+
+    /// Where the next frame has to end, in a file of at most `file` bytes.
+    pub(super) fn limit(&self, file: u64) -> u64 {
+        self.wrap.map_or(file, |wrap| wrap.bound)
+    }
+
+    /// Bytes that recovery from `anchor` would replay.
+    pub(super) fn chain(&self, anchor: Tip) -> u64 {
+        match self.wrap {
+            Some(wrap) => wrap.left - wrap.bound + self.tip.offset - anchor.layout.start(),
+            None => self.tip.offset - anchor.offset,
+        }
+    }
+
+    pub(super) fn at_start(&self) -> bool {
+        self.tip.offset == self.tip.layout.start()
     }
 
     pub(super) fn slots(&self) -> u64 {
@@ -71,13 +137,20 @@ impl Log {
         let physical = d.len(FileId::Log)?;
         let mut here = start;
         let mut repair = None;
+        let mut left = None;
         let mut proved = here.seq >= self.proof.tip.seq;
         loop {
-            let next = if let Some((next, _)) = read(d, here, physical)? {
+            let next = if let Some((next, _)) = follow(d, start, here, physical)? {
                 next
             } else if !proved
                 && let Some(raw) = self.proof.copy(d, self.slot)?
-                && here.offset + raw.len() as u64 == self.proof.tip.offset
+                && places(start, here, physical)
+                    .into_iter()
+                    .flatten()
+                    .any(|(at, through)| {
+                        let end = at.offset + raw.len() as u64;
+                        end == self.proof.tip.offset && end <= through
+                    })
             {
                 // Never bridge a gap, hide an I/O error, substitute for
                 // another linked frame, or install a copy from an old epoch.
@@ -88,13 +161,17 @@ impl Log {
                 if seq != self.proof.tip.seq || seal != self.proof.tip.previous {
                     return Err(Error::Corrupt("embedded log frame at wrong position"));
                 }
-                repair = Some((here.offset, raw));
+                repair = Some((self.proof.tip.offset - raw.len() as u64, raw));
                 self.proof.tip
             } else {
                 break;
             };
             if next.offset > self.proof.log_len {
                 return Err(Error::Corrupt("frame outside provisioned log"));
+            }
+            // A frame ends after it begins, except across the way back.
+            if next.offset <= here.offset {
+                left = Some(here.offset);
             }
             here = next;
             if here == self.proof.tip {
@@ -104,7 +181,11 @@ impl Log {
         if !proved {
             return Err(Error::Corrupt("lost or damaged durable log prefix"));
         }
-        Ok(Verified { end: here, repair })
+        Ok(Verified {
+            end: here,
+            repair,
+            left,
+        })
     }
 
     /// Both the enlarged files and their new reservation must be durable
@@ -125,7 +206,8 @@ impl Log {
             .offset
             .checked_add(log_bytes)
             .ok_or(Error::Limit("log file size"))?;
-        if data > limits.data || log > limits.log {
+        let log_limit = self.limit(limits.log);
+        if data > limits.data || log > log_limit {
             return Err(Error::Pressure(if data > limits.data {
                 crate::Pressure::DataFile {
                     required: data,
@@ -134,7 +216,7 @@ impl Log {
             } else {
                 crate::Pressure::LogFile {
                     required: log,
-                    limit: limits.log,
+                    limit: log_limit,
                 }
             }));
         }
@@ -235,12 +317,13 @@ impl Log {
             _ => redo::encode(self.tip.seq + 1, last, self.tip.previous, changes)?,
         };
         let offset = self.tip.offset + raw.len() as u64;
-        if offset > self.proof.log_len {
+        if offset > self.limit(self.proof.log_len) {
             return Err(Error::Corrupt("log append exceeds reservation"));
         }
-        // Log reuse starts at a durable anchor. Otherwise demand an exact
-        // witness of the preceding frame. A weak prefix always needs the
-        // ordinary two barriers, even if its last edit would fit.
+        // Log reuse starts at a durable anchor, or at a cut that has just
+        // confirmed the whole chain. Otherwise demand an exact witness of
+        // the preceding frame. A weak prefix always needs the ordinary two
+        // barriers, even if its last edit would fit.
         let copy = durable
             && (self.tip.offset == self.tip.layout.start() || self.tip == self.proof.tip)
             && self.proof.fits(&raw);
@@ -303,7 +386,42 @@ impl Log {
     }
 }
 
-pub(super) fn read(d: &dyn Device, tip: Tip, through: u64) -> Result<Option<(Tip, Changes)>> {
+/// Where the frame after `here` can begin, in the chain that starts at
+/// `base`, and the offset it has to end by. The first run lies at `base` or
+/// after it. A cut can have ended it anywhere, and the chain then goes on at
+/// the start of the file, in the space before `base`.
+fn places(base: Tip, here: Tip, physical: u64) -> [Option<(Tip, u64)>; 2] {
+    let start = Tip {
+        offset: here.layout.start(),
+        ..here
+    };
+    if here.offset < base.offset {
+        [Some((here, base.offset)), None]
+    } else {
+        let back = (base.offset > start.offset).then_some((start, base.offset));
+        [Some((here, physical)), back]
+    }
+}
+
+/// The frame after `here` in the chain that starts at `base`: the position
+/// after it, and its edits. A frame belongs to the chain only if it names
+/// the frame before it, whose digest covers a random seed. No frame of an
+/// earlier pass over the same space can do that.
+pub(super) fn follow(
+    d: &dyn Device,
+    base: Tip,
+    here: Tip,
+    physical: u64,
+) -> Result<Option<(Tip, Changes)>> {
+    for (at, through) in places(base, here, physical).into_iter().flatten() {
+        if let Some(found) = read(d, at, through)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+fn read(d: &dyn Device, tip: Tip, through: u64) -> Result<Option<(Tip, Changes)>> {
     let remaining = through.saturating_sub(tip.offset);
     if remaining < BLOCK {
         return Ok(None);

@@ -11,7 +11,9 @@
 //! Expected contents come from [`edits`], never from the database.
 use crate::device::{Device, FileId};
 use crate::fault::{Call, Fault, FaultDevice, Image, Survivors};
-use crate::{Database, Error, MaintenanceOptions, MemoryBudget, Options, Result, Scan, Store};
+use crate::{
+    Database, Error, MaintenanceOptions, MemoryBudget, Options, Result, Scan, SpaceReserve, Store,
+};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -519,7 +521,7 @@ fn whatever_needs_a_finished_checkpoint_lands_the_one_in_flight() {
     let mut run = Run::new(256 << 10, Duration::from_millis(10));
     let small = MaintenanceOptions::default();
     type Call<'a> = &'a dyn Fn(&Run) -> Result<()>;
-    let checks: [(&str, Call); 6] = [
+    let checks: [(&str, Call); 7] = [
         ("verify", &|run| run.db.verify()),
         ("checkpoint", &|run| run.db.checkpoint()),
         ("trim", &|run| run.db.trim_files().map(drop)),
@@ -530,6 +532,12 @@ fn whatever_needs_a_finished_checkpoint_lands_the_one_in_flight() {
             tx.stage()?;
             // Dropped unpublished: the rows stay as the model has them.
             Ok(())
+        }),
+        ("reserve", &|run| {
+            run.db.set_space_reserve(SpaceReserve {
+                data_bytes: 64 << 10,
+                log_bytes: 1 << 20,
+            })
         }),
         ("a smaller budget", &|run| {
             let budget = MemoryBudget {
@@ -550,8 +558,29 @@ fn whatever_needs_a_finished_checkpoint_lands_the_one_in_flight() {
     run.db.verify().unwrap();
 }
 
+/// Commits `count` groups and returns how many checkpoints finished, how
+/// many of those blocked, and the longest log that recovery would have had
+/// to replay. One that blocks covers every commit before the group that
+/// asked for it and leaves nothing in flight.
+fn follow(run: &mut Run, count: usize) -> (usize, usize, u64) {
+    let (mut finished, mut blocked, mut most) = (0, 0, 0);
+    let mut last = run.db.stats().checkpoint_sequence;
+    for _ in 0..count {
+        run.commit().unwrap();
+        let now = run.db.stats();
+        if now.checkpoint_sequence != last {
+            finished += 1;
+            let all = now.checkpoint_sequence == Some(now.sequence - 1);
+            blocked += usize::from(all && !run.flying);
+        }
+        most = most.max(now.log_used);
+        last = now.checkpoint_sequence;
+    }
+    (finished, blocked, most)
+}
+
 #[test]
-fn the_log_returns_to_its_start_after_eight_dirty_budgets() {
+fn the_log_stays_within_eight_dirty_budgets_and_no_checkpoint_blocks() {
     let dirty = 512 << 10;
     let mut run = Run::new(dirty, Duration::ZERO);
     // A database of a few megabytes checkpoints sooner than grow its log,
@@ -568,26 +597,72 @@ fn the_log_returns_to_its_start_after_eight_dirty_budgets() {
         run.base += 1;
     }
     run.db.checkpoint().unwrap();
-    let (mut most, mut resets, mut last) = (0, 0, 0);
-    for _ in 0..2400 {
-        run.commit().unwrap();
-        let used = run.db.stats().log_used;
-        resets += usize::from(used < last);
-        most = most.max(used);
-        last = used;
+    run.db.trim_files().unwrap();
+    let (finished, blocked, most) = follow(&mut run, 2400);
+    assert!(finished >= 20, "{finished} checkpoints");
+    assert_eq!(blocked, 0, "of {finished} checkpoints");
+    let file = run.db.stats().log_file_bytes - crate::storage::LOG_START;
+    assert!(most < 5 * dirty as u64, "the chain reached {most} bytes");
+    assert!(file < 9 * dirty as u64, "the file reached {file} bytes");
+    run.check();
+    run.recover(Survivors::Nothing);
+}
+
+/// With budgets far larger than the database, only the length of the log
+/// asks for a checkpoint. It does so before the log grows for good.
+#[test]
+fn a_small_database_keeps_a_small_log_beside_overlapped_checkpoints() {
+    let mut run = Run::new(64 << 20, Duration::ZERO);
+    let small = run.db.create_store("small").unwrap();
+    run.base += 1;
+    let (mut finished, mut blocked, mut settled) = (0, 0, 0);
+    let mut last = run.db.stats().checkpoint_sequence;
+    for n in 0..2400u32 {
+        let mut tx = run.db.write().unwrap();
+        tx.put(&small, (n % 40).to_be_bytes(), n.to_be_bytes().repeat(100))
+            .unwrap();
+        tx.commit().unwrap();
+        run.base += 1;
+        let now = run.db.stats();
+        if now.checkpoint_sequence != last {
+            finished += 1;
+            let all = now.checkpoint_sequence == Some(now.sequence - 1);
+            blocked += usize::from(all && !run.in_flight());
+        }
+        last = now.checkpoint_sequence;
+        if n == 1200 {
+            settled = now.log_file_bytes;
+        }
     }
-    // Overlapped checkpoints leave the log alone, so it passes the point
-    // where a blocking one would have emptied it. It never passes eight
-    // budgets by more than the group that found it there.
-    assert!(run.flights >= 20, "{} checkpoints overlapped", run.flights);
-    assert!(most > 4 * dirty as u64, "the log reached {most} bytes");
-    assert!(most < 9 * dirty as u64, "the log reached {most} bytes");
-    assert!(resets >= 2, "{resets} returns to the start");
-    assert!(
-        run.flights > 4 * resets,
-        "{} cuts for {resets}",
-        run.flights
-    );
+    assert!(finished >= 8, "{finished} checkpoints");
+    assert_eq!(blocked, 0, "of {finished} checkpoints");
+    let file = run.db.stats().log_file_bytes;
+    assert_eq!(file, settled, "the log file still grows");
+    let bytes = file - crate::storage::LOG_START;
+    assert!(bytes <= 2 << 20, "the log file reached {bytes} bytes");
+    let view = run.db.read().unwrap();
+    for key in 0..40u32 {
+        let value = view.get(&small, key.to_be_bytes()).unwrap().unwrap();
+        assert_eq!(&value[..], (2360 + key).to_be_bytes().repeat(100));
+    }
+    drop(view);
+    run.recover(Survivors::Nothing);
+}
+
+/// The log limit leaves room for a few dozen commits, and each checkpoint
+/// takes longer than that. A commit that finds no room waits for the
+/// checkpoint in flight, and no checkpoint has to block for the log.
+#[test]
+fn commits_that_fill_the_log_wait_for_the_checkpoint_in_flight() {
+    let options = Options {
+        log_file_bytes: crate::storage::LOG_START + (512 << 10),
+        ..options(4 << 20)
+    };
+    let mut run = Run::with(options, Duration::from_millis(8));
+    let (finished, blocked, most) = follow(&mut run, 500);
+    assert!(finished >= 8, "{finished} checkpoints");
+    assert_eq!(blocked, 0, "of {finished} checkpoints");
+    assert!(most <= 512 << 10, "the chain reached {most} bytes");
     run.check();
     run.recover(Survivors::Nothing);
 }

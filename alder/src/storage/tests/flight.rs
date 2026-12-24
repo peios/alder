@@ -6,21 +6,26 @@ use super::exact::{Rows, apply, changes, scan};
 use super::*;
 use crate::Pressure;
 
-const STEPS: usize = 6;
+pub(super) const STEPS: usize = 6;
 
-struct Run {
-    t: Trial,
-    rows: Rows,
-    seq: u64,
+pub(super) struct Run {
+    pub(super) t: Trial,
+    pub(super) rows: Rows,
+    pub(super) seq: u64,
     /// For each sequence: where its group began, where the caller could
     /// first rely on it, and the rows it leaves.
-    versions: Vec<(usize, usize, Rows)>,
+    pub(super) versions: Vec<(usize, usize, Rows)>,
     /// The most blocks in use at once since the last cut.
     high: u64,
+    /// After a cut that sent the log back, the run from the anchor behind
+    /// the cut up to the cut: where it begins, and its bytes.
+    needed: Option<(u64, Vec<u8>)>,
+    /// How many cuts sent the log back to its start.
+    pub(super) wraps: usize,
 }
 
 impl Run {
-    fn new(limits: Limits) -> Result<Self> {
+    pub(super) fn new(limits: Limits) -> Result<Self> {
         let d = FaultDevice::new(Image::empty());
         Storage::create(Arc::new(d.clone()), limits)?;
         let created = d.image().after_power_loss(Survivors::Nothing);
@@ -32,12 +37,15 @@ impl Run {
             seq: 0,
             versions: vec![(0, 0, Rows::new())],
             high: 0,
+            needed: None,
+            wraps: 0,
         })
     }
 
-    fn commit(&mut self, edits: &Changes, durable: bool) -> Result<()> {
+    pub(super) fn commit(&mut self, edits: &Changes, durable: bool) -> Result<()> {
         let begun = self.t.dev.position();
         self.t.append(edits, self.seq + 1, durable)?;
+        self.keeps_what_a_crash_needs();
         self.seq += 1;
         self.high = self.high.max(self.t.disk.live());
         apply(&mut self.rows, edits);
@@ -56,33 +64,59 @@ impl Run {
         last.1 = last.1.min(self.t.dev.position());
     }
 
-    fn cut(&mut self) -> Result<bool> {
+    fn log(&self, from: u64, to: u64) -> Vec<u8> {
+        let mut bytes = vec![0; (to - from) as usize];
+        self.t.dev.read(Wal, from, &mut bytes).unwrap();
+        bytes
+    }
+
+    /// Until the checkpoint in flight is finished, no commit writes over
+    /// the frames that recovery from the anchor behind it would replay.
+    fn keeps_what_a_crash_needs(&self) {
+        if let Some((from, bytes)) = &self.needed
+            && self.t.disk.in_flight()
+        {
+            let now = self.log(*from, from + bytes.len() as u64);
+            assert!(now == *bytes, "a frame landed on the log still needed");
+        }
+    }
+
+    pub(super) fn cut(&mut self) -> Result<bool> {
         if self.t.disk.in_flight() {
             assert!(matches!(self.t.disk.cut(&self.t.pager), Err(Error::Busy)));
             return Ok(false);
         }
         let live = self.t.disk.live();
+        let (from, to) = (self.t.disk.anchor.tip.offset, self.t.disk.log.tip.offset);
+        let chain = self.t.disk.log_used();
         let cut = self.t.disk.cut(&self.t.pager)?;
+        assert_eq!(self.t.disk.log_used(), chain, "a cut changed the chain");
         assert_eq!(cut, self.t.disk.in_flight());
         assert_eq!(self.t.disk.live(), live, "a cut changed the count");
         if cut {
             self.promise();
             self.high = live;
+            let wrapped = self.t.disk.log.tip.offset < to;
+            self.needed = wrapped.then(|| (from, self.log(from, to)));
+            self.wraps += usize::from(wrapped);
         }
         Ok(cut)
     }
 
-    fn step(&mut self) -> Result<bool> {
-        self.t.disk.advance(&self.t.pager)
+    pub(super) fn step(&mut self) -> Result<bool> {
+        let more = self.t.disk.advance(&self.t.pager)?;
+        self.keeps_what_a_crash_needs();
+        Ok(more)
     }
 
-    fn finish(&mut self) -> Result<bool> {
+    pub(super) fn finish(&mut self) -> Result<bool> {
         let live = self.t.disk.live();
         let Some(done) = self.t.disk.finish()? else {
             return Ok(false);
         };
         self.t.tree = done.tree;
         drop(done.spent);
+        self.needed = None;
         assert!(!self.t.disk.in_flight());
         assert_eq!(self.t.disk.live(), live, "the finish changed the count");
         // Recovery from the new anchor counts its peak from the cut, and
@@ -94,18 +128,20 @@ impl Run {
         Ok(true)
     }
 
-    fn seal(&mut self) -> Result<()> {
+    pub(super) fn seal(&mut self) -> Result<()> {
         self.t.seal()?;
+        self.needed = None;
         self.promise();
         assert!(!self.t.disk.in_flight());
         assert_eq!(self.t.disk.log_used(), 0);
+        assert!(self.t.disk.log.at_start());
         assert_eq!(self.t.tree.dirty_count(), 0);
         self.t.disk.verify()?;
         assert_eq!(scan(&self.t), self.rows);
         Ok(())
     }
 
-    fn reopened(&self) -> Result<Trial> {
+    pub(super) fn reopened(&self) -> Result<Trial> {
         let image = self.t.dev.image().after_power_loss(Survivors::Nothing);
         start(FaultDevice::new(image), self.t.disk.limits)
     }
@@ -120,7 +156,7 @@ fn pick(seed: &mut u64) -> usize {
 
 /// Enough short rows for several leaves under more than one branch, so
 /// that a commit replaces frozen branches as well as frozen leaves.
-fn wide(seed: &mut u64, rows: usize, space: usize) -> Changes {
+pub(super) fn wide(seed: &mut u64, rows: usize, space: usize) -> Changes {
     let mut out = Changes::new();
     for _ in 0..rows {
         let mut key = [0x77; 16];
@@ -134,7 +170,7 @@ fn wide(seed: &mut u64, rows: usize, space: usize) -> Changes {
     out
 }
 
-fn mixed(seed: &mut u64) -> Changes {
+pub(super) fn mixed(seed: &mut u64) -> Changes {
     if pick(seed).is_multiple_of(3) {
         wide(seed, 24, 900)
     } else {
@@ -190,6 +226,7 @@ fn commits_fall_between_all_the_steps_of_a_checkpoint() -> Result<()> {
 #[test]
 fn any_order_of_commits_steps_and_checkpoints_keeps_the_rows_and_the_map() -> Result<()> {
     let (mut cuts, mut finishes, mut landings) = (0, 0, 0);
+    let (mut wraps, mut full) = (0, 0);
     for round in 0..48u64 {
         let limits = Limits {
             checks: if round % 2 == 0 {
@@ -205,7 +242,19 @@ fn any_order_of_commits_steps_and_checkpoints_keeps_the_rows_and_the_map() -> Re
             match pick(&mut seed) % 20 {
                 0..=9 => {
                     let durable = !pick(&mut seed).is_multiple_of(4);
-                    run.commit(&mixed(&mut seed), durable)?;
+                    let edits = mixed(&mut seed);
+                    match run.commit(&edits, durable) {
+                        // The frames still needed begin too soon after the
+                        // start of the log. They go with the checkpoint.
+                        Err(Error::Pressure(Pressure::LogFile { limit, .. })) => {
+                            assert_eq!(limit, run.t.disk.anchor.tip.offset);
+                            while run.step()? {}
+                            assert!(run.finish()?);
+                            run.commit(&edits, durable)?;
+                            full += 1;
+                        }
+                        result => result?,
+                    }
                 }
                 10..=11 => cuts += usize::from(run.cut()?),
                 12..=16 => {
@@ -229,7 +278,10 @@ fn any_order_of_commits_steps_and_checkpoints_keeps_the_rows_and_the_map() -> Re
         assert_eq!(db.disk.seq(), run.seq, "round {round}");
         assert_eq!(scan(&db), run.rows, "round {round}");
         run.seal()?;
+        wraps += run.wraps;
     }
+    assert!(wraps > 25, "{wraps} cuts sent the log back");
+    assert!(full > 3, "{full} commits waited for log space");
     assert!(cuts > 120, "{cuts} cuts");
     assert!(finishes > 60, "{finishes} finishes away from a checkpoint");
     assert!(landings > 25, "{landings} checkpoints that landed another");
@@ -483,10 +535,12 @@ fn the_log_is_back_at_its_start_before_maintenance_or_trimming() -> Result<()> {
     assert!(matches!(run.t.disk.trim_files(), Err(Error::Busy)));
     let done = run.t.disk.land(&run.t.pager)?.unwrap();
     run.t.tree = done.tree;
-    // Landed with nothing committed since: the tree is clean, but the
-    // anchor sits inside the chain.
+    // Landed with nothing committed since: the tree is clean and nothing
+    // would be replayed, but the anchor sits inside the file.
     assert!(!run.t.disk.pending());
-    assert_ne!(run.t.disk.log_used(), 0);
+    assert_eq!(run.t.disk.log_used(), 0);
+    assert!(!run.t.disk.log.at_start());
+    assert!(run.t.disk.reclaimable());
     assert_eq!(run.t.tree.dirty_count(), 0);
     assert!(matches!(run.t.disk.begin_private(0), Err(Error::Busy)));
     assert!(matches!(run.t.disk.compact(), Err(Error::Busy)));

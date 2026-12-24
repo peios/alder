@@ -17,6 +17,7 @@ mod prewrite;
 mod restore;
 mod trim;
 mod witness;
+mod wrap;
 
 const LIMITS: Limits = Limits {
     layout: None,

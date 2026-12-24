@@ -33,9 +33,16 @@ impl Storage {
         // and optional allocation map. Normal open will walk the entire
         // checkpoint since the destination has no map.
         let mut buffer = vec![0; 256 << 10];
+        let (from, end) = (anchor.tip.offset, proof.tip.offset);
+        // A chain that went back to the start of the log has two runs.
+        let (first, second) = match verified.left {
+            Some(left) => ((from, left), (anchor.tip.layout.start(), end)),
+            None => ((from, end), (end, end)),
+        };
         for (file, mut start, end) in [
             (FileId::Data, DATA_START, proof.data_len),
-            (FileId::Log, anchor.tip.offset, proof.tip.offset),
+            (FileId::Log, first.0, first.1),
+            (FileId::Log, second.0, second.1),
         ] {
             while start < end {
                 let n = (end - start).min(buffer.len() as u64) as usize;

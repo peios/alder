@@ -279,11 +279,12 @@ fn all_sector_subsets_across_a_recovery_and_another_interruption() {
 }
 
 /// Versions 1 to 3 kept both copies of each header in the first two blocks of files that could be
-/// as short as two blocks. Such a database is named as unsupported, and nothing is written.
+/// as short as two blocks. Versions 4 and 5 kept every chain of frames in one run. Such a database
+/// is named as unsupported, and nothing is written.
 #[test]
 fn an_older_layout_is_refused_before_any_write() {
     let current = empty();
-    for (anchor, witness) in [(1u32, 1u32), (1, 2), (3, 3)] {
+    for (anchor, witness) in [(1u32, 1u32), (1, 2), (3, 3), (4, 4), (5, 5)] {
         // Whether the files kept their short length or were copied into longer ones.
         for len in [4 * BLOCK, DATA_START + BLOCK] {
             let older = FaultDevice::new(Image::empty());

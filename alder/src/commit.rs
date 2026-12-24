@@ -680,13 +680,18 @@ impl Inner {
         try_batch: bool,
     ) {
         let mut result = self.publish(jobs, disk, buffers, waiting, try_batch);
-        if matches!(result, Err(Error::Pressure(Pressure::Dirty { .. })))
-            && let Some(storage) = disk.as_mut().filter(|d| d.in_flight() && !d.stopped())
+        if matches!(
+            result,
+            Err(Error::Pressure(
+                Pressure::Dirty { .. } | Pressure::LogFile { .. }
+            ))
+        ) && let Some(storage) = disk.as_mut().filter(|d| d.in_flight() && !d.stopped())
         {
             // The budget is paying for two trees: the one that takes
-            // commits and the frozen one being written. Wait for that
-            // checkpoint, which lets go of the frozen tree, and cut again
-            // if what was built meanwhile is itself half the budget.
+            // commits and the frozen one being written. Or the log has
+            // reached the frames that are needed until that checkpoint is
+            // done. Wait for it, which frees either, and cut again if what
+            // was built meanwhile is itself half the budget.
             result = self
                 .land(storage)
                 .and_then(|_| self.tend(storage))

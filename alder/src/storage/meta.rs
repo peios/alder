@@ -19,13 +19,15 @@ const CHECK: usize = BLOCK_SIZE - 16;
 // Replay must use exactly the group layout charged at admission. Revision
 // 2 raises the maximum inline entry from 984 to 2039 bytes.
 const SPLITS: u32 = 2;
-// Versions 1 to 3 kept both copies of a header in adjacent blocks. They
-// are refused. Both files and both slots carry the same version.
-const COMPACT_FORMAT: u32 = 4;
+// Versions 1 to 3 kept both copies of a header in adjacent blocks. In
+// versions 4 and 5 a chain of frames was one run of blocks, and a build that
+// expects that would call a log damaged whose chain went back to the start.
+// All five are refused. Both files and both slots carry the same version.
+const COMPACT_FORMAT: u32 = 6;
 // Use a distinct version in BOTH files. An opener that does not know the
 // layout must refuse the database even if the newest witness is torn or
 // has no copy.
-const EXTENDED_FORMAT: u32 = 5;
+const EXTENDED_FORMAT: u32 = 7;
 const AREA: u64 = 64 << 10;
 // The final block of an area stays unused. Earlier layouts needed that to
 // keep the last copy apart from the first frame. The documented capacity of

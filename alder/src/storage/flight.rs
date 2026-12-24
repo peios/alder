@@ -10,6 +10,10 @@
 //! the old anchor started. Commits after the cut extend that chain. A crash
 //! before the new anchor is durable replays the whole chain from the old
 //! one. A crash after it replays the rest of the chain from the new one.
+//!
+//! The space before the old anchor holds nothing that either crash needs.
+//! Where there is enough of it, the cut sends the chain there, back to the
+//! start of the file. Until the finish no frame may reach the old anchor.
 //! Space is provisioned for both until the finish.
 //!
 //! Only the job touches the data file while it runs, with one exception.
