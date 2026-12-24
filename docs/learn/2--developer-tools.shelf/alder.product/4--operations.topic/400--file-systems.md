@@ -25,6 +25,11 @@ tested on each file system and what hasn't.
   lack of space. Running out of space then stops growth with `StorageFull`,
   and the existing data stays readable and writable.
 
+When the log grows, Alder also fills the new space with zeros. On ext4 a
+`Durable` commit into space that is only reserved takes about twice as long,
+because the file system has to record that the space is now in use. With the
+zeros in place, only the commit that grows the log takes longer.
+
 ## What has been tested
 
 The tests ran in a virtual machine on Linux 7.0 in December 2026, with
@@ -117,8 +122,9 @@ leave out one flush, and it must find a failure in every one of them.
   found their failures.
 - **NTFS** had no failed image, but 2.7% of its images would not mount,
   which is more than the campaign allows. After two clean cuts, 3 of 713
-  images would not mount. Alder writes zeros to new space on NTFS, which
-  makes growth slower there. Without that, a power cut lost committed data.
+  images would not mount. On NTFS Alder writes zeros to new space in both
+  files, not only in the log, which makes growth slower there. Without that,
+  a power cut lost committed data.
 - **f2fs** failed. No image failed after a single cut that lost all of the
   writes since the last flush or kept all of them. Nearly every failed image
   came from a cut that kept only some of them. After two clean cuts, 1 of
@@ -133,7 +139,8 @@ leave out one flush, and it must find a failure in every one of them.
 
 ZFS and btrfs write an overwritten block to a new place. They accept a
 reservation, but an overwrite still needs free space. A reservation
-therefore doesn't hold on them.
+therefore doesn't hold on them. That includes new log space, because Alder
+has already filled it with zeros and a commit overwrites them.
 
 When such a file system fills up, a commit can fail while it rewrites
 existing data. Alder then stops the instance:
