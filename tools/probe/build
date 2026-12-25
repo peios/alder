@@ -527,7 +527,7 @@ def apply(tree: Path) -> None:
         (tree / path).write_text(text.replace(old, new))
 
 
-def export(rev: str, work: Path) -> int:
+def export(rev: str, work: Path, out: Path) -> int:
     """Build another commit with its own copy of this tool."""
     source = work / "source"
     if source.exists():
@@ -541,7 +541,7 @@ def export(rev: str, work: Path) -> int:
     tool = source / "tools/probe/build"
     if not tool.exists():
         raise SystemExit(f"{rev} does not contain tools/probe/build")
-    return subprocess.run([sys.executable, str(tool), "--out", str(work / "bin")]).returncode
+    return subprocess.run([sys.executable, str(tool), "--out", str(out)]).returncode
 
 
 def main() -> int:
@@ -551,10 +551,11 @@ def main() -> int:
     parser.add_argument("--name", help="name of the build under target/probe; default: tree")
     args = parser.parse_args()
     work = ROOT / "target" / "probe" / (args.name or args.rev or "tree")
+    out = args.out or work / "bin"
     if args.rev:
         return export(subprocess.check_output(
             ["git", "rev-parse", "--verify", f"{args.rev}^{{commit}}"], cwd=ROOT, text=True
-        ).strip(), work)
+        ).strip(), work, out)
 
     tree = work / "tree"
     tree.mkdir(parents=True, exist_ok=True)
@@ -565,7 +566,6 @@ def main() -> int:
          "--target-dir", str(work / "build"), "--bins"], cwd=tree)
     if built.returncode != 0:
         return built.returncode
-    out = args.out or work / "bin"
     out.mkdir(parents=True, exist_ok=True)
     for name in ("alder-bench", "balance", "catchup", "checkpoint", "footprint", "records"):
         shutil.copy2(work / "build/release" / name, out / name)
