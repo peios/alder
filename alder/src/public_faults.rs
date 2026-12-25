@@ -1228,7 +1228,7 @@ fn interrupted_open_can_complete_an_unacknowledged_commit() {
 
 /// Wider than needed on each change. Every seed and option set is reproducible from its message.
 #[test]
-#[ignore = "about 40 seconds and 360 MiB in a debug build"]
+#[ignore = "about nine minutes in a debug build; ALDER_SEED runs one seed"]
 fn mixed_histories_survive_crashes_and_failures() {
     let mut requests = [0; 250];
     requests.iter_mut().zip(1..).for_each(|(id, n)| *id = n);
@@ -1256,6 +1256,22 @@ fn mixed_histories_survive_crashes_and_failures() {
         } else {
             options
         };
+        // Half the seeds let commits overlap checkpoints. Their histories are longer and hold wide
+        // rows, two of which half fill the dirty budget. A third of them have a log that two cuts
+        // nearly fill.
+        let overlap = seed % 8 >= 4;
+        let options = match (overlap, seed % 3) {
+            (false, _) => options,
+            (true, 1) => Options {
+                dirty_bytes: 256 << 10,
+                log_file_bytes: HEADERS + 40 * PAGE,
+                ..options
+            },
+            (true, _) => Options {
+                dirty_bytes: 256 << 10,
+                ..options
+            },
+        };
         let mut random = seed.wrapping_add(1).max(1);
         let mut below = |n: u64| {
             random ^= random << 13;
@@ -1269,8 +1285,9 @@ fn mixed_histories_survive_crashes_and_failures() {
             unused = rest;
             taken
         };
-        let mut ops: Vec<_> = (0..10)
-            .map(|_| match below(12) {
+        let (length, kinds) = if overlap { (18, 24) } else { (10, 12) };
+        let mut ops: Vec<_> = (0..length)
+            .map(|_| match below(kinds) {
                 0..4 => Op::Commit(take(1)[0], Process),
                 4..6 => Op::Commit(take(1)[0], Durable),
                 6 => Op::Put(below(8) as u8),
@@ -1278,20 +1295,27 @@ fn mixed_histories_survive_crashes_and_failures() {
                 8 => Op::Sync,
                 9 => Op::Checkpoint,
                 10 => Op::Abandon(take(2)),
-                _ => Op::Maintain(take(1 + below(3) as usize)),
+                11 => Op::Maintain(take(1 + below(3) as usize)),
+                _ => Op::Fill(1 + below(6) as u8),
             })
             .collect();
         if layout == Extended {
             // A witnessed tip, then a medium durable frame. Request 252 also replaces `extra`.
             ops.extend([Op::Sync, Op::Commit(252, Durable)]);
         }
-        eprintln!("seed {seed}, {layout:?}: {ops:?}");
+        eprintln!("seed {seed}, {layout:?}, overlap {overlap}: {ops:?}");
         let ids = u128::from(seed).to_le_bytes();
+        let mut flown = 0;
         let run = with_store_ids(ids, || {
             let mut run = Run::new(&options);
-            ops.iter().for_each(|op| run.apply(*op).unwrap());
+            run.db.overlapped_checkpoints(overlap).unwrap();
+            for op in &ops {
+                run.apply(*op).unwrap();
+                flown += usize::from(in_flight(&run.db));
+            }
             run
         });
+        assert!(overlap || flown == 0, "seed {seed}");
         assert_eq!(run.copies > 0, layout == Extended, "seed {seed}");
         let plan = Plan {
             seed,
@@ -1299,14 +1323,26 @@ fn mixed_histories_survive_crashes_and_failures() {
             ..Plan::default()
         };
         let mut index = 0;
-        run.sweep(plan, |_, next| {
+        run.sweep(plan, |_, mut next| {
             index += 1;
             if index % 11 == 0 {
                 let light = Plan { samples: 1, ..plan };
                 next.sweep(light, |_, _| ());
             }
+            // The recovered store lets commits overlap checkpoints of its own, the first of them
+            // from whichever anchor the interruption left newest.
+            if overlap && index % 101 == 0 {
+                next.db.overlapped_checkpoints(true).unwrap();
+                for n in 100..104 {
+                    next.apply(Op::Fill(n)).unwrap();
+                }
+                next.settle();
+                let light = Plan { samples: 0, ..plan };
+                next.sweep(light, |_, _| ());
+            }
         });
-        with_store_ids(ids, || fail_each_call(&options, &ops));
+        eprintln!("seed {seed}: {index} interruptions, a checkpoint in flight after {flown} ops");
+        with_store_ids(ids, || fail_each_call_in(&options, &ops, overlap));
     }
 }
 

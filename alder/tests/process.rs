@@ -39,6 +39,8 @@ const SCENARIO: &str = "ALDER_PROCESS_SCENARIO";
 const DATABASE: &str = "ALDER_PROCESS_DB";
 const ARGUMENT: &str = "ALDER_PROCESS_ARG";
 const MARK: &str = "@alder-process@ ";
+/// Follows the layout in a helper's argument when commits overlap checkpoints.
+const OVERLAP: &str = "+overlap";
 /// Upper bound for one helper report. Only a hang detector.
 const STEP: Duration = Duration::from_secs(60);
 /// A helper exits by itself after this, even if its parent was killed.
@@ -252,7 +254,10 @@ fn helper() {
         }
         "commits" => child_commits(&path),
         "maintain" => child_maintain(&path, &arg),
-        "race" => child_race(&path, named(&arg)),
+        "race" => match arg.strip_suffix(OVERLAP) {
+            Some(layout) => child_race(&path, named(layout), true),
+            None => child_race(&path, named(&arg), false),
+        },
         "recover" => {
             say("opening", "");
             let started = Instant::now();
@@ -400,8 +405,15 @@ fn name(layout: LogLayout) -> &'static str {
     }
 }
 
-fn child_race(path: &Path, layout: LogLayout) -> ! {
+/// With `overlap`, commits overlap the checkpoints that the small log asks
+/// for. The explicit ones and maintenance send the log back to its start, so
+/// they come less often.
+fn child_race(path: &Path, layout: LogLayout, overlap: bool) -> ! {
     let db = Arc::new(open_retry(&race_options(), path));
+    if let Err(e) = db.overlapped_checkpoints(overlap) {
+        fail("overlap", e);
+    }
+    let [rest, idle] = if overlap { [40, 60] } else { [1, 3] }.map(Duration::from_millis);
     let l = Arc::new(Ledger::find(&db.read().unwrap()));
     let start = db.read_durable().unwrap().durable_position().unwrap();
     say("position", &hex(&start.encode()));
@@ -457,13 +469,13 @@ fn child_race(path: &Path, layout: LogLayout) -> ! {
                 Err(Error::Busy) => {}
                 Err(e) => fail("checkpoint", e),
             }
-            thread::sleep(Duration::from_millis(1));
+            thread::sleep(rest);
         }
     });
     let maintainer = db.clone();
     thread::spawn(move || {
         loop {
-            thread::sleep(Duration::from_millis(3));
+            thread::sleep(idle);
             pause.store(true, Ordering::Relaxed);
             let mut m = None;
             for _ in 0..1000 {
@@ -667,8 +679,9 @@ fn with_layout(layout: LogLayout, options: Options) -> Options {
 struct Jitter(u64);
 
 impl Jitter {
-    /// The generator and the layout its seed selects: compact when even.
-    fn new() -> (Self, LogLayout) {
+    /// The generator, and the layout and mode its seed selects: compact when
+    /// even, overlapped checkpoints for the second two of every four.
+    fn new() -> (Self, (LogLayout, bool)) {
         let seed = std::env::var("ALDER_PROCESS_SEED")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -682,7 +695,7 @@ impl Jitter {
             LogLayout::Extended
         };
         eprintln!("process test seed {seed}");
-        (Self(seed | 1), layout)
+        (Self(seed | 1), (layout, seed % 4 >= 2))
     }
 
     fn micros(&mut self, below: u64) -> Duration {
@@ -939,19 +952,20 @@ fn maintenance_published(layout: LogLayout) {
 /// Kill racing writers, checkpoints and maintenance at an arbitrary point,
 /// then kill a recovering opener at an arbitrary point, then check the
 /// recovered ledger, journal resumption and that recovery is repeatable.
-/// Without a chosen layout, the seed's parity selects one.
-fn race(rounds: usize, acks_per_round: usize, chosen: Option<LogLayout>) {
+/// Without a chosen layout and mode, the seed selects both.
+fn race(rounds: usize, acks_per_round: usize, chosen: Option<(LogLayout, bool)>) {
     let dir = scratch();
     let path = dir.path().join("db");
     let (mut jitter, seeded) = Jitter::new();
-    let layout = chosen.unwrap_or(seeded);
-    eprintln!("{layout:?} log");
+    let (layout, overlap) = chosen.unwrap_or(seeded);
+    eprintln!("{layout:?} log, overlapped checkpoints {overlap}");
+    let mode = format!("{}{}", name(layout), if overlap { OVERLAP } else { "" });
     ledger_database(&with_layout(layout, race_options()), &path);
     let acked = Arc::new(Mutex::new(BTreeMap::<u8, u32>::new()));
     let (mut in_flight, mut killed_in_recovery, mut recovered_before_kill) = (0, 0, 0);
     let (mut longest_open, mut window) = (0, 1000u64);
     for round in 0..rounds {
-        let mut child = Helper::spawn("race", &path, name(layout));
+        let mut child = Helper::spawn("race", &path, &mode);
         let start = Position::decode(&unhex(&child.expect("position"))).unwrap();
         // Returns the writer of an acknowledgement.
         let record = |tag: &str, payload: &str| match tag {
@@ -1070,12 +1084,15 @@ fn race(rounds: usize, acks_per_round: usize, chosen: Option<LogLayout>) {
 
 #[test]
 fn racing_writers_checkpoints_and_maintenance_recover_a_prefix() {
-    race(2, 150, Some(LogLayout::Compact));
-    race(2, 150, Some(LogLayout::Extended));
+    for overlap in [false, true] {
+        race(2, 150, Some((LogLayout::Compact, overlap)));
+        race(2, 150, Some((LogLayout::Extended, overlap)));
+    }
 }
 
 /// Keep the number of acknowledged commits small on shared VM storage.
-/// `ALDER_PROCESS_SEED` selects the timing and, by parity, the layout.
+/// `ALDER_PROCESS_SEED` selects the timing, the layout by parity, and
+/// whether commits overlap checkpoints by the next bit.
 #[test]
 #[ignore = "one process and recovery interruption for the endurance kit"]
 fn interrupt_once() {

@@ -1,6 +1,7 @@
 //! Each interruption becomes the ancestor of the next run. Retain a small
 //! independent model of every group boundary that could have survived.
 use super::*;
+use crate::Pressure;
 use crate::campaign::Rng;
 use crate::fault::{CrashPoint, Interruption};
 use crate::format::INTERNAL_KEY;
@@ -117,6 +118,28 @@ fn interrupt(rng: &mut Rng, dev: &FaultDevice, cut: usize) -> Image {
     dev.trace().replay(point)
 }
 
+/// Starts a checkpoint that later commits overlap, or takes some steps of
+/// the one in flight. True when a cut sent the log back to its start.
+fn fly(rng: &mut Rng, t: &mut Trial, acks: &mut Vec<(usize, u64)>) -> bool {
+    if t.disk.in_flight() {
+        for _ in 0..rng.below(6) {
+            t.disk.advance(&t.pager).unwrap();
+        }
+        if rng.below(3) != 0
+            && let Some(done) = t.disk.finish().unwrap()
+        {
+            t.tree = done.tree;
+        }
+        return false;
+    }
+    if rng.below(2) != 0 || !t.disk.cut(&t.pager).unwrap() {
+        return false;
+    }
+    // The cut confirmed the log before it returned.
+    acks.push((t.dev.position(), t.disk.seq()));
+    t.disk.log.at_start()
+}
+
 fn lineage(rng: &mut Rng, layout: LogLayout) {
     let mut limits = Limits {
         layout: Some(layout),
@@ -126,6 +149,7 @@ fn lineage(rng: &mut Rng, layout: LogLayout) {
     Storage::create(Arc::new(dev.clone()), limits).unwrap();
     let mut image = dev.image().after_power_loss(Survivors::Nothing);
     let (mut origin, mut rows) = (0, Rows::new());
+    let (mut wraps, mut waits) = (0, 0);
     for round in 0..16 {
         limits.checks = if rng.below(2) == 0 {
             PageChecks::OnOpen
@@ -139,9 +163,20 @@ fn lineage(rng: &mut Rng, layout: LogLayout) {
         let first = t.dev.position();
         let mut acks = vec![(first, origin)];
         let mut versions = BTreeMap::from([(origin, (first, rows.clone()))]);
-        for _ in 0..4 + rng.below(4) {
+        // Half the rounds let commits overlap checkpoints. They are longer,
+        // and more of their calls are commits, so that the log can wrap.
+        let overlap = rng.below(2) == 0;
+        t.disk.set_overlap(overlap);
+        for _ in 0..if overlap { 24 } else { 4 } + rng.below(4) {
+            if overlap {
+                wraps += usize::from(fly(rng, &mut t, &mut acks));
+            }
             let seq = t.disk.seq();
-            let op = rng.below(12);
+            let op = if overlap && rng.below(4) != 0 {
+                5 + rng.below(7)
+            } else {
+                rng.below(12)
+            };
             match op {
                 0 | 1 => t.seal().unwrap(),
                 2 => t.disk.sync().unwrap(),
@@ -168,11 +203,22 @@ fn lineage(rng: &mut Rng, layout: LogLayout) {
                     versions.insert(seq + 1, (at, rows.clone()));
                 }
                 _ => {
-                    let at = t.dev.position();
+                    let mut at = t.dev.position();
                     let edits = changes(rng);
                     let last = seq + 1 + rng.below(3) as u64;
                     let durable = op >= 8;
-                    t.append(&edits, last, durable).unwrap();
+                    match t.append(&edits, last, durable) {
+                        // The frames that a crash still needs are in the
+                        // way. They go with the checkpoint in flight.
+                        Err(Error::Pressure(Pressure::LogFile { .. })) if t.disk.in_flight() => {
+                            while t.disk.advance(&t.pager).unwrap() {}
+                            t.tree = t.disk.finish().unwrap().unwrap().tree;
+                            waits += 1;
+                            at = t.dev.position();
+                            t.append(&edits, last, durable).unwrap();
+                        }
+                        result => result.unwrap(),
+                    }
                     apply(&mut rows, edits);
                     versions.insert(last, (at, rows.clone()));
                     if !durable {
@@ -227,6 +273,7 @@ fn lineage(rng: &mut Rng, layout: LogLayout) {
     let db = start(FaultDevice::new(image), limits).unwrap();
     assert_eq!(db.disk.seq(), origin);
     check(&db, &rows);
+    eprintln!("{layout:?}: {wraps} cuts sent the log back, {waits} commits waited for one");
 }
 
 #[test]

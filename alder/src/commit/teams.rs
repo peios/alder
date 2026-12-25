@@ -53,19 +53,22 @@ pub(crate) fn with_helpers<T>(
 
 #[test]
 fn colliding_point_filter_preserves_fifo_conflicts_and_commit_order() -> Result<()> {
-    queued_writers(false, false)
+    queued_writers(false, false, false)
 }
 
 #[test]
 fn split_groups_revalidate_conflicts_and_reuse_waiting_submitters() -> Result<()> {
-    queued_writers(true, false)
+    queued_writers(true, false, false)
 }
 
 #[test]
 #[ignore = "walk process and power interruptions through publication and checkpoint"]
 fn cooperative_publication_and_splitting_recover_exact_prefixes() -> Result<()> {
-    queued_writers(false, true)?;
-    queued_writers(true, true)
+    for overlap in [false, true] {
+        queued_writers(false, true, overlap)?;
+        queued_writers(true, true, overlap)?;
+    }
+    Ok(())
 }
 
 // Hold the writer position until the first caller owns its turn and
@@ -102,7 +105,8 @@ pub(super) fn queue_in_order(
     })
 }
 
-fn queued_writers(split: bool, interrupt: bool) -> Result<()> {
+/// With `overlap`, a checkpoint has just been cut when the writers queue.
+fn queued_writers(split: bool, interrupt: bool, overlap: bool) -> Result<()> {
     use crate::fault::{FaultDevice, Image, Survivors};
     use crate::{Database, Options, Scan};
     let dev = FaultDevice::new(Image::empty());
@@ -116,10 +120,16 @@ fn queued_writers(split: bool, interrupt: bool) -> Result<()> {
             log_file_bytes: crate::storage::LOG_START + (168 << 10),
             ..Options::default()
         }
+    } else if overlap {
+        Options {
+            dirty_bytes: 1 << 20,
+            ..Options::default()
+        }
     } else {
         Options::default()
     };
     let db = Database::from_device(options, Some((Arc::new(dev.clone()), true)))?;
+    db.overlapped_checkpoints(overlap)?;
     db.set_space_reserve(crate::SpaceReserve {
         data_bytes: 4096,
         log_bytes: 4096,
@@ -137,6 +147,22 @@ fn queued_writers(split: bool, interrupt: bool) -> Result<()> {
         load.put(&store, key(i), [0; 100])?;
     }
     load.commit()?;
+    let in_flight = || {
+        let writer = db.inner.lock_writer().unwrap();
+        writer.as_ref().unwrap().in_flight()
+    };
+    if overlap {
+        let store = db.create_store("pad")?;
+        for i in 0.. {
+            if in_flight() {
+                break;
+            }
+            assert!(i < 40, "no checkpoint began, split={split}");
+            let mut pad = db.write()?;
+            pad.put(&store, "pad", vec![i; 16 << 10])?;
+            pad.commit()?;
+        }
+    }
     let current = db.read()?;
     let mut transactions = Vec::new();
     for i in 0..=10u32 {
@@ -195,7 +221,7 @@ fn queued_writers(split: bool, interrupt: bool) -> Result<()> {
     if interrupt {
         let ack = dev.position();
         db.checkpoint()?;
-        check_restarts(&dev, first, ack, start, split)?;
+        check_restarts(&dev, first, ack, start, split, overlap)?;
     }
     drop(db);
     let disk = dev.image().after_power_loss(Survivors::Nothing);
@@ -230,6 +256,7 @@ fn check_restarts(
     ack: usize,
     start: u64,
     split: bool,
+    overlap: bool,
 ) -> Result<()> {
     use crate::fault::{CrashPoint, FaultDevice, Interruption, Survivors};
     use crate::{Database, Options, Scan};
@@ -249,7 +276,9 @@ fn check_restarts(
             let point = CrashPoint { cut, interruption };
             let copy = FaultDevice::new(trace.replay(point));
             let db = Database::from_device(Options::default(), Some((Arc::new(copy), false)))
-                .unwrap_or_else(|e| panic!("restart {point:?}, split={split}: {e}"));
+                .unwrap_or_else(|e| {
+                    panic!("restart {point:?}, split={split}, overlap={overlap}: {e}")
+                });
             let view = db.read_durable()?;
             let prefix = view.sequence().checked_sub(start).unwrap() as usize;
             assert!(prefix <= 7, "{point:?}");
@@ -297,6 +326,8 @@ fn check_restarts(
     }
     assert!(seen[0] && seen[1] && seen[7]);
     assert_eq!(seen[2..7].contains(&true), split);
-    eprintln!("cooperative restarts split={split} checked={checked} prefixes={seen:?}");
+    eprintln!(
+        "cooperative restarts split={split} overlap={overlap} checked={checked} prefixes={seen:?}"
+    );
     Ok(())
 }

@@ -629,11 +629,19 @@ fn options(cfg: &Config, round: u64) -> Options {
         .then(|| Duration::from_millis(100 + rng.below(900)));
     o.group_size = 1 + rng.below(32) as usize;
     o.data_file_bytes = alder::FILE_HEADER_BYTES + (64 << 20);
-    o.log_file_bytes = alder::FILE_HEADER_BYTES + (2 << 20);
+    // Operations touch few pages. When a round has few of them too, only a
+    // small log starts checkpoints for commits to overlap.
+    o.log_file_bytes = alder::FILE_HEADER_BYTES + if cfg.ops < 256 { 192 << 10 } else { 2 << 20 };
     if round % 4 >= 2 {
         o.page_checks = alder::PageChecks::OnRead;
     }
     o
+}
+
+/// Commits overlap checkpoints in every other round, the odd ones when the
+/// seed is odd, so a store is always reopened in the other mode.
+fn overlaps(cfg: &Config, round: u64) -> bool {
+    round % 2 == cfg.seed % 2
 }
 
 fn handles(db: &Database) -> Vec<Store> {
@@ -708,6 +716,7 @@ fn mixed_lifecycle_soak() {
     let _scratch = Scratch(Some(dir), cfg.seed, cfg.keep);
     let mut path = root.join("db0");
     let mut db = options(&cfg, 1).create(&path).unwrap();
+    db.overlapped_checkpoints(overlaps(&cfg, 1)).unwrap();
     let mut w = db.write().unwrap();
     for (i, name) in NAMES.iter().enumerate() {
         let store = if i == JOURNAL {
@@ -806,6 +815,8 @@ fn mixed_lifecycle_soak() {
         }
         db = options(&cfg, round + 1).open(&path).unwrap();
         db.verify().unwrap();
+        db.overlapped_checkpoints(overlaps(&cfg, round + 1))
+            .unwrap();
         stores = handles(&db);
         let s = db.stats();
         assert_eq!((s.sequence, s.durable_sequence), (seq, Some(seq)));

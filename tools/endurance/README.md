@@ -57,6 +57,14 @@ The page, log, storage-recovery, transaction, record and simulated fault
 checks run once per model seed. The recovery check covers both log layouts.
 The simulated public API faults and process kills use the compact log for
 even seeds and the extended log for odd seeds. Disk seeds advance separately.
+
+Five of the checks also let commits overlap checkpoints, a mode that is off
+unless a program asks for it. The recovery check does so in about half its
+rounds, the public API faults for the last four of every eight seeds, and the
+process kills for the last two of every four. The ledger does so in every
+other round. The group check runs in both modes each time. The logs are
+small enough for some of these checkpoints to send the log back to its start.
+
 The two file-backed checks and a simulated group commit check run together
 on the disk seed in the first cycle of each timed session and at least ten
 minutes apart after that. The group check queues eleven writers and cuts
