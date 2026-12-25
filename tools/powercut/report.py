@@ -15,10 +15,11 @@ import sys
 MUST_MOUNT = ("ext4", "overlay")
 # The share of images with torn writes that another filesystem may refuse.
 LIMIT = 0.02
-# Filesystems that never overwrite in place. There the control without the
-# page barrier has not failed yet: the flush after the anchor seems to make
-# the pages and the anchor durable together. It still counts as not met.
+# Filesystems that never overwrite in place. There the controls without the
+# page barrier have not failed yet: the flush after the anchor seems to make
+# the pages and the anchor durable together. They still count as not met.
 COPY_ON_WRITE = ("btrfs", "zfs")
+NO_PAGE_BARRIER = ("nopagesync", "noflightsync")
 
 
 def main() -> int:
@@ -45,7 +46,7 @@ def main() -> int:
             print(f"      {n:5} {' '.join(kind.split())}")
         if variant != "head":
             if d["failures"] == 0:
-                known = variant == "nopagesync" and fs in COPY_ON_WRITE
+                known = variant in NO_PAGE_BARRIER and fs in COPY_ON_WRITE
                 why = ", as before on a copy-on-write filesystem" if known else ""
                 wrong.append(f"{d['name']}: the control did not fail{why}")
             continue

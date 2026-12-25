@@ -167,11 +167,15 @@ directory. `report` prints one row per run.
   file names the images and the reason.
 - A control that does not fail means the rig cannot see what it breaks. Fix
   that before trusting a clean campaign.
-- On btrfs and ZFS the control without the page barrier (`nopagesync`) has
-  not failed in any run. Neither overwrites in place, and the flush that
-  follows the anchor seems to make the pages and the anchor durable
-  together. The report still lists it as not met, so a clean campaign there
-  says nothing about that barrier.
+- On btrfs and ZFS the controls without the page barrier (`nopagesync` and
+  `noflightsync`) have not failed in any run. Neither overwrites in place,
+  and the flush that follows the anchor seems to make the pages and the
+  anchor durable together. The report still lists them as not met, so a clean
+  campaign there says nothing about that barrier.
+- On f2fs an image can crash the guest's kernel while it mounts. The guest
+  then hangs, and so does the campaign. Stop its QEMU process: the run ends
+  and names the image. Run the cases that are left with `one`, under
+  `timeout`.
 - A filesystem other than ext4 sometimes cannot mount an image in which its
   own metadata is torn at 512 bytes. XFS is one. Alder never runs on such an
   image. The report counts these separately and accepts up to 2% of the
