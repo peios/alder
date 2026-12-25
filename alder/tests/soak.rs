@@ -644,37 +644,49 @@ fn overlaps(cfg: &Config, round: u64) -> bool {
     round % 2 == cfg.seed % 2
 }
 
+/// Between rounds nothing may fail, except that the round's lifetime for
+/// views bounds these reads and backups too, and stalled storage can make one
+/// outlive it. Then start again, as a caller would.
+fn patient<T>(mut attempt: impl FnMut() -> alder::Result<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        match attempt() {
+            Err(Error::Expired) if Instant::now() < end => (),
+            result => return result.unwrap(),
+        }
+    }
+}
+
 fn handles(db: &Database) -> Vec<Store> {
-    let view = db.read().unwrap();
-    NAMES.iter().map(|n| view.store(n).unwrap()).collect()
+    patient(|| {
+        let view = db.read()?;
+        NAMES.iter().map(|n| view.store(n)).collect()
+    })
 }
 
 /// Delete all application IDs and journal entries in bounded batches.
 /// With `rotate`, also replace the journal store with a new generation.
 fn clear(db: &Database, stores: &mut [Store], model: &mut [Map], rotate: bool) {
     for i in [REQUESTS, JOURNAL] {
-        loop {
-            let keys = db
-                .read()
-                .unwrap()
-                .keys(&stores[i], Scan::all().limit(256))
-                .unwrap();
+        while patient(|| {
+            let keys = db.read()?.keys(&stores[i], Scan::all().limit(256))?;
             if keys.is_empty() {
-                break;
+                return Ok(false);
             }
-            let mut w = db.write().unwrap();
-            w.apply(&stores[i], keys.iter().map(|k| (k, None::<&[u8]>)))
-                .unwrap();
-            w.commit_with(Durability::Process).unwrap();
-        }
+            let mut w = db.write()?;
+            w.apply(&stores[i], keys.iter().map(|k| (k, None::<&[u8]>)))?;
+            w.commit_with(Durability::Process).map(|_| true)
+        }) {}
         model[i].clear();
     }
     if rotate {
         let old = stores[JOURNAL].clone();
-        let mut w = db.write().unwrap();
-        w.drop_store(&old).unwrap();
-        stores[JOURNAL] = w.create_journal(NAMES[JOURNAL]).unwrap();
-        w.commit().unwrap();
+        stores[JOURNAL] = patient(|| {
+            let mut w = db.write()?;
+            w.drop_store(&old)?;
+            let fresh = w.create_journal(NAMES[JOURNAL])?;
+            w.commit().map(|_| fresh)
+        });
         let mut w = db.write().unwrap();
         assert!(
             w.append(&old, b"x").is_err(),
@@ -732,7 +744,7 @@ fn mixed_lifecycle_soak() {
     }
     w.commit().unwrap();
     let mut stores = handles(&db);
-    let mut model = load(&db.read().unwrap(), &stores).unwrap();
+    let mut model = patient(|| load(&db.read()?, &stores));
     digest(&model);
     let began = Instant::now();
     for round in 1.. {
@@ -789,10 +801,12 @@ fn mixed_lifecycle_soak() {
         check_real_time(&recs, &seen);
         let end = replay(&mut model, base, recs, seen);
         assert_eq!(position.sequence(), end);
-        let durable = db.read_durable().unwrap();
-        assert_eq!(durable.sequence(), end);
-        same("durable view", &load(&durable, &stores).unwrap(), &model);
-        drop(durable);
+        let durable = patient(|| {
+            let view = db.read_durable()?;
+            assert_eq!(view.sequence(), end);
+            load(&view, &stores)
+        });
+        same("durable view", &durable, &model);
         let files = (s.data_file_bytes >> 10, s.log_file_bytes >> 10);
         eprintln!(
             "round {round}: {commits} commits to {end}, {views} views, {counts:?}, files {files:?} KiB"
@@ -804,7 +818,14 @@ fn mixed_lifecycle_soak() {
         let seq = db.sync().unwrap().sequence();
         if round % cfg.fresh_every == 0 {
             let fresh = root.join(format!("db{round}"));
-            let copy = db.backup(&fresh).unwrap();
+            let copy = patient(|| {
+                let copy = db.backup(&fresh);
+                assert!(
+                    copy.is_ok() || !fresh.exists(),
+                    "a refused backup left files"
+                );
+                copy
+            });
             assert_ne!(copy.id(), db.id());
             assert_eq!(copy.read().unwrap().sequence(), seq);
             drop((copy, db));
@@ -820,11 +841,8 @@ fn mixed_lifecycle_soak() {
         stores = handles(&db);
         let s = db.stats();
         assert_eq!((s.sequence, s.durable_sequence), (seq, Some(seq)));
-        same(
-            "reopened",
-            &load(&db.read().unwrap(), &stores).unwrap(),
-            &model,
-        );
+        let reopened = patient(|| load(&db.read()?, &stores));
+        same("reopened", &reopened, &model);
         drop(alive);
     }
 }
