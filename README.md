@@ -5,8 +5,20 @@ the database and shares it across threads. Readers hold stable snapshots
 while writers prepare changes concurrently. A commit can update several
 stores and append journal entries together.
 
-**Development build.** The file format and API may change. Use disposable
-data. Linux is the primary test platform.
+## Status
+
+Alder is a development build. Use it with data you can lose or restore.
+
+- The file format and API can change between builds. A build refuses files
+  written in an earlier format and leaves them unchanged. There is no
+  converter.
+- Linux is the primary test platform.
+- For data that must survive a power failure, use ext4, XFS, or overlayfs
+  over ext4. f2fs and exFAT failed the power cut tests. The [file systems
+  page](docs/learn/2--developer-tools.shelf/alder.product/4--operations.topic/400--file-systems.md)
+  has the results for each.
+- The power cuts were simulated in a virtual machine. No test has cut the
+  power of a real computer.
 
 ## Choose an interface
 
@@ -17,6 +29,16 @@ data. Linux is the primary test platform.
 - [alderec](alderec/) adds typed records, ordered compound keys, secondary
   indexes, joins, and migrations. Its collections participate in ordinary
   Alder transactions alongside byte stores and journals.
+
+## Add it to a project
+
+The crates aren't on crates.io. Depend on the repository, and pin a commit so
+that a new file format doesn't surprise you.
+
+```toml
+[dependencies]
+alder = { git = "https://github.com/peios/alder", rev = "COMMIT" }
+```
 
 ## Try the examples
 
