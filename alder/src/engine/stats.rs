@@ -12,6 +12,8 @@ pub(super) struct DiskUsage {
     live: u64,
     overhead: usize,
     retired: usize,
+    /// Nodes that commits replaced and a checkpoint in flight still holds.
+    kept: usize,
     data_len: u64,
     log_len: u64,
     reserve: SpaceReserve,
@@ -28,6 +30,7 @@ impl DiskUsage {
             live: disk.live(),
             overhead: disk.overhead(),
             retired: disk.retirement_bytes(),
+            kept: disk.kept_bytes(),
             data_len,
             log_len,
             reserve: disk.reserve(),
@@ -38,9 +41,15 @@ impl DiskUsage {
 }
 
 impl Published {
+    /// Nodes in memory that the dirty budget pays for.
+    fn dirty_bytes(&self) -> usize {
+        let kept = self.disk.as_ref().map_or(0, |disk| disk.kept);
+        self.tree.memory().saturating_add(kept)
+    }
+
     pub(crate) fn cache_limit(&self) -> usize {
         let Some(disk) = &self.disk else { return 0 };
-        self.cache_limit_for(self.tree.memory().saturating_add(disk.retired))
+        self.cache_limit_for(self.dirty_bytes().saturating_add(disk.retired))
     }
 
     pub(crate) fn cache_limit_for(&self, used: usize) -> usize {
@@ -103,7 +112,7 @@ impl Database {
             budget: view.budget,
             catalog_bytes: view.catalog.bytes(),
             staging_bytes: db.staging.used(view.budget.staging_bytes),
-            dirty_bytes: view.tree.memory(),
+            dirty_bytes: view.dirty_bytes(),
             retirement_bytes: disk.retired,
             cache_limit: view.cache_limit(),
             live_pages: if db.persistent {
@@ -124,7 +133,7 @@ impl Database {
             groups: db.groups.load(Relaxed),
             commits: db.commits.load(Relaxed),
             conflicts: db.conflicts.load(Relaxed),
-            stopped: db.check().is_err(),
+            stopped: db.stopped(),
         }
     }
 }
@@ -193,7 +202,8 @@ pub struct Stats {
     /// Charged private transaction and observation bytes.
     pub staging_bytes: usize,
     /// Current tree charge excluding the clean cache. A modified leaf
-    /// counts as a full page even when its allocation is smaller.
+    /// counts as a full page even when its allocation is smaller. Includes
+    /// replaced nodes that a checkpoint beside commits still holds.
     pub dirty_bytes: usize,
     /// Additional dirty budget charged to retired page numbers. Their
     /// allocated storage is already included in [Self::allocator_bytes].

@@ -31,6 +31,7 @@ use self::meta::{Anchor, Record, Tip, Witness};
 use self::pace::Pace;
 use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Changes, Id, fresh_id};
+use crate::halt::Halt;
 use crate::pager::Pager;
 use crate::tree::{Frozen, Plan, Prewrite, Tree};
 use crate::{Error, LogLayout, PageChecks, Result, SpaceReserve, redo};
@@ -100,6 +101,9 @@ pub(crate) struct Storage {
     /// Checkpoint through a cut: seal the tree in the shape it has in
     /// memory, then settle. No leaf is packed or written early.
     exact: bool,
+    /// Whether the caller asked for that. Overlapped checkpoints need it
+    /// whatever the caller asked for, and give it back when they end.
+    exact_wanted: bool,
     /// Let commits overlap a checkpoint: cut when half the dirty budget is
     /// in use, then write the frozen tree away from the writer position.
     overlap: bool,
@@ -108,6 +112,9 @@ pub(crate) struct Storage {
     /// Its job has the allocation map.
     flight: Option<Flight>,
     stopped: bool,
+    /// The same for the whole instance, which can stop for reasons of its
+    /// own. The thread of a checkpoint in flight reads and sets it.
+    halt: Arc<Halt>,
 }
 
 impl Storage {
@@ -164,9 +171,11 @@ impl Storage {
             defer: false,
             exposed: false,
             exact: false,
+            exact_wanted: false,
             overlap: false,
             flight: None,
             stopped: false,
+            halt: Arc::default(),
         })
     }
 
@@ -263,9 +272,11 @@ impl Storage {
             defer: false,
             exposed: false,
             exact: false,
+            exact_wanted: false,
             overlap: false,
             flight: None,
             stopped: false,
+            halt: Arc::default(),
         };
         while storage.log.tip != end {
             let (d, base) = (storage.device.as_ref(), storage.anchor.tip);
@@ -438,6 +449,7 @@ impl Storage {
     /// Early page writes stop, because such a checkpoint cannot claim them.
     /// Overlapped checkpoints are always exact.
     pub(crate) fn set_exact(&mut self, exact: bool) {
+        self.exact_wanted = exact;
         self.exact = exact || self.overlap;
         if self.exact {
             self.prewrite = None;
@@ -448,9 +460,7 @@ impl Storage {
     /// flight carries on either way.
     pub(crate) fn set_overlap(&mut self, overlap: bool) {
         self.overlap = overlap;
-        if overlap {
-            self.set_exact(true);
-        }
+        self.set_exact(self.exact_wanted);
     }
 
     /// Half the dirty budget is in use, or this checkpoint's share of the
@@ -651,11 +661,22 @@ impl Storage {
         };
         let mut job = flight.job.hold()?;
         if job.failed {
-            return Err(job.error.take().unwrap_or(Error::Stopped));
+            return Err(self.halt.why());
         }
         self.log
             .ensure(d, self.limits, slots, bytes)
             .inspect_err(|e| job.failed = !matches!(e, Error::Pressure(_)))
+    }
+
+    /// Nodes that edits have replaced and the frozen tree of a checkpoint in
+    /// flight keeps in memory until its finish.
+    pub(crate) fn kept_bytes(&self) -> usize {
+        self.flight.as_ref().map_or(0, |flight| flight.bytes)
+    }
+
+    /// Whether the instance has stopped, for whoever shares this storage.
+    pub(crate) fn halt(&self) -> Arc<Halt> {
+        self.halt.clone()
     }
 
     /// Memory the dirty budget pays for. The frozen tree of a checkpoint in
@@ -956,17 +977,6 @@ impl Storage {
         self.device.concurrent()
     }
 
-    /// Let the job take no further step. For an instance that has stopped
-    /// and must leave its files as they are. A step in progress completes.
-    pub(crate) fn abandon(&mut self) {
-        self.stopped = true;
-        if let Some(flight) = &self.flight
-            && let Ok(mut job) = flight.job.hold()
-        {
-            job.failed = true;
-        }
-    }
-
     /// Whether the checkpoint in flight has taken its last step.
     #[cfg(test)]
     pub(crate) fn landed(&self) -> bool {
@@ -979,6 +989,7 @@ impl Storage {
         self.flight.as_ref().map(|flight| Runner {
             job: flight.job.clone(),
             device: self.device.clone(),
+            halt: self.halt.clone(),
         })
     }
 
@@ -994,8 +1005,11 @@ impl Storage {
         flight
             .job
             .hold()
-            .and_then(|mut job| job.advance(self.device.as_ref(), pager))
-            .inspect_err(|_| self.stopped = true)
+            .and_then(|mut job| job.advance(self.device.as_ref(), pager, &self.halt))
+            .map_err(|e| {
+                self.stopped = true;
+                self.halt.explain(e)
+            })
     }
 
     /// Finish the checkpoint in flight if its last step is done. None when
@@ -1039,7 +1053,7 @@ impl Storage {
         };
         let mut job = flight.job.hold()?;
         if job.failed || !job.done() {
-            return Err(job.error.take().unwrap_or(Error::Stopped));
+            return Err(self.halt.why());
         }
         if job.anchor.live != flight.base || job.arena.live != flight.base {
             return Err(Error::Corrupt("checkpoint wrote another number of pages"));

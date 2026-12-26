@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / "target" / "controls"
 STORAGE = "alder/src/storage.rs"
 LOG = "alder/src/storage/log.rs"
+STATS = "alder/src/engine/stats.rs"
 META = "alder/src/storage/meta.rs"
 PRIVATE = "alder/src/storage/private.rs"
 RESTORE = "alder/src/storage/restore.rs"
@@ -520,11 +521,50 @@ CONTROLS = [
          "        drop(view);\n        let _ = prior;\n        if storage.concurrent()"),
     ),
     control(
-        "flight-stopped-close-writes-on",
-        "closing a stopped database goes on writing the checkpoint in flight",
+        "flight-stopped-job-goes-on",
+        "a database that has stopped goes on writing the checkpoint in flight",
+        FLIGHT,
+        ("        if self.failed || halt.stopped() {", "        if self.failed {"),
+    ),
+    control(
+        "flight-panicked-writer-writes-on",
+        "a panic in a writer's turn does not end the checkpoint in flight",
         ENGINE,
-        ("            if self.stopped.load(Acquire) {\n                storage.abandon();\n",
-         "            if storage.stopped() {\n                storage.abandon();\n"),
+        ("            if self.db.writer.is_poisoned() {\n                self.db.stop();\n"
+         "            }\n", ""),
+    ),
+    control(
+        "flight-thread-failure-untold",
+        "a step that fails on the checkpoint thread waits for a writer to notice",
+        FLIGHT,
+        ("                Err(e) => return self.halt.fail(e),\n",
+         "                Err(_) => return,\n"),
+    ),
+    control(
+        "flight-thread-cause-lost",
+        "nobody learns why a step failed on the checkpoint thread",
+        FLIGHT,
+        ("Err(e) => return self.halt.fail(e),", "Err(_) => return self.halt.stop(),"),
+    ),
+    control(
+        "flight-early-write-beside-job",
+        "pages are written early while the job of a checkpoint in flight has the allocation map",
+        STORAGE,
+        ("            && !self.exact\n            && self.flight.is_none()\n",
+         "            && !self.exact\n"),
+    ),
+    control(
+        "flight-loan-forgets-replaced-nodes",
+        "the page cache borrows memory that a checkpoint in flight still holds",
+        STATS,
+        ("map_or(0, |disk| disk.kept)", "map_or(0, |_| 0)"),
+    ),
+    control(
+        "flight-mode-off-keeps-exact",
+        "checkpoints stay exact after commits stop overlapping them",
+        STORAGE,
+        ("        self.exact_wanted = exact;\n",
+         "        self.exact_wanted = exact || self.overlap;\n"),
     ),
     control(
         "flight-verify-beside-checkpoint",

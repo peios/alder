@@ -3,6 +3,7 @@ use crate::budget::Staging;
 use crate::commit::Queue;
 use crate::device::{Device, Files};
 use crate::format::{Id, fresh_id};
+use crate::halt::Halt;
 use crate::history::History;
 use crate::lease::{Gate, Lease, Registration, Registry};
 use crate::pager::Pager;
@@ -19,13 +20,7 @@ use stats::DiskUsage;
 pub use stats::{Stats, ViewInfo};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::{
-    Arc, Mutex, MutexGuard, RwLock, TryLockError,
-    atomic::{
-        AtomicBool, AtomicU64,
-        Ordering::{Acquire, Release},
-    },
-};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError, atomic::AtomicU64};
 use std::thread::{self, JoinHandle};
 
 /// An embedded database. Clones share the same coordinator, caches and file
@@ -60,7 +55,8 @@ pub(crate) struct Inner {
     pub(crate) groups: AtomicU64,
     pub(crate) conflicts: AtomicU64,
     pub(crate) commits: AtomicU64,
-    stopped: AtomicBool,
+    /// Shared with the storage and with the thread that writes a checkpoint.
+    halt: Arc<Halt>,
 }
 
 /// What a checkpoint replaced in memory, and what one that commits
@@ -101,20 +97,17 @@ impl DerefMut for Writer<'_> {
 /// Closing lands a checkpoint in flight and confirms a second header copy
 /// that the last checkpoint left to a later flush. A failure here loses
 /// nothing: the log holds every commit, and one anchor is durable. A
-/// stopped instance starts no further step. Either way the thread that
-/// writes checkpoints has ended before this returns, so that whoever
+/// stopped instance starts no further step, and neither does its thread.
+/// Either way that thread has ended before this returns, so that whoever
 /// opens the files next is alone with them.
 impl Drop for Inner {
     fn drop(&mut self) {
-        if let Ok(disk) = self.writer.get_mut()
+        if !self.halt.stopped()
+            && let Ok(disk) = self.writer.get_mut()
             && let Some(storage) = disk
         {
-            if self.stopped.load(Acquire) {
-                storage.abandon();
-            } else {
-                let _ = storage.land(&self.pager);
-                let _ = storage.settle();
-            }
+            let _ = storage.land(&self.pager);
+            let _ = storage.settle();
         }
         let runner = self.runner.get_mut().unwrap_or_else(|e| e.into_inner());
         if let Some(thread) = runner.take() {
@@ -126,6 +119,11 @@ impl Drop for Inner {
 impl Drop for Writer<'_> {
     fn drop(&mut self) {
         if self.guard.take().is_some() {
+            // A panic in this turn has poisoned the position, and no later
+            // call may be there to notice. The checkpoint thread must.
+            if self.db.writer.is_poisoned() {
+                self.db.stop();
+            }
             drop(self.db.take_replaced());
         }
     }
@@ -188,14 +186,19 @@ impl Published {
 impl Inner {
     #[inline]
     pub(crate) fn check(&self) -> Result<()> {
-        if self.stopped.load(Acquire) || self.writer.is_poisoned() {
-            Err(Error::Stopped)
+        if self.stopped() {
+            Err(self.halt.why())
         } else {
             Ok(())
         }
     }
+    /// [Self::check] for a caller that passes no error on.
+    #[inline]
+    pub(crate) fn stopped(&self) -> bool {
+        self.halt.stopped() || self.writer.is_poisoned()
+    }
     pub(crate) fn stop(&self) {
-        self.stopped.store(true, Release)
+        self.halt.stop()
     }
 
     pub(crate) fn lock_writer(&self) -> Result<Writer<'_>> {
@@ -226,6 +229,12 @@ impl Inner {
 
     fn take_replaced(&self) -> Vec<Replaced> {
         std::mem::take(&mut *self.replaced.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// The storage as a panicked writer left it.
+    #[cfg(test)]
+    pub(crate) fn writer_even_if_poisoned(&self) -> MutexGuard<'_, Option<Storage>> {
+        self.writer.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Replaced trees that no holder of the writer position has freed yet.
@@ -494,6 +503,7 @@ impl Database {
                 id,
                 instance,
                 persistent: disk.is_some(),
+                halt: disk.as_ref().map(Storage::halt).unwrap_or_default(),
                 staging: Staging::new(options.staging_bytes),
                 options,
                 pager: Arc::new(pager),
@@ -507,7 +517,6 @@ impl Database {
                 groups: AtomicU64::new(0),
                 conflicts: AtomicU64::new(0),
                 commits: AtomicU64::new(0),
-                stopped: AtomicBool::new(false),
             }),
         })
     }

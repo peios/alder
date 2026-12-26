@@ -708,7 +708,7 @@ impl Inner {
         }
         if matches!(result, Err(Error::Pressure(_) | Error::Limit(_)))
             && jobs.len() > 1
-            && self.check().is_ok()
+            && !self.stopped()
         {
             // Do not let a neighbour's size force an otherwise valid caller
             // to fail. Revalidate after publishing the first sub-group.

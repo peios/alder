@@ -16,10 +16,11 @@ use crate::{
 };
 use std::collections::BTreeMap;
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -239,6 +240,19 @@ impl Run {
         let flights = self.flights;
         while self.flights == flights {
             self.commit().unwrap();
+        }
+    }
+
+    /// Commit until a checkpoint is in flight whose thread has steps left.
+    /// A commit that grew the data file has waited for a step, and by then
+    /// the checkpoint may be over.
+    fn until_unfinished(&mut self) {
+        loop {
+            self.until_in_flight();
+            let writer = self.db.inner.lock_writer().unwrap();
+            if !writer.as_ref().unwrap().landed() {
+                return;
+            }
         }
     }
 
@@ -464,15 +478,7 @@ fn the_finish_takes_readers_off_the_frozen_nodes() {
 fn closing_waits_for_the_checkpoint_thread() {
     for stopped in [false, true] {
         let mut run = Run::new(256 << 10, Duration::from_millis(40));
-        // A commit that grew the data file has waited for a step, and by
-        // then the checkpoint may be over. Take one that is still going.
-        loop {
-            run.until_in_flight();
-            let writer = run.db.inner.lock_writer().unwrap();
-            if !writer.as_ref().unwrap().landed() {
-                break;
-            }
-        }
+        run.until_unfinished();
         let Run {
             device,
             db,
@@ -716,4 +722,108 @@ fn a_failed_checkpoint_thread_stops_the_database_at_the_next_commit() {
     let (sequence, rows) = contents(&db, &db.store("rows").unwrap()).unwrap();
     assert_eq!(sequence, base + done);
     assert_eq!(rows, model(done));
+}
+
+/// A step that fails on the checkpoint thread has no caller. The instance
+/// must stop all the same, though nobody commits, and the first call that it
+/// then refuses learns why.
+#[test]
+fn a_failed_step_stops_the_database_without_a_commit() {
+    let mut run = Run::new(256 << 10, Duration::from_millis(40));
+    run.until_unfinished();
+    let view = run.db.read().unwrap();
+    run.device.inject(Fault::on(Call::Sync).file(FileId::Data));
+    let limit = Instant::now() + Duration::from_secs(5);
+    while !run.db.stats().stopped {
+        assert!(Instant::now() < limit, "the failure stopped nothing");
+        thread::sleep(Duration::from_millis(1));
+    }
+    run.device.clear_faults();
+    // Asking for the statistics has not used up the cause.
+    let before = run.device.calls().len();
+    let first = run.db.sync();
+    assert!(matches!(first, Err(Error::Io(_))), "{first:?}");
+    assert!(matches!(run.db.sync(), Err(Error::Stopped)));
+    assert!(matches!(run.db.read().err(), Some(Error::Stopped)));
+    assert!(matches!(run.db.write().err(), Some(Error::Stopped)));
+    assert!(matches!(view.get(&run.store, b"x"), Err(Error::Stopped)));
+    drop(view);
+    assert_eq!(run.device.calls().len(), before, "a refused call did I/O");
+    run.recover(Survivors::Nothing);
+    run.recover(Survivors::Everything);
+}
+
+/// An instance that stops for a reason of its own leaves its files as they
+/// are. The checkpoint thread completes the step it is in and starts no
+/// other, whether a call reported the reason or a writer panicked.
+#[test]
+fn a_stop_ends_the_checkpoint_in_flight() {
+    for panicked in [false, true] {
+        let pause = Duration::from_millis(60);
+        let mut run = Run::new(256 << 10, pause);
+        run.until_unfinished();
+        if panicked {
+            let db = &run.db;
+            let turn = catch_unwind(AssertUnwindSafe(|| {
+                let _writer = db.inner.lock_writer().unwrap();
+                resume_unwind(Box::new(()));
+            }));
+            assert!(turn.is_err());
+        } else {
+            run.db.inner.stop();
+        }
+        assert!(run.db.stats().stopped);
+        let before = run.device.calls().len();
+        // Long enough for every barrier that could be left.
+        thread::sleep(6 * pause);
+        // The step in progress may still ask for its barrier. A checkpoint
+        // has three, and an instance that went on would reach the last.
+        let barriers = run.device.calls()[before..]
+            .iter()
+            .filter(|call| **call == (Call::Sync, FileId::Data))
+            .count();
+        assert!(barriers <= 1, "{barriers} barriers after a stop");
+        let writer = run.db.inner.writer_even_if_poisoned();
+        assert!(!writer.as_ref().unwrap().landed(), "the checkpoint ended");
+        drop(writer);
+        run.recover(Survivors::Nothing);
+        run.recover(Survivors::Everything);
+    }
+}
+
+/// The page cache may borrow what the dirty budget doesn't use. Nodes that
+/// commits have replaced stay in memory until the checkpoint in flight ends,
+/// so they are in use.
+#[test]
+fn a_shared_page_budget_counts_what_a_checkpoint_in_flight_holds() {
+    let dirty = 1 << 20;
+    let options = Options {
+        cache_bytes: 64 << 10,
+        share_page_budget: true,
+        ..options(dirty)
+    };
+    let mut run = Run::with(options, Duration::from_millis(400));
+    run.until_unfinished();
+    let at_cut = run.db.stats().dirty_bytes;
+    // The live tree shrinks to almost nothing. The frozen one stays whole.
+    let mut tx = run.db.write().unwrap();
+    for (key, _) in model(run.done) {
+        tx.remove(&run.store, key).unwrap();
+    }
+    tx.commit().unwrap();
+    let kept = {
+        let writer = run.db.inner.lock_writer().unwrap();
+        let storage = writer.as_ref().unwrap();
+        assert!(storage.in_flight(), "the checkpoint ended too soon");
+        storage.kept_bytes()
+    };
+    assert!(kept > dirty / 4, "{kept} bytes replaced of {at_cut}");
+    let stats = run.db.stats();
+    assert!(stats.dirty_bytes >= kept, "{stats:?}");
+    let loan = stats.cache_limit - stats.budget.cache_bytes;
+    let used = stats.dirty_bytes + stats.retirement_bytes;
+    assert!(loan + used <= dirty, "{loan} lent beside {used} in use");
+    // The loan comes back once the checkpoint has ended.
+    run.db.checkpoint().unwrap();
+    assert!(run.db.stats().dirty_bytes < kept);
 }

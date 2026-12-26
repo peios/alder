@@ -349,7 +349,7 @@ EDITS: list[tuple[str, str, str]] = [
     (STORAGE,
      "        let mut job = flight.job.hold()?;\n"
      "        if job.failed {\n"
-     "            return Err(job.error.take().unwrap_or(Error::Stopped));\n"
+     "            return Err(self.halt.why());\n"
      "        }\n"
      "        self.log\n",
      f"        let probe_began = {NOW};\n"
@@ -359,14 +359,14 @@ EDITS: list[tuple[str, str, str]] = [
      f"            {NOW} - probe_began\n"
      "        ));\n"
      "        if job.failed {\n"
-     "            return Err(job.error.take().unwrap_or(Error::Stopped));\n"
+     "            return Err(self.halt.why());\n"
      "        }\n"
      "        self.log\n"),
     (FLIGHT,
-     "            match job.advance(self.device.as_ref(), pager) {\n",
+     "            match job.advance(self.device.as_ref(), pager, &self.halt) {\n",
      f"            let probe_began = {NOW};\n"
      "            let probe_step = job.step as u8;\n"
-     "            let probe_result = job.advance(self.device.as_ref(), pager);\n"
+     "            let probe_result = job.advance(self.device.as_ref(), pager, &self.halt);\n"
      "            crate::probe::record(format_args!(\n"
      "                \"step,{probe_began},{},{probe_step}\",\n"
      f"                {NOW} - probe_began\n"

@@ -368,3 +368,43 @@ fn exact_checkpoints_write_nothing_early() -> Result<()> {
     let db = open(t.dev.image().after_power_loss(Survivors::Nothing))?;
     verify(&db, groups + 4, false)
 }
+
+/// The job of a checkpoint in flight has the allocation map, and in the
+/// writer's empty one every slot looks free. So no page is written early
+/// before the finish, even if both modes that forbid it are off by then.
+#[test]
+fn no_page_is_written_early_while_a_checkpoint_in_flight_has_the_map() -> Result<()> {
+    let mut t = base()?;
+    t.disk.set_overlap(true);
+    let mut next = 0;
+    while !t.disk.cut_due() {
+        touch(&mut t, next)?;
+        next += 1;
+        assert!(next < 110, "no cut became due");
+    }
+    assert!(t.disk.cut(&t.pager)?);
+    t.disk.set_overlap(false);
+    assert!(!t.disk.exact, "the mode kept exact checkpoints on");
+    let (calls, cut) = (data_writes(&t), next);
+    loop {
+        match touch(&mut t, next) {
+            Ok(()) => next += 1,
+            Err(Error::Pressure(_)) => break,
+            Err(e) => return Err(e),
+        }
+        assert!(t.disk.in_flight() && t.disk.prewrite.is_none());
+        assert_eq!(data_writes(&t), calls, "a page was written beside the job");
+    }
+    assert!(
+        next - cut >= 40,
+        "too few groups for an early write to be due"
+    );
+    while t.disk.advance(&t.pager)? {}
+    t.tree = t.disk.finish()?.unwrap().tree;
+    verify(&t, next, false)?;
+    // The ordinary path takes over again.
+    t.seal()?;
+    verify(&t, next, false)?;
+    let db = open(t.dev.image().after_power_loss(Survivors::Nothing))?;
+    verify(&db, next, false)
+}

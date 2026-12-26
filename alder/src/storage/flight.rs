@@ -23,6 +23,7 @@
 use super::arena::{self, Arena};
 use super::meta::{self, Anchor, Record};
 use crate::device::{Device, FileId};
+use crate::halt::Halt;
 use crate::pager::Pager;
 use crate::tree::{Frozen, Tree};
 use crate::{Error, Result};
@@ -59,8 +60,6 @@ pub(super) struct Job {
     pub(super) anchor: Anchor,
     /// No step runs after an error. A failed barrier is never retried.
     pub(super) failed: bool,
-    /// The error of a step that ran away from the writer position.
-    pub(super) error: Option<Error>,
 }
 
 impl Job {
@@ -79,7 +78,6 @@ impl Job {
             slots,
             anchor,
             failed: false,
-            error: None,
         }
     }
 
@@ -92,10 +90,11 @@ impl Job {
         8 * self.retired.capacity()
     }
 
-    /// Run one step. False once nothing is left to do.
-    pub(super) fn advance(&mut self, d: &dyn Device, pager: &Pager) -> Result<bool> {
-        if self.failed {
-            return Err(self.error.take().unwrap_or(Error::Stopped));
+    /// Run one step. False once nothing is left to do. An instance that has
+    /// stopped leaves its files as they are, so no step runs after that.
+    pub(super) fn advance(&mut self, d: &dyn Device, pager: &Pager, halt: &Halt) -> Result<bool> {
+        if self.failed || halt.stopped() {
+            return Err(Error::Stopped);
         }
         self.step = self.run(d, pager).inspect_err(|_| self.failed = true)?;
         Ok(!self.done())
@@ -178,10 +177,12 @@ impl Shared {
 pub(crate) struct Runner {
     pub(super) job: Arc<Shared>,
     pub(super) device: Arc<dyn Device>,
+    pub(super) halt: Arc<Halt>,
 }
 
 impl Runner {
-    /// The writer finds an error when it next looks at the job.
+    /// A step that fails here has no caller to tell. It stops the instance,
+    /// and the next call that this refuses learns the cause.
     pub(crate) fn run(&self, pager: &Pager) {
         loop {
             // The lock alone would let this thread take every step in a
@@ -192,13 +193,10 @@ impl Runner {
             let Ok(mut job) = self.job.job.lock() else {
                 return;
             };
-            match job.advance(self.device.as_ref(), pager) {
+            match job.advance(self.device.as_ref(), pager, &self.halt) {
                 Ok(true) => (),
                 Ok(false) => return,
-                Err(e) => {
-                    job.error = Some(e);
-                    return;
-                }
+                Err(e) => return self.halt.fail(e),
             }
         }
     }
