@@ -1,4 +1,4 @@
-//! Read progress while storage is slow (UND-41, audit F2 and F3).
+//! Read progress while storage is slow.
 //!
 //! A test device holds one chosen reader inside a real data-block read. While it is held,
 //! unrelated work must finish, racing commits must not change what the held reader returns,

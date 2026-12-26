@@ -97,6 +97,9 @@ and the counts that exceed the thresholds.
   `lib/x86_64-linux-gnu/`. Rebuild with `--features wiredtiger` and add
   `wiredtiger,wiredtiger-group` to the engine list. Use unwind-enabled Rust
   builds. The adapter checks for conflicts by unwinding out of the callback.
+  WiredTiger is licensed under the GPL, and this repository holds none of its
+  code. Don't distribute a benchmark program built with it under Alder's
+  license.
 - With `aligned=true`, redb and WiredTiger receive the sum of the cache
   and dirty targets. Fjall receives separate cache and memory table targets,
   with compression and index and filter pinning disabled. Use `aligned=false`

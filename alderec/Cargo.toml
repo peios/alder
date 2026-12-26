@@ -4,6 +4,8 @@ description = "Typed records, ordered indexes and queries over Alder transaction
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]

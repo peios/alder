@@ -65,3 +65,8 @@ tools/controls/run
 The [comparison harness](bench/README.md) is a separate workspace.
 The [endurance kit](tools/endurance/README.md) runs bounded, seeded checks
 on an x86-64 Linux guest without a compiler.
+
+## License
+
+Alder is available under the terms of either the [MIT license](LICENSE-MIT)
+or the [Apache License, Version 2.0](LICENSE-APACHE), at your option.

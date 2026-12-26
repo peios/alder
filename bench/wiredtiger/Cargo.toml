@@ -3,6 +3,7 @@ name = "alder-wiredtiger"
 edition = "2024"
 rust-version = "1.96"
 version = "0.1.0"
+license = "MIT OR Apache-2.0"
 publish = false
 description = "Benchmark-only WiredTiger 3.2 reference adapter for Alder"
 links = "wiredtiger"
