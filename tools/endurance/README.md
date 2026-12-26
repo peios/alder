@@ -53,13 +53,15 @@ a check, including I/O waits. CPU can reach a full core briefly. Use a guest
 CPU quota if a hard limit is necessary. Smoke and replay run immediately.
 Each process has a 512 MiB address space limit and core dumps are disabled.
 
-The page, log, storage-recovery, transaction, record and simulated fault
-checks run once per model seed. The recovery check covers both log layouts.
+The page, log, storage-recovery, transaction, record, simulated fault and
+overlapped checkpoint checks run once per model seed. The recovery check covers both log layouts.
 The simulated public API faults and process kills use the compact log for
 even seeds and the extended log for odd seeds. Disk seeds advance separately.
 
-Five of the checks also let commits overlap checkpoints, a mode that is off
-unless a program asks for it. The recovery check does so in about half its
+The `beside` check lets commits overlap checkpoints, a mode that is off
+unless a program asks for it. It drives most of the public API at once on
+several threads and cuts the power at chosen steps, sometimes again during
+recovery. Five other checks use the mode for part of their work. The recovery check does so in about half its
 rounds, the public API faults for the last four of every eight seeds, and the
 process kills for the last two of every four. The ledger does so in every
 other round. The group check runs in both modes each time. The logs are
@@ -87,7 +89,8 @@ On a fresh copy of the same kit, use that command, for example
 ```
 
 Valid checks are `pages`, `redo`, `restarts`, `transactions`, `records`,
-`faults`, `teams`, `kills` and `ledger`. A seed repeats the generated workload.
+`faults`, `beside`, `teams`, `kills` and `ledger`. A seed repeats the
+generated workload.
 The `faults` check also repeats store IDs so that recreating a store puts its
 keys in the same order. Each replay checks the sequence of I/O operations
 and files through the injected fault. Thread scheduling, clock readings,

@@ -9,6 +9,8 @@
 //! would hold at that moment, with a step of the checkpoint half done.
 //!
 //! Expected contents come from [`edits`], never from the database.
+mod stress;
+
 use crate::device::{Device, FileId};
 use crate::fault::{Call, Fault, FaultDevice, Image, Survivors};
 use crate::{

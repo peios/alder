@@ -25,6 +25,11 @@ const CHECKS: &[(&str, &str, &str)] = &[
         "public_faults::mixed_histories_survive_crashes_and_failures",
     ),
     (
+        "beside",
+        "alder",
+        "overlapped::stress::everything_beside_overlapped_checkpoints",
+    ),
+    (
         "teams",
         "alder",
         "commit::teams::cooperative_publication_and_splitting_recover_exact_prefixes",
