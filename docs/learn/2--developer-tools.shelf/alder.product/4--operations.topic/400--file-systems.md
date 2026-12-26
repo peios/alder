@@ -42,7 +42,7 @@ OpenZFS 2.4.1. Each file system was new and local.
 | overlayfs over ext4 | Pass | Passed | Growth stops with `StorageFull` |
 | ZFS | Pass, except one that checks the reservation | No loss found, with a gap | The database stops |
 | btrfs | Pass | No loss found, with a gap | The database stops |
-| NTFS, with the `ntfs3` driver | Pass | Failed: some images would not mount | Growth stops with `StorageFull` |
+| NTFS, with the `ntfs3` driver | Pass | No loss found, but some images would not mount | Growth stops with `StorageFull` |
 | f2fs | Pass | Failed: lost data | Growth stops with `StorageFull` |
 | exFAT | Pass, except four that need links | Failed: I/O errors | Growth stops with `StorageFull` |
 | ext3 | Pass | Not tested | Growth stops with `StorageFull` |
@@ -93,21 +93,21 @@ database, or opens it without a commit that it had reported as durable.
 
 | File system | Images | Failed | Would not mount |
 |---|---|---|---|
-| ext4 | 12,000 | 0 | 0 |
-| overlayfs over ext4 | 13,089 | 0 | 0 |
-| XFS | 10,578 | 0 | 23 |
-| btrfs | 18,848 | 0 | 123 |
-| ZFS | 9,558 | 0 | 0 |
-| NTFS | 10,404 | 0 | 280 |
-| f2fs | 8,976 | 206 | 0 |
-| exFAT | 10,381 | 39 | 0 |
+| ext4 | 12,701 | 0 | 0 |
+| overlayfs over ext4 | 12,763 | 0 | 0 |
+| XFS | 10,846 | 0 | 26 |
+| btrfs | 19,368 | 0 | 127 |
+| ZFS | 9,412 | 0 | 1 |
+| NTFS | 11,153 | 0 | 214 |
+| f2fs | 7,081 | 144 | 0 |
+| exFAT | 9,177 | 39 | 0 |
 
 An image that would not mount is the file system's own loss, and Alder
-never saw it. On XFS and btrfs every one of them had kept only some of the
-last writes. The campaign allows a file system other than ext4 to refuse up
-to 2% of its images.
+never saw it. On XFS, btrfs, and ZFS every one of them had kept only some of
+the last writes. The campaign allows a file system other than ext4 to refuse
+up to 2% of its images.
 
-A further run on NTFS, f2fs, and exFAT cut the power a second time, while
+An earlier run on NTFS, f2fs, and exFAT cut the power a second time, while
 the database recovered from a first cut, and kept no partial writes at
 either cut. The notes below call this two clean cuts.
 
@@ -120,16 +120,16 @@ leave out one flush, and it must find a failure in every one of them.
   nothing on them. The campaign therefore can't show on these two that the
   flush which that check leaves out does its work. The other two checks
   found their failures.
-- **NTFS** had no failed image, but 2.7% of its images would not mount,
-  which is more than the campaign allows. After two clean cuts, 3 of 713
-  images would not mount. On NTFS Alder writes zeros to new space in both
-  files, not only in the log, which makes growth slower there. Without that,
-  a power cut lost committed data.
-- **f2fs** failed. No image failed after a single cut that lost all of the
-  writes since the last flush or kept all of them. Nearly every failed image
-  came from a cut that kept only some of them. After two clean cuts, 1 of
-  400 images had lost data. In the same run, one image made the kernel fail
-  while it mounted the file system. The cause hasn't been found.
+- **NTFS** had no failed image, but 1.9% of its images would not mount. That
+  is only just inside what the campaign allows, and an earlier campaign found
+  2.7%. After two clean cuts, 3 of 713 images would not mount. On NTFS Alder
+  writes zeros to new space in both files, not only in the log, which makes
+  growth slower there. Without that, a power cut lost committed data.
+- **f2fs** failed. Every failed image came from a cut that kept only some of
+  the writes since the last flush. After two clean cuts, 1 of 400 images had
+  lost data. The cause hasn't been found. Two of the eight workloads didn't
+  finish, and the table leaves them out. The likely reason is the f2fs driver
+  itself: on some images the kernel fails while it mounts the file system.
 - **exFAT** failed. The file system returned I/O errors on the failed
   images, sometimes only when the database was written to after it had
   recovered. That happened after a single clean cut too, on 5 of 311
