@@ -836,6 +836,67 @@ fn a_held_read_outlasts_its_bank_under_queued_writers_and_every_cut_recovers_a_p
     }
 }
 
+/// A commit that ends a bank returns only when no read is inside one of the bank's pages, which
+/// the next checkpoint relies on. The test above sees a missing wait only if the page is reused
+/// before it takes a busy machine for a waiting one. Here the commit itself must still be waiting
+/// after the bank has changed, and nothing but that wait is left for it to do.
+#[test]
+fn a_commit_that_ends_a_bank_waits_for_the_read_inside_it() {
+    let (db, dev, s, _) = fixture(Options {
+        dirty_bytes: 1 << 20,
+        ..cached()
+    });
+    let view = db.read().unwrap();
+    cold(&db, &s);
+    let bank = db.inner.visible.read().unwrap().bank;
+    let (db, s) = (&db, &s);
+    let ended = move || db.inner.visible.read().unwrap().bank != bank;
+    scope(|sc| {
+        let (entered, release) = dev.episode();
+        let reader = bg(sc, move || {
+            ARM.set(Some(0));
+            view.get(s, key(1200))
+        });
+        let held = within(&entered, SAFETY, "the reader's data read");
+        let (tx, returned) = channel();
+        let writer = sc.spawn(move || -> Result<()> {
+            for generation in 1..=20 {
+                let edits: Edits = (0..ROWS).map(|i| put(key(i), val(i, generation))).collect();
+                let mut w = db.write()?;
+                stage(&mut w, s, &edits)?;
+                w.commit_with(Volatile)?;
+                let last = ended();
+                let _ = tx.send(last);
+                if last {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        let limit = Instant::now() + SAFETY;
+        while !ended() && Instant::now() < limit {
+            sleep(Duration::from_millis(1));
+        }
+        let changed = ended();
+        // Earlier commits report too. Only the one that ended the bank must not have returned.
+        let early = loop {
+            match returned.recv_timeout(STALL) {
+                Ok(false) => (),
+                Ok(true) => break true,
+                Err(_) => break false,
+            }
+        };
+        drop(release);
+        let got = within(&reader, SAFETY, "the released reader").unwrap();
+        writer.join().unwrap().unwrap();
+        held.unwrap();
+        got.unwrap();
+        assert!(changed, "no commit ended the bank");
+        assert!(!early, "a commit ended the bank under a read inside it");
+    });
+    db.verify().unwrap();
+}
+
 fn held_read_under_load(rotate: bool) {
     const WRITERS: u32 = 3;
     const ROUNDS: u32 = 16;

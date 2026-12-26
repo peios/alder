@@ -596,6 +596,13 @@ CONTROLS = [
          "Some(left) => ((from, left), (end, end)),"),
     ),
     control(
+        "wrap-chain-without-first-run",
+        "the length of a chain that went back to the start leaves out its first run",
+        LOG,
+        ("            Some(wrap) => wrap.left - wrap.bound + self.tip.offset - anchor.layout.start(),",
+         "            Some(_) => self.tip.offset - anchor.layout.start(),"),
+    ),
+    control(
         "wrap-anchor-left-behind",
         "the anchor of a cut that wrapped names the end of the old run",
         STORAGE,
