@@ -94,7 +94,9 @@ A normal `commit()` on this turn still admits readers. If a steady stream of
 readers makes an overwrite exceed the history budget, release your own
 readers and use `commit_after_readers()` on the exclusive transaction. New
 readers get `Busy` while it waits for earlier views to end. The call uses the
-default durability. A normal writer can't use this method.
+default durability. A normal writer can't use this method. It is also the way
+to change something only when nobody reads the old state any more, such as
+withdrawing data that readers must not go on using.
 
 The earlier of the deadline and the view lifetime bounds the exclusive
 transaction. Expiry before validation releases the turn. New reads can start

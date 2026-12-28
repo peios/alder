@@ -384,7 +384,7 @@ impl Run {
                 .repack(MaintenanceOptions::default())
                 .and_then(|mut tx| {
                     step(&mut tx, &mut state, n, next)?;
-                    tx.try_publish().map(Some)
+                    tx.publish().map(Some)
                 }),
             Op::Abandon(requests) => self.maintain(&mut state, requests, false),
         };
@@ -443,12 +443,11 @@ impl Run {
         if !publish {
             return Ok(None);
         }
-        match tx.try_publish() {
+        match tx.publish() {
             Err(Error::Pressure(_)) => {
-                tx.resume_reads()?;
                 self.compare(&tx, state);
                 self.retried.set(self.retried.get() + 1);
-                tx.try_publish().map(Some)
+                tx.publish().map(Some)
             }
             result => result.map(Some),
         }
@@ -1829,7 +1828,7 @@ fn a_full_disk_still_allows_single_row_deletes_and_later_retries() {
 }
 
 #[test]
-fn maintenance_survives_busy_and_gradual_space() {
+fn maintenance_survives_gradual_space_beside_a_reader() {
     let mut run = Run::new(&small());
     run.apply(Op::Commit(1, Process)).unwrap();
     let held = run.db.read().unwrap();
@@ -1862,26 +1861,13 @@ fn maintenance_survives_busy_and_gradual_space() {
         run.device.set_capacity(capacity);
     }
     let begun = run.device.position();
-    for _ in 0..2 {
-        assert!(matches!(tx.try_publish(), Err(Error::Busy)));
-        assert!(matches!(run.db.read(), Err(Error::Busy)));
-        assert_eq!(capture(&held).unwrap(), before);
-        tx.resume_reads().unwrap();
-        run.compare(&tx, &state);
-    }
-    assert_eq!(
-        run.device.position(),
-        begun,
-        "a busy switch changed storage"
-    );
-    drop(held);
     let mut late = 0;
     let receipt = loop {
-        match tx.try_publish() {
+        match tx.publish() {
             Ok(receipt) => break receipt,
             Err(Error::Pressure(_)) => {
                 assert!(matches!(run.db.write(), Err(Error::Busy)));
-                tx.resume_reads().unwrap();
+                assert_eq!(capture(&held).unwrap(), before);
                 run.compare(&tx, &state);
                 late += 1;
                 capacity += PAGE;
@@ -1900,6 +1886,7 @@ fn maintenance_survives_busy_and_gradual_space() {
     run.states.insert(next, state);
     run.last = next;
     run.settle();
+    assert_eq!(capture(&held).unwrap(), before);
     run.sweep(
         Plan {
             samples: 3,
@@ -1908,6 +1895,70 @@ fn maintenance_survives_busy_and_gradual_space() {
         },
         |_, _| (),
     );
+}
+
+/// Views hold the tree from before each publication while commits and
+/// checkpoints go on, and give it up for the next one. Recovery knows
+/// nothing of that tree. So power can fail with its blocks still held, or
+/// just after they were written over.
+#[test]
+fn publications_beside_open_views_survive_every_interruption() {
+    for (layout, overlap) in [(Compact, false), (Extended, false), (Compact, true)] {
+        let mut options = overlapping(layout);
+        if !overlap {
+            // Room for one fill, so most commits checkpoint first.
+            options.log_file_bytes = HEADERS + 20 * PAGE;
+        }
+        let mut run = Run::new(&options);
+        run.db.overlapped_checkpoints(overlap).unwrap();
+        let mut held = Vec::new();
+        let mut most = 0;
+        for round in 0..3u8 {
+            let n = round * 8;
+            run.apply(Op::Fill(round)).unwrap();
+            run.apply(Op::Commit(n + 1, Process)).unwrap();
+            held.push((run.db.read().unwrap(), run.state().clone()));
+            run.apply(Op::Commit(n + 2, Process)).unwrap();
+            held.push((run.db.read().unwrap(), run.state().clone()));
+            let op = if round == 1 {
+                Op::Repack(n + 3)
+            } else {
+                Op::Maintain(&[90, 91, 93])
+            };
+            run.apply(op).unwrap();
+            for op in [
+                Op::Commit(n + 4, Durable),
+                Op::Fill(round + 1),
+                Op::Fill(round),
+                Op::Commit(n + 5, Process),
+                Op::Checkpoint,
+                Op::Commit(n + 6, Durable),
+            ] {
+                run.apply(op).unwrap();
+                most = most.max(run.db.stats().held_pages);
+                for (view, state) in &held {
+                    assert_eq!(&capture(view).unwrap(), state);
+                }
+            }
+            held.clear();
+            run.apply(Op::Commit(n + 7, Durable)).unwrap();
+            run.apply(Op::Checkpoint).unwrap();
+            run.apply(Op::Fill(round + 2)).unwrap();
+            if !overlap {
+                assert_eq!(run.db.stats().held_pages, 0);
+            }
+        }
+        assert!(most > 10, "{most} blocks held");
+        let plan = Plan {
+            samples: 2,
+            torn: false,
+            stride: 5,
+            ..Plan::default()
+        };
+        let count = run.sweep(plan, |_, _| ());
+        eprintln!("{layout:?} overlap {overlap}: {count} interruptions, {most} blocks held");
+        assert!(count > 100);
+    }
 }
 
 #[test]

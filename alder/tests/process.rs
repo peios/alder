@@ -359,7 +359,7 @@ fn child_maintain(path: &Path, stop: &str) -> ! {
         say("staged", &m.staged_edits().to_string());
         hold(&(m, db))
     }
-    let r = m.try_publish().unwrap();
+    let r = m.publish().unwrap();
     say("published", &r.sequence().to_string());
     hold(&db)
 }
@@ -491,8 +491,9 @@ fn child_race(path: &Path, layout: LogLayout, overlap: bool) -> ! {
             pause.store(false, Ordering::Relaxed);
             let Some(mut m) = m else { continue };
             let n = step(&mut m, &l, MAINTAINER).unwrap_or_else(|e| fail("maintain", e));
+            // Only a view from before the last publication is in the way.
             for _ in 0..1000 {
-                match m.try_publish() {
+                match m.publish() {
                     Ok(_) => {
                         say("ack", &format!("{MAINTAINER} {n}"));
                         break;
@@ -905,7 +906,7 @@ fn maintenance_killed_after_staging_leaves_the_old_tree() {
     for i in 0..BULK_ROWS {
         m.put(&bulk, i.to_be_bytes(), bulk_value(i, 2)).unwrap();
     }
-    m.try_publish().unwrap();
+    m.publish().unwrap();
     let view = db.read().unwrap();
     verify(
         &capture(&view),

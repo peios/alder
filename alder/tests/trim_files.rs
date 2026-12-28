@@ -67,7 +67,7 @@ fn trim_keeps_the_database_and_journal_and_releases_real_file_tails() -> Result<
         let mut m = db.repack(Default::default())?;
         assert!(matches!(db.trim_files(), Err(Error::Busy)));
         assert!(matches!(db.compact_files(), Err(Error::Busy)));
-        m.try_publish()?;
+        m.publish()?;
         drop(m);
         db.trim_files()?;
         let small = sizes(&path);

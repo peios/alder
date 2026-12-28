@@ -10,6 +10,7 @@ pub(super) struct DiskUsage {
     used_index: bool,
     checkpoint: Option<u64>,
     live: u64,
+    held: u64,
     overhead: usize,
     retired: usize,
     /// Nodes that commits replaced and a checkpoint in flight still holds.
@@ -28,6 +29,7 @@ impl DiskUsage {
             used_index: disk.used_index(),
             checkpoint: Some(disk.checkpoint_seq()),
             live: disk.live(),
+            held: disk.held_pages(),
             overhead: disk.overhead(),
             retired: disk.retirement_bytes(),
             kept: disk.kept_bytes(),
@@ -107,8 +109,9 @@ impl Database {
             oldest_queued_for,
             maintenance: reg.gate() != Gate::Open,
             admission_paused: view.admission_paused || reg.admission_closed(),
-            history_bytes: view.history.bytes(),
-            history_versions: view.history.versions(),
+            history_bytes: view.history_bytes(),
+            history_versions: view.history.versions()
+                + view.former.as_ref().map_or(0, |f| f.history.versions()),
             budget: view.budget,
             catalog_bytes: view.catalog.bytes(),
             staging_bytes: db.staging.used(view.budget.staging_bytes),
@@ -120,6 +123,7 @@ impl Database {
             } else {
                 view.tree.dirty_count()
             },
+            held_pages: disk.held,
             allocator_bytes: disk.overhead,
             cache_bytes,
             prefetch_pages: db.pager.prefetch_count(),
@@ -189,8 +193,8 @@ pub struct Stats {
     pub oldest_queued_for: Option<Duration>,
     /// A maintenance writer has reserved exclusive access to writes.
     pub maintenance: bool,
-    /// History pressure, an explicit reader drain or maintenance
-    /// publication has closed read admission.
+    /// History pressure or an explicit reader drain has closed read
+    /// admission.
     pub admission_paused: bool,
     /// Approximate retained before-values and index overhead.
     pub history_bytes: usize,
@@ -211,6 +215,10 @@ pub struct Stats {
     /// Blocks in the current tree, including clean pages. A checkpoint
     /// can combine neighbouring dirty leaves and reduce this count.
     pub live_pages: u64,
+    /// Blocks kept only for views from before the last maintenance
+    /// publication. The first writer to run after those views have gone
+    /// frees them.
+    pub held_pages: u64,
     /// Approximate slot bitmap, retirement and early page write bookkeeping.
     pub allocator_bytes: usize,
     /// Current clean page capacity before rounding down to whole frames.

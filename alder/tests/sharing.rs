@@ -126,7 +126,7 @@ fn host_limits_take_effect_during_activity_and_after_a_refusal() -> alder::Resul
     assert!(matches!(db.set_memory_budget(target), Err(Error::Busy)));
     db.resize_cache(128 << 10);
     assert!(!check(&db).budget.share_page_budget);
-    bulk.try_publish()?;
+    bulk.publish()?;
     assert_eq!(check(&db).cache_limit, 128 << 10);
     db.set_memory_budget(limits)?;
     assert_eq!(

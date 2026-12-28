@@ -240,10 +240,9 @@ fn private_publication_must_preserve_reserved_room_too() {
     let mut work = db.maintenance(MaintenanceOptions::default()).unwrap();
     work.put(&store, "data", [0; 5000]).unwrap();
     work.stage().unwrap();
-    assert!(matches!(work.try_publish(), Err(Error::Pressure(_))));
-    work.resume_reads().unwrap();
+    assert!(matches!(work.publish(), Err(Error::Pressure(_))));
     assert!(!db.read().unwrap().contains_key(&store, "data").unwrap());
     device.set_capacity(u64::MAX);
-    work.try_publish().unwrap();
+    work.publish().unwrap();
     assert!(db.stats().space_available.data_bytes >= target.data_bytes);
 }

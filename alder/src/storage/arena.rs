@@ -12,6 +12,7 @@ use crate::pager::{Pager, Sink};
 use crate::tree::{Prewrite, Tree};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const WORDS: usize = 64;
 const BITS: u64 = WORDS as u64 * 64;
@@ -38,9 +39,35 @@ pub(super) enum Seal<'a> {
     Private(&'a Arena),
 }
 
+type Map = BTreeMap<u64, Box<[u64; WORDS]>>;
+
+fn word_at(map: &Map, id: u64) -> u64 {
+    map.get(&(id / BITS))
+        .map_or(0, |m| m[((id % BITS) / 64) as usize])
+}
+
+/// Every block of the tree that views from before a maintenance publication
+/// still read. The current tree can share some of them, and frees those one
+/// by one. None may be written until the last such view has gone.
+#[derive(Clone)]
+pub(super) struct Held(Arc<Map>);
+
+impl Held {
+    pub(super) fn contains(&self, slot: u64) -> bool {
+        slot.checked_sub(START)
+            .is_some_and(|id| word_at(&self.0, id) & bit(id) != 0)
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        map_bytes(&self.0)
+    }
+}
+
 #[derive(Default, Clone)]
 pub(super) struct Arena {
-    map: BTreeMap<u64, Box<[u64; WORDS]>>,
+    map: Map,
+    /// Unavailable too, but no part of the tree and not counted in `live`.
+    held: Option<Held>,
     free_from: u64,
     pub live: u64,
 }
@@ -152,22 +179,48 @@ impl Arena {
     }
 
     fn occupied(&self, id: u64) -> u64 {
-        self.map
-            .get(&(id / BITS))
-            .map_or(0, |m| m[((id % BITS) / 64) as usize])
+        word_at(&self.map, id) | self.held.as_ref().map_or(0, |held| word_at(&held.0, id))
+    }
+
+    /// Keep every block of this map away from `next`, which replaces it, and
+    /// count those that `next` doesn't use.
+    pub(super) fn hold_in(mut self, next: &mut Self) -> (Held, u64) {
+        let aside = self.absent_from(next);
+        let held = Held(Arc::new(std::mem::take(&mut self.map)));
+        next.held = Some(held.clone());
+        (held, aside)
+    }
+
+    /// How many held blocks are not part of this tree.
+    #[cfg(test)]
+    pub(super) fn held_elsewhere(&self) -> Option<u64> {
+        let held = self.held.as_ref()?;
+        let mut aside = 0;
+        for (k, words) in held.0.iter() {
+            let own = self.map.get(k);
+            for (i, &word) in words.iter().enumerate() {
+                aside += u64::from((word & !own.map_or(0, |own| own[i])).count_ones());
+            }
+        }
+        Some(aside)
+    }
+
+    /// Nothing reads the blocks of [Self::hold_in] any more.
+    pub(super) fn let_go(&mut self) {
+        self.held = None;
+        self.free_from = 0;
     }
 
     fn allocate(&mut self, slots: u64, protected: Option<&Self>) -> Result<u64> {
         let mut id = self.free_from;
         while id < slots {
-            let word = self.word(id);
-            let unavailable = *word | protected.map_or(0, |old| old.occupied(id));
+            let unavailable = self.occupied(id) | protected.map_or(0, |old| old.occupied(id));
             if unavailable != u64::MAX {
                 let next = id + u64::from(unavailable.trailing_ones());
                 if next >= slots {
                     break;
                 }
-                *word |= bit(next);
+                *self.word(next) |= bit(next);
                 self.free_from = id;
                 self.live += 1;
                 return Ok(next + START);
@@ -240,21 +293,22 @@ impl Arena {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.map.len() * (WORDS * 8 + 64)
+        map_bytes(&self.map)
     }
 
-    /// Count through the highest live block, excluding the two anchors.
+    /// Count through the highest block in use, excluding the two anchors.
     /// Also drop empty trailing chunks. After truncation they may lie
     /// beyond the end of the next checkpoint's allocation map.
     pub(super) fn trim_span(&mut self) -> u64 {
-        while let Some((&chunk, words)) = self.map.last_key_value() {
-            if let Some(i) = words.iter().rposition(|&word| word != 0) {
-                let used = 64 - words[i].leading_zeros();
-                return chunk * BITS + i as u64 * 64 + u64::from(used);
-            }
+        while self
+            .map
+            .last_key_value()
+            .is_some_and(|(_, words)| words.iter().all(|&word| word == 0))
+        {
             self.map.pop_last();
         }
-        0
+        let held = self.held.as_ref().map_or(0, |held| span(&held.0));
+        span(&self.map).max(held)
     }
 
     // Search [id, end), including a possible partial word at either end.
@@ -401,6 +455,22 @@ impl Arena {
         }
         Ok(root)
     }
+}
+
+fn map_bytes(map: &Map) -> usize {
+    map.len() * (WORDS * 8 + 64)
+}
+
+/// One past the highest block in this map.
+fn span(map: &Map) -> u64 {
+    map.iter()
+        .rev()
+        .find_map(|(&chunk, words)| {
+            let i = words.iter().rposition(|&word| word != 0)?;
+            let used = 64 - words[i].leading_zeros();
+            Some(chunk * BITS + i as u64 * 64 + u64::from(used))
+        })
+        .unwrap_or(0)
 }
 
 fn bit(id: u64) -> u64 {

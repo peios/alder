@@ -70,7 +70,7 @@ impl<R: Record> Collection<R> {
     /// Reserves the exclusive maintenance writer. Existing committed readers
     /// continue to see the original collection. An error aborts all work.
     ///
-    /// Call [Maintenance::try_publish] on the result to make it visible.
+    /// Call [Maintenance::publish] on the result to make it visible.
     /// Dropping the result abandons the rebuild. `batch_rows` is the maximum
     /// number of source rows per stage. Reduce it for wide projections.
     /// Duplicate unique claims or a malformed primary record fail the rebuild.

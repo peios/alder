@@ -61,7 +61,7 @@ fn sparse(path: &std::path::Path) -> Fixture {
             m.stage().unwrap();
         }
     }
-    m.try_publish().unwrap();
+    m.publish().unwrap();
     f
 }
 
@@ -134,7 +134,7 @@ fn sparse_deletion_is_reclaimed_by_one_publication() {
     m.put(&f.data, "added", "during repack").unwrap();
     let first = m.append(&f.feed, "after repack").unwrap();
     assert!(db.read().unwrap().get(&f.data, "added").unwrap().is_none());
-    let receipt = m.try_publish().unwrap();
+    let receipt = m.publish().unwrap();
     assert_eq!(receipt.sequence(), before.sequence + 1);
     drop(m);
     db.checkpoint().unwrap();
@@ -215,7 +215,7 @@ fn aborts_and_refusals_leave_the_original() {
     caps.max_edits = copied;
     let mut m = db.repack(caps).unwrap();
     m.put(&f.data, "one more", "row").unwrap();
-    assert!(matches!(m.try_publish(), Err(Error::Limit(_))));
+    assert!(matches!(m.publish(), Err(Error::Limit(_))));
     drop(m);
     unchanged(db);
     let mut caps = MaintenanceOptions::default();
@@ -232,7 +232,7 @@ fn aborts_and_refusals_leave_the_original() {
     assert!(matches!(db.repack(caps), Err(Error::Conflict)));
     unchanged(db);
 
-    // A live reader refuses publication without losing the copy.
+    // A live reader keeps the original beside the published copy.
     let held = db.read().unwrap();
     let writer = db.write().unwrap();
     assert!(matches!(
@@ -242,10 +242,8 @@ fn aborts_and_refusals_leave_the_original() {
     drop(writer);
     let mut m = db.repack(MaintenanceOptions::default()).unwrap();
     m.remove(&f.data, key(0)).unwrap();
-    assert!(matches!(m.try_publish(), Err(Error::Busy)));
+    m.publish().unwrap();
     assert_eq!(contents(&held, &f), expected);
-    drop(held);
-    m.try_publish().unwrap();
     assert!(db.read().unwrap().get(&f.data, key(0)).unwrap().is_none());
     assert_eq!(
         db.read().unwrap().scan(&f.wide, Scan::all()).unwrap(),
@@ -303,7 +301,7 @@ fn split_stages_never_reuse_pages_an_old_view_reads() {
     let db = options.open(&path).unwrap();
     let data = db.store("data").unwrap();
     let mut m = db.repack(MaintenanceOptions::default()).unwrap();
-    m.try_publish().unwrap();
+    m.publish().unwrap();
     assert_eq!(
         db.read().unwrap().scan(&data, Scan::all()).unwrap(),
         expected
@@ -318,14 +316,14 @@ fn empty_and_memory_only_databases() {
     let receipt = db
         .repack(MaintenanceOptions::default())
         .unwrap()
-        .try_publish()
+        .publish()
         .unwrap();
     assert_eq!(receipt.sequence(), 1);
     let empty = db.create_store("empty").unwrap();
     let mut m = db.repack(MaintenanceOptions::default()).unwrap();
     assert!(m.scan(&empty, Scan::all()).unwrap().is_empty());
     m.put(&empty, "k", "v").unwrap();
-    m.try_publish().unwrap();
+    m.publish().unwrap();
     assert_eq!(db.read().unwrap().get(&empty, "k").unwrap().unwrap(), b"v");
     let memory = Options::default().memory().unwrap();
     assert!(matches!(

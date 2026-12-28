@@ -221,7 +221,7 @@ fn closing_admission_excludes_a_reader_between_reservation_and_install() {
                 drop(guard);
                 match attempt {
                     Ok(Some(id)) => {
-                        // A bulk switch cannot retain historical versions.
+                        // A commit after the readers finds none of them left.
                         assert_eq!(*sequence.read().unwrap(), captured);
                         slots.unregister(id);
                     }
@@ -234,7 +234,7 @@ fn closing_admission_excludes_a_reader_between_reservation_and_install() {
         if slots.len() == 0
             && let Ok(guard) = sequence.try_write()
         {
-            // try_publish drops this guard before writing the new root.
+            // The commit drops this guard before it publishes.
             drop(guard);
             *sequence.write().unwrap() = 1;
         }

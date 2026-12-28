@@ -8,6 +8,10 @@
 //! An edit beside a checkpoint in flight can also replace a node of the
 //! frozen tree. That node has no slot until the checkpoint has written it,
 //! and the frozen tree keeps it in memory until the finish.
+//!
+//! After a maintenance publication the blocks of the former tree wait for
+//! something else: the last view that still reads it.
+use super::arena::Held;
 use crate::tree::{Frozen, Plan};
 use crate::{Error, Pressure, Result};
 
@@ -25,6 +29,13 @@ pub(super) struct Ledger {
     blocks: u64,
     /// Bytes those nodes still occupy.
     bytes: usize,
+    /// Blocks of the former tree while views may read it.
+    held: Option<Held>,
+    /// How many of them the anchor doesn't count, or won't once the
+    /// checkpoint in flight is done.
+    aside: u64,
+    /// How many of them are in `retired`. The next checkpoint adds them.
+    leaving: u64,
 }
 
 /// What the ledger comes to, with or without the edits of a plan.
@@ -38,6 +49,8 @@ pub(super) struct Dues {
     pub(super) kept: usize,
     /// Blocks that checkpoint writes for them.
     pub(super) replaced: u64,
+    /// Blocks of the former tree that this one no longer has.
+    pub(super) aside: u64,
 }
 
 impl Ledger {
@@ -48,6 +61,7 @@ impl Ledger {
             listed: (gone + self.replaced.len()) * size_of::<u64>(),
             kept: self.bytes,
             replaced: self.blocks,
+            aside: self.aside + self.leaving,
         }
     }
 
@@ -59,12 +73,14 @@ impl Ledger {
             listed: now.listed + listed * size_of::<u64>(),
             kept: now.kept + plan.replaced.iter().map(Frozen::bytes).sum::<usize>(),
             replaced: now.replaced + plan.replaced.iter().map(Frozen::blocks).sum::<u64>(),
+            aside: now.aside + self.count_held(&plan.retired),
         }
     }
 
     /// Memory of the lists themselves.
     pub(super) fn overhead(&self) -> usize {
         8 * (self.retired.capacity() + self.replaced.capacity())
+            + self.held.as_ref().map_or(0, Held::bytes)
     }
 
     /// The slots that a blocking checkpoint frees.
@@ -79,6 +95,7 @@ impl Ledger {
     }
 
     pub(super) fn add(&mut self, retired: Vec<u64>, replaced: Vec<Frozen>) {
+        self.leaving += self.count_held(&retired);
         self.blocks += replaced.iter().map(Frozen::blocks).sum::<u64>();
         self.bytes += replaced.iter().map(Frozen::bytes).sum::<usize>();
         self.replaced.extend(replaced);
@@ -92,6 +109,7 @@ impl Ledger {
     /// Give a new checkpoint in flight the slots it frees.
     pub(super) fn cut(&mut self) -> Vec<u64> {
         debug_assert!(self.before == 0 && self.replaced.is_empty());
+        self.aside += std::mem::take(&mut self.leaving);
         self.before = self.retired.len();
         std::mem::take(&mut self.retired)
     }
@@ -117,7 +135,38 @@ impl Ledger {
     /// A blocking checkpoint has replaced both anchors.
     pub(super) fn clear(&mut self) {
         debug_assert!(self.before == 0 && self.replaced.is_empty());
+        self.aside += std::mem::take(&mut self.leaving);
         self.retired = Vec::new();
+    }
+
+    /// How many of these slots the current tree shared with the former one.
+    /// They don't become free with the others.
+    fn count_held(&self, retired: &[u64]) -> u64 {
+        self.held.as_ref().map_or(0, |held| {
+            retired.iter().filter(|&&s| held.contains(s)).count() as u64
+        })
+    }
+
+    /// Hold the former tree. `aside` of its blocks are in no other.
+    pub(super) fn hold(&mut self, held: Held, aside: u64) {
+        debug_assert!(self.held.is_none() && self.retired.is_empty());
+        self.held = Some(held);
+        self.aside = aside;
+    }
+
+    pub(super) fn holds(&self) -> bool {
+        self.held.is_some()
+    }
+
+    pub(super) fn let_go(&mut self) {
+        self.held = None;
+        (self.aside, self.leaving) = (0, 0);
+    }
+
+    /// Blocks that no checkpoint may write to and no anchor counts. See
+    /// [Dues::aside] for those that the current tree doesn't count.
+    pub(super) fn aside(&self) -> u64 {
+        self.aside
     }
 }
 

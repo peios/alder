@@ -363,7 +363,7 @@ fn a_stale_root_does_not_wait_behind_a_drain() {
     let root = epoch.current();
     let in_flight = epoch.pin(&stripe, root).unwrap();
     thread::scope(|s| {
-        let drain = s.spawn(|| epoch.drain(std::iter::once(&stripe), true));
+        let drain = s.spawn(|| epoch.drain(std::iter::once(&stripe)));
         while epoch.current() == root {
             thread::yield_now();
         }
@@ -376,7 +376,7 @@ fn a_stale_root_does_not_wait_behind_a_drain() {
         let refused = answered.recv_timeout(Duration::from_secs(5));
         drop(in_flight);
         assert_eq!(refused, Ok(true), "the reader waited for the drain");
-        assert!(drain.join().unwrap());
+        drain.join().unwrap();
         assert!(epoch.pin(stripe, epoch.current()).is_some());
     });
 }

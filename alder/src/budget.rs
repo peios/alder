@@ -124,7 +124,7 @@ impl Database {
         if let Some(storage) = writer.as_mut() {
             let view = db.visible.read().unwrap();
             let checkpoint = target.dirty_bytes < view.budget.dirty_bytes && storage.pending();
-            let flush = target.history_bytes < view.history.bytes() && view.seq > view.durable;
+            let flush = target.history_bytes < view.history_bytes() && view.seq > view.durable;
             drop(view);
             if checkpoint {
                 db.checkpoint_settled(storage)?;
@@ -141,13 +141,13 @@ impl Database {
                 limit: target.dirty_bytes,
             }));
         }
-        if view.history.bytes() > target.history_bytes {
+        if view.history_bytes() > target.history_bytes {
             let mut registry = db.registry.lock().unwrap();
             registry.expire();
             view.prune(&registry, db.persistent);
-            if view.history.bytes() > target.history_bytes {
+            if view.history_bytes() > target.history_bytes {
                 return Err(Error::Pressure(crate::Pressure::History {
-                    required: view.history.bytes(),
+                    required: view.history_bytes(),
                     limit: target.history_bytes,
                 }));
             }

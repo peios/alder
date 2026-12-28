@@ -317,7 +317,7 @@ fn run(case: &str, limit: u64) {
                 }
                 .unwrap();
                 fill(&db, &mut w, x).unwrap();
-                let r = w.try_publish().unwrap();
+                let r = w.publish().unwrap();
                 drop(w);
                 settled(&db);
                 m.say(&format!("A {t}"));

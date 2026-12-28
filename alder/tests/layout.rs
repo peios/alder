@@ -288,7 +288,7 @@ fn maintenance_and_repack_keep_the_layout() -> Result<()> {
             }
         }
         m.append(&feed, "maintained")?;
-        m.try_publish()?;
+        m.publish()?;
         drop(m);
         let mut tx = db.write()?;
         tx.put(&rows, "medium", value(30_000, 9))?;
@@ -297,7 +297,7 @@ fn maintenance_and_repack_keep_the_layout() -> Result<()> {
         let mut r = db.repack(MaintenanceOptions::default())?;
         r.remove(&rows, 7u32.to_be_bytes())?;
         r.append(&feed, "repacked")?;
-        r.try_publish()?;
+        r.publish()?;
         drop(r);
         let mut tx = db.write()?;
         tx.put(&rows, "after", value(25_000, 3))?;

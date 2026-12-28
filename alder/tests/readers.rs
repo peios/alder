@@ -82,8 +82,8 @@ fn revocation_cannot_remove_the_durable_boundary() -> alder::Result<()> {
     assert_eq!(latest.get(&s, [])?.unwrap(), b"new");
     drop(latest);
     let mut m = db.maintenance(MaintenanceOptions::default())?;
-    assert!(matches!(db.revoke_before(seq), Err(Error::Busy)));
-    m.try_publish()?;
+    assert_eq!(db.revoke_before(seq)?, 0);
+    m.publish()?;
     assert!(matches!(old.get(&s, []), Err(Error::Expired)));
     Ok(())
 }
@@ -118,12 +118,17 @@ fn statistics_follow_the_earliest_sequence_even_if_it_registered_later() -> alde
     let staged = db.stats();
     assert_eq!(before.live_pages, staged.live_pages);
     assert!(staged.data_file_bytes > before.data_file_bytes);
-    assert!(matches!(maintenance.try_publish(), Err(Error::Busy)));
-    assert!(db.stats().admission_paused);
+    assert_eq!(staged.held_pages, 0);
+    let receipt = maintenance.publish()?;
+    let beside = db.stats();
+    assert!(!beside.admission_paused && !beside.maintenance);
+    assert_eq!(beside.oldest_lease.unwrap().sequence, held.sequence());
+    assert!(beside.held_pages > 0 && beside.held_pages <= before.live_pages);
     drop(held);
-    let receipt = maintenance.try_publish()?;
+    assert_eq!(db.stats().held_pages, beside.held_pages);
+    db.trim_files()?;
     let published = db.stats();
-    assert!(!published.admission_paused && !published.maintenance);
+    assert_eq!(published.held_pages, 0);
     assert_eq!(published.checkpoint_sequence, Some(receipt.sequence()));
     assert!(published.live_pages > staged.live_pages);
     assert_eq!(published.oldest_lease, None);
@@ -239,30 +244,16 @@ fn racing_registration_and_publication_either_waits_or_sees_the_new_tree() {
                 db.read()
             });
             start.wait();
-            let published = m.try_publish();
+            let published = m.publish();
             (published, reader.join().unwrap())
         });
-        // A successful snapshot stays open until both calls have
-        // returned. It proves either the old view blocked publication
-        // or the new view was acquired afterwards.
-        match read {
-            Ok(view) => {
-                let published = receipt.is_ok();
-                let before = i.checked_sub(1);
-                let expected = if published { Some(i) } else { before };
-                assert_eq!(view.sequence(), 1 + u64::from(i) + u64::from(published));
-                assert_eq!(view.get(&store, []).unwrap(), expected.map(|n| vec![n]));
-            }
-            Err(Error::Busy) => (),
-            Err(e) => panic!("{e:?}"),
-        }
-        match receipt {
-            Ok(_) => (),
-            Err(Error::Busy) => {
-                m.try_publish().unwrap();
-            }
-            Err(e) => panic!("{e:?}"),
-        }
+        // Neither refuses the other. The view is of one side or the other.
+        let (receipt, view) = (receipt.unwrap(), read.unwrap());
+        assert_eq!(receipt.sequence(), 2 + u64::from(i));
+        let after = view.sequence() == receipt.sequence();
+        assert!(after || view.sequence() + 1 == receipt.sequence());
+        let expected = if after { Some(i) } else { i.checked_sub(1) };
+        assert_eq!(view.get(&store, []).unwrap(), expected.map(|n| vec![n]));
         assert_eq!(db.read().unwrap().get(&store, []).unwrap(), Some(vec![i]));
     }
 }

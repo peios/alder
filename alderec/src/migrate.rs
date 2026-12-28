@@ -9,8 +9,8 @@ impl<R: Record> Collection<R> {
     /// Convert every record to format `S` under the same collection name.
     /// Reserves the exclusive maintenance writer, then reads the committed
     /// collection at that same sequence. Ordinary writers are refused with
-    /// `Busy` until the result is published or dropped. Committed readers keep
-    /// seeing the original collection until publication.
+    /// `Busy` until the result is published or dropped. Views from before the
+    /// publication see the original collection for as long as they are open.
     ///
     /// The staged work removes every original row and index entry, drops
     /// the store, creates a new generation for `S` with its own indexes,
@@ -20,7 +20,7 @@ impl<R: Record> Collection<R> {
     /// claim, an expired view, an exceeded limit or a panic, abandons all
     /// work. The returned transaction has passed [Collection::verify].
     ///
-    /// Call [Maintenance::try_publish] to make the result visible, or drop it
+    /// Call [Maintenance::publish] to make the result visible, or drop it
     /// to abort. Open the new handle with [Collection::open] on the
     /// returned transaction. Other edits staged in it publish atomically
     /// with the migration. `batch_rows` bounds source records per stage and

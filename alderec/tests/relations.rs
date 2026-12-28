@@ -656,12 +656,10 @@ fn a_forgotten_format_change_is_detected_and_rebuilt_without_exposing_partial_wo
         let file = file.unwrap();
         std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
     }
-    assert!(matches!(first.try_publish(), Err(alder::Error::Busy)));
-    first.resume_reads().unwrap();
     assert_eq!(old.verify(&db.read().unwrap()).unwrap(), healthy);
+    first.publish().unwrap();
     assert_eq!(old.verify(&view).unwrap(), healthy);
     drop(view);
-    first.try_publish().unwrap();
     drop(first);
 
     let view = db.read().unwrap();

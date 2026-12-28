@@ -169,7 +169,7 @@ fn partial_log_and_private_publication_can_both_restart() {
     db.disk.verify().unwrap();
     let mut work = db.disk.begin_private(32 * BLOCK).unwrap();
     db.disk.stage(&mut work, &db.pager, &batch(3)).unwrap();
-    db.tree = db.disk.finish_private(&mut work, 3).unwrap();
+    db.tree = db.disk.finish_private(&mut work, 3, false).unwrap();
     let reopened = quick(db.dev.image()).unwrap();
     assert!(reopened.disk.used_index());
     reopened.check(3);
@@ -230,7 +230,7 @@ fn map_switches_and_slot_reuse_survive_two_crashes() {
     let mut work = t.disk.begin_private(32 * BLOCK).unwrap();
     t.disk.stage(&mut work, &t.pager, &batch(3)).unwrap();
     let switch = t.dev.position();
-    t.tree = t.disk.finish_private(&mut work, 3).unwrap();
+    t.tree = t.disk.finish_private(&mut work, 3, false).unwrap();
     let done = t.dev.position();
     t.append(&batch(4), 4, true).unwrap();
     let last = t.dev.position();

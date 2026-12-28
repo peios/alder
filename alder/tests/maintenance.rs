@@ -2,7 +2,7 @@ use alder::{Database, Durability, Error, MaintenanceOptions, Scan, Stamp};
 use std::thread;
 
 #[test]
-fn readers_keep_the_committed_base_until_a_nonblocking_switch() {
+fn readers_keep_the_committed_base_through_the_switch() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create(dir.path().join("db")).unwrap();
     let mut setup = db.write().unwrap();
@@ -49,19 +49,15 @@ fn readers_keep_the_committed_base_until_a_nonblocking_switch() {
     m.put(&data, "key", "final").unwrap();
     let ordinal = m.append(&feed, "second").unwrap();
     assert_eq!(ordinal, 1);
-    assert!(matches!(m.try_publish(), Err(Error::Busy)));
-    assert!(matches!(db.read(), Err(Error::Busy)));
+    let receipt = m.publish().unwrap();
     assert_eq!(held.get(&data, "key").unwrap().unwrap(), b"original");
-    m.resume_reads().unwrap();
     assert_eq!(
         db.read().unwrap().get(&data, "key").unwrap().unwrap(),
-        b"original"
+        b"final"
     );
-    drop(held);
-    let receipt = m.try_publish().unwrap();
     assert_eq!(receipt.sequence(), boundary.sequence() + 1);
     assert!(m.get(&data, "key").is_err());
-    assert!(m.try_publish().is_err());
+    assert!(m.publish().is_err());
     let view = db.read_durable().unwrap();
     assert_eq!(view.get(&data, "key").unwrap().unwrap(), b"final");
     let journal = view
@@ -94,13 +90,12 @@ fn abort_and_limit_failures_never_publish_partial_batches() {
     bulk.put(&data, "key", "two").unwrap();
     bulk.stage().unwrap();
     bulk.put(&data, "key", "three").unwrap();
-    assert!(matches!(bulk.try_publish(), Err(Error::Limit(_))));
+    assert!(matches!(bulk.publish(), Err(Error::Limit(_))));
     drop(bulk);
     assert_eq!(db.stats().staging_bytes, 0);
     let pin = db.read().unwrap();
     let mut bulk = db.maintenance(MaintenanceOptions::default()).unwrap();
     bulk.put(&data, "a", "discard").unwrap();
-    assert!(matches!(bulk.try_publish(), Err(Error::Busy)));
     drop(bulk);
     assert!(db.write().is_ok());
     drop(pin);

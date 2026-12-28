@@ -453,6 +453,55 @@ fn a_cut_waits_for_a_reader_still_inside_a_page() {
     run.recover(Survivors::Nothing);
 }
 
+/// Maintenance keeps the tree it replaces for the views from before it.
+/// A read can outlive its view, so when the last one is revoked that tree
+/// goes only after the reads inside it.
+#[test]
+fn a_replaced_tree_waits_for_a_reader_still_inside_a_page() {
+    let mut run = Run::new(256 << 10, Duration::ZERO);
+    for _ in 0..20 {
+        run.commit().unwrap();
+    }
+    let (key, value) = model(run.done).pop_first().unwrap();
+    let old = run.db.read().unwrap();
+    let mut work = run.db.maintenance(MaintenanceOptions::default()).unwrap();
+    for i in 0..600u32 {
+        work.put(&run.store, i.to_be_bytes(), [7; 500]).unwrap();
+    }
+    work.publish().unwrap();
+    drop(work);
+
+    let device = run.held.upgrade().unwrap();
+    device.gate.set(Hold::Armed);
+    let through = old.sequence();
+    let reader = {
+        let store = run.store.clone();
+        thread::spawn(move || (old.get(&store, &key), old.get(&store, &key)))
+    };
+    device.gate.wait_until(Hold::Held);
+    let revoked = Arc::new(AtomicBool::new(false));
+    let revoker = {
+        let (db, revoked) = (run.db.clone(), revoked.clone());
+        thread::spawn(move || {
+            assert_eq!(db.revoke_before(through + 1).unwrap(), 1);
+            revoked.store(true, Relaxed);
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        !revoked.load(Relaxed),
+        "the tree went from under the reader"
+    );
+    assert!(run.db.stats().held_pages > 0);
+    device.gate.set(Hold::Open);
+    let (inside, later) = reader.join().unwrap();
+    assert_eq!(inside.unwrap(), Some(value));
+    assert!(matches!(later, Err(Error::Expired)));
+    revoker.join().unwrap();
+    assert_eq!(run.db.stats().held_pages, 0);
+    run.db.verify().unwrap();
+}
+
 /// The dirty budget stops paying for the frozen nodes at the finish, so
 /// the tree that readers are given must let go of them then, and not
 /// when the next commit happens to replace it. The frozen tree itself is

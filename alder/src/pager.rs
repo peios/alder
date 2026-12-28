@@ -344,15 +344,7 @@ impl Pager {
     /// The publisher switched banks under exclusive publication access.
     /// Invalidate cached roots and wait out prior operations before reuse.
     pub(crate) fn drain(&self, bank: usize) {
-        self.epoch
-            .drain(self.shards.iter().map(|s| &s.pins[bank]), true);
-    }
-
-    /// Maintenance has closed admission and holds publication access.
-    /// A read may still be in flight even after its lease has expired.
-    pub(crate) fn drained(&self, bank: usize) -> bool {
-        self.epoch
-            .drain(self.shards.iter().map(|s| &s.pins[bank]), false)
+        self.epoch.drain(self.shards.iter().map(|s| &s.pins[bank]));
     }
 
     pub(crate) fn new(file: Option<Arc<dyn Device>>, capacity: usize) -> Self {

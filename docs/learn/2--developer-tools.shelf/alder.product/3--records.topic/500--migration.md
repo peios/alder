@@ -47,10 +47,12 @@ the original contacts while the conversion runs.
    leaves references in other stores untouched. Update any stored collection
    identifiers or changed keys, and append an application journal entry if
    needed.
-4. Release readers and call `try_publish()`. A `Busy` result keeps the staged
-   migration. Use a deadline if you retry. Drop the work to abort before
-   publication. After an [uncertain result](~alder/transactions/outcomes),
-   check the recovered request identifier before repeating the operation.
+4. Call `publish()`. Views that are already open keep reading the original
+   collection. See [old readers](~alder/operations/maintenance#old-readers).
+   A `Busy` or `Pressure` result keeps the staged migration. Use a deadline
+   if you retry. Drop the work to abort before publication. After an
+   [uncertain result](~alder/transactions/outcomes), check the recovered
+   request identifier before repeating the operation.
 5. Drop the completed transaction. Open the collection as `V2` in a new read.
    Handles to the original collection are stale.
 

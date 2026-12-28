@@ -1,6 +1,6 @@
 //! Replace a membership list and its reverse index at a single boundary.
 //! Run with `cargo run -p alder --example maintenance`.
-use alder::{Database, Error, MaintenanceOptions, Position, Result, Scan};
+use alder::{Database, MaintenanceOptions, Position, Result, Scan};
 
 const GROUP: u64 = 7;
 const MEMBERS: u64 = 2048;
@@ -47,12 +47,13 @@ fn main() -> Result<()> {
     assert!(original.contains_key(&members, pair(GROUP, 0))?);
     assert!(!update.contains_key(&members, pair(GROUP, 0))?);
     assert!(update.contains_key(&groups, pair(MEMBERS, GROUP))?);
-    assert!(matches!(update.try_publish(), Err(Error::Busy)));
-    drop(original);
-    // In a service, bound retries by a deadline and call resume_reads()
-    // if more readers should be allowed while you wait.
-    let receipt = update.try_publish()?;
+    let receipt = update.publish()?;
     drop(update);
+    // A view from before the publication still reads the old members. The
+    // space they take is reused only after it is gone.
+    assert!(original.contains_key(&members, pair(GROUP, 0))?);
+    assert!(db.stats().held_pages > 0);
+    drop(original);
 
     let current = db.read_durable()?;
     assert_eq!(current.sequence(), receipt.sequence());

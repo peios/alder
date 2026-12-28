@@ -19,8 +19,9 @@ reader uses the original list.
 - Use a Linux development machine and a local file system with space for a
   temporary database and a copy.
 - Open a terminal in the Alder checkout with Rust 1.96 or later installed.
-- For your own application, arrange a period without other writers. Allow
-  time for existing readers to finish at publication.
+- For your own application, arrange a period without other writers. Readers
+  can stay open throughout. Allow disk space for the old and the new data
+  together.
 
 ## Stage the replacement
 
@@ -50,15 +51,15 @@ reader uses the original list.
 
 ## Publish once
 
-1. Follow the first `try_publish()`. It stages the final batch, stops new
-   readers from entering, and returns `Busy` because `original` is still
-   open. The private changes remain available.
+1. Follow `publish()`. It stages the final batch and switches to the new
+   data at one sequence. It doesn't wait for readers. New reads and writes
+   use the new data from then on. If there isn't enough space, the call
+   returns `Pressure` before the switch and keeps the staged work, so you
+   can try again.
 
-2. Drop `original` and call `try_publish()` again, as in the example. In a
-   service, bound retries by a deadline. Call `resume_reads()` to admit
-   readers again while you wait. A space refusal before the switch also
-   preserves staged work. A closed reader gate stays closed until you resume,
-   publish, or abort.
+2. Look at `original` after the publication. It still reads the old members.
+   Alder keeps every block of the old data until the last view from before
+   the publication ends. [Old readers](#old-readers) explains what that costs.
 
 3. Drop the maintenance handle after success to release its reference to the
    database. Before publication, dropping the handle aborts the operation. A
@@ -84,6 +85,28 @@ Published 2048 memberships and one journal entry
 Verified the original database and an independent backup
 ```
 
+## Old readers
+
+A view that was open at the publication keeps the old data on disk.
+`db.stats().held_pages` counts the blocks that only such views still need.
+The first write, trim, or maintenance after the last of them has ended frees
+those blocks for reuse.
+
+Writers can go on in the meantime. Their changes need space beside both
+versions. If the data file has reached its limit or the disk is full, a write
+gets `Pressure` until the old views have ended.
+
+Alder keeps one old version at a time. If a view from before an earlier
+publication is still open, `publish()` returns `Busy` and keeps the staged
+work. Release that view, or call `db.revoke_before(sequence)` with the
+sequence that the earlier publication returned, and publish again. Set a
+[view lifetime](~alder/operations/memory) if you can't rely on readers to
+finish.
+
+Sometimes a change must not happen while anyone still reads the old state.
+Maintenance doesn't promise that. Use an exclusive write and
+[`commit_after_readers()`](~alder/transactions/snapshots) for it.
+
 ## Reclaim space after scattered deletions
 
 Deleting most rows from a page can leave that page in use. At a checkpoint
@@ -99,8 +122,9 @@ Allow scratch space for the entire replacement tree. Every row, including
 catalog entries, counts against the edit limit. The copy needs one reader
 slot and must finish within its view lifetime.
 
-Call `try_publish()` on the returned transaction to install it. The switch
-advances the sequence and frees old pages for reuse. The database keeps its
+Call `publish()` on the returned transaction to install it. The switch
+advances the sequence. It frees the old pages for reuse once no view from
+before it is open. The database keeps its
 identity, store handles, and journal keys. Repacking adds no journal entry of
 its own. The original pages stay protected during the copy. The replacement
 can occupy higher blocks and leave a larger file even if it uses fewer pages.

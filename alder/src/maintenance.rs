@@ -1,15 +1,16 @@
 //! Long atomic changes are always explicit. Ordinary writers never enter
 //! this path automatically. The unpublished tree has one owner. Readers
-//! continue on the committed tree until the final publication gate closes.
+//! continue on the committed tree, and those who began before the final
+//! publication keep it afterwards.
 use crate::commit::extend;
-use crate::engine::Inner;
+use crate::engine::{Former, Inner};
 use crate::format::Changes;
 use crate::lease::Lease;
 use crate::pending::Pending;
 use crate::storage::{BLOCK, Private};
 use crate::write::Transaction;
 use crate::{Database, Durability, Error, Position, ReadTransaction, Receipt, Result};
-use std::sync::{Arc, TryLockError};
+use std::sync::Arc;
 
 /// Bounds for a deliberately exclusive writer. Each individual batch also
 /// has to fit ordinary transaction and dirty memory limits.
@@ -73,7 +74,7 @@ pub type Maintenance = Transaction<Bulk>;
 
 impl Database {
     /// Reserve the only writer and checkpoint the input. Returns [Error::Busy]
-    /// if a writer is active. Readers can stay open until [Maintenance::try_publish].
+    /// if a writer is active. Readers can stay open throughout.
     pub fn maintenance(&self, limits: MaintenanceOptions) -> Result<Maintenance> {
         let db = &self.inner;
         db.check()?;
@@ -102,6 +103,7 @@ impl Database {
             return Err(Error::Limit("maintenance sequence"));
         }
         db.checkpoint_settled(storage)?;
+        db.free_former(storage, None);
         let work = storage.begin_private(limits.scratch_bytes)?;
         let tree = work.tree();
         mode.work = Some(work);
@@ -132,8 +134,8 @@ impl Database {
     /// catalog rows. A temporary reader occupies one view slot during the
     /// copy and can expire under [crate::Options::view_lifetime].
     /// Add further changes if needed,
-    /// then [Maintenance::try_publish] at the next sequence, or drop to keep
-    /// the original. Readers continue on the original until publication.
+    /// then [Maintenance::publish] at the next sequence, or drop to keep
+    /// the original. Readers that are open then continue on the original.
     pub fn repack(&self, limits: MaintenanceOptions) -> Result<Maintenance> {
         let mut m = self.maintenance(limits)?;
         let source = self.read()?;
@@ -149,13 +151,6 @@ impl Database {
         source.copy_into(&mut m, &self.inner.options)?;
         drop(source);
         Ok(m)
-    }
-}
-
-fn busy<T>(error: TryLockError<T>) -> Error {
-    match error {
-        TryLockError::WouldBlock => Error::Busy,
-        TryLockError::Poisoned(_) => Error::Stopped,
     }
 }
 
@@ -195,6 +190,7 @@ impl Transaction<Bulk> {
         let work = mode.work.as_mut().unwrap();
         let mut writer = mode.db.lock_writer()?;
         let storage = writer.as_mut().unwrap();
+        mode.db.free_former(storage, Some(work));
         let result = storage.stage(work, &mode.db.pager, edits);
         if matches!(result, Err(Error::Corrupt(_))) {
             mode.db.stop();
@@ -225,25 +221,26 @@ impl Transaction<Bulk> {
         self.mode.work.as_ref().map_or(0, Private::bytes)
     }
 
-    /// Admit new committed readers again after a refused publication attempt.
-    /// Existing readers continue to see the old tree.
-    pub fn resume_reads(&self) -> Result<()> {
-        self.check()?;
-        self.mode.db.registry.lock().unwrap().resume();
-        Ok(())
-    }
-
-    /// Flush the last private batch, close new reader admission and try
-    /// to publish the complete tree at one durable sequence. This never
-    /// waits for a snapshot to be dropped. [Error::Busy] keeps all work
-    /// and the closed gate. A capacity refusal before the switch also
-    /// preserves the private tree. If readers were already excluded, the
-    /// gate stays closed. Retry, [Self::resume_reads], or drop to abort.
+    /// Flush the last private batch and publish the complete tree at one
+    /// durable sequence. New views see it from then on.
+    ///
+    /// This doesn't wait for readers. A view from before the publication
+    /// keeps reading the original tree until it is dropped, expired or
+    /// [revoked](Database::revoke_before), and that tree keeps its space in
+    /// the data file until then. See [crate::Stats::held_pages]. Writers can
+    /// go on at once, but receive [Error::Pressure] if the file has no room
+    /// for their changes beside both trees. To change something only when
+    /// nobody reads its old state, use [Transaction::commit_after_readers].
+    ///
+    /// Only one original tree is kept. [Error::Busy] means that a view from
+    /// before an earlier publication is still open. That and a capacity
+    /// refusal before the switch both keep all staged work, so the call can
+    /// be repeated.
     ///
     /// Successful publication closes this transaction. After an
     /// [Error::Indeterminate] verify storage before recovering the database
     /// and use an application request identifier to establish the outcome.
-    pub fn try_publish(&mut self) -> Result<Receipt> {
+    pub fn publish(&mut self) -> Result<Receipt> {
         self.stage()?;
         self.publish_at(self.read.seq + 1)
     }
@@ -251,22 +248,20 @@ impl Transaction<Bulk> {
     pub(crate) fn publish_at(&mut self, sequence: u64) -> Result<Receipt> {
         self.check()?;
         let db = self.mode.db.clone();
-        db.registry.lock().unwrap().drain()?;
-        let mut writer = db.try_lock_writer()?;
-        // Drain physical operations, including any operation spanning
-        // expiry. No new registration can succeed while the gate is closed.
-        {
-            let view = db.visible.try_write().map_err(busy)?;
-            if !db.pager.drained(view.bank) {
-                return Err(Error::Busy);
-            }
-        }
+        let mut writer = db.lock_writer()?;
+        self.check()?;
         let storage = writer.as_mut().unwrap();
         let work = self.mode.work.as_mut().unwrap();
-        let result = storage.finish_private(work, sequence);
+        db.free_former(storage, Some(work));
+        let shared = {
+            let mut registry = db.registry.lock().unwrap();
+            registry.expire();
+            registry.len() != 0
+        };
+        let result = storage.finish_private(work, sequence, shared);
         if matches!(result, Err(Error::Corrupt(_))) {
             db.stop()
-        } else if let Err(e @ (Error::Pressure(_) | Error::Limit(_))) = result {
+        } else if let Err(e @ (Error::Pressure(_) | Error::Limit(_) | Error::Busy)) = result {
             db.visible.write().unwrap().refresh(storage);
             return Err(e);
         }
@@ -275,15 +270,26 @@ impl Transaction<Bulk> {
         if let Ok(tree) = &result {
             let mut view = db.visible.write().unwrap();
             view.refresh(storage);
-            view.tree = tree.clone();
+            // No view can register at the old sequence from here on.
+            let mut registry = db.registry.lock().unwrap();
+            registry.enter_former(view.seq);
+            view.former = Some(Former {
+                seq: view.seq,
+                tree: std::mem::replace(&mut view.tree, tree.clone()),
+                history: std::mem::take(&mut view.history),
+            });
+            // Nothing will add to that history, but the budget pays for it.
+            view.prune(&registry, true);
+            drop(registry);
             view.seq = sequence;
-            view.history.clear();
             view.catalog = self.read.catalog.clone();
             view.catalog_epoch = sequence;
             view.advance();
         }
         self.mode.finish();
         result?;
+        // Often nobody reads the original any more.
+        db.free_former(storage, None);
         Ok(Receipt {
             instance: db.instance,
             sequence,

@@ -621,7 +621,7 @@ fn maintenance_reuses_only_unpublished_blocks() {
     open(t.dev.image()).unwrap().check(1);
     let mut work = staged(&mut t);
     let begin = t.dev.position();
-    t.tree = t.disk.finish_private(&mut work, 13).unwrap();
+    t.tree = t.disk.finish_private(&mut work, 13, false).unwrap();
     let ack = t.dev.position();
     t.check(13);
     t.append(&batch(14), 14, true).unwrap();
@@ -658,7 +658,7 @@ fn maintenance_witness_detects_a_stale_anchor_pair() {
     let old = t.dev.image().read(Data, 0, DATA_START as usize);
     let mut work = staged(&mut t);
     let begin = t.dev.position();
-    t.tree = t.disk.finish_private(&mut work, 13).unwrap();
+    t.tree = t.disk.finish_private(&mut work, 13, false).unwrap();
     let mut image = t.dev.image().after_power_loss(Survivors::Nothing);
     open(image.clone()).unwrap().check(13);
     image.overwrite(Data, 0, &old);
@@ -735,7 +735,7 @@ fn overlapping_private_writers_cannot_obtain_the_same_free_slots() {
     drop(first);
     let mut second = a.disk.begin_private(16 * BLOCK).unwrap();
     a.disk.stage(&mut second, &a.pager, &batch(3)).unwrap();
-    a.tree = a.disk.finish_private(&mut second, 3).unwrap();
+    a.tree = a.disk.finish_private(&mut second, 3, false).unwrap();
     open(a.dev.image()).unwrap().check(3);
 }
 
@@ -764,7 +764,7 @@ fn failed_internal_split_preserves_the_previous_private_tree() {
     // Work is still usable after a rejected stage. Publish just the
     // previously successful batch plus the new change.
     t.disk.stage(&mut work, &t.pager, &batch(3)).unwrap();
-    t.tree = t.disk.finish_private(&mut work, 3).unwrap();
+    t.tree = t.disk.finish_private(&mut work, 3, false).unwrap();
     let db = open(t.dev.image()).unwrap();
     db.check(3);
     for i in 4..=18 {
@@ -792,7 +792,7 @@ fn recursive_private_staging_cannot_steal_old_or_committed_pages() {
         assert!(work.extra_pages() < 55);
         open(t.dev.image()).unwrap().check(1);
     }
-    t.tree = t.disk.finish_private(&mut work, 2).unwrap();
+    t.tree = t.disk.finish_private(&mut work, 2, false).unwrap();
     let db = open(t.dev.image()).unwrap();
     for n in 5..=28 {
         assert_eq!(
@@ -964,7 +964,7 @@ fn maintenance_publication_error_classification() {
         let mut work = staged(&mut t);
         t.dev
             .inject(Fault::on(call).file(file).after(skip).partial(109));
-        let result = t.disk.finish_private(&mut work, 13);
+        let result = t.disk.finish_private(&mut work, 13, false);
         assert!(t.disk.stopped());
         assert_eq!(matches!(result, Err(Error::Indeterminate(_))), unknown);
         let recovered = open(t.dev.image().after_power_loss(Survivors::Nothing)).unwrap();

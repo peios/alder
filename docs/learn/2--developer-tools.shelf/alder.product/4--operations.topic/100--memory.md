@@ -254,7 +254,8 @@ on disk or the current sequence in memory. Sync first to include weak
 commits. Revocation frees view slots and unneeded history. An operation that
 already captured a result can finish. Later reads and commit checks return
 `Expired`. A revoked writer's staged edits stay charged until its owner drops
-it.
+it. Revocation also gives up the data that [old
+readers](~alder/operations/maintenance#old-readers) keep after maintenance.
 
 ## Key and transaction limits
 
@@ -337,7 +338,9 @@ period. It runs a checkpoint, shortens the log, and releases unused blocks
 at the end of the data file. It returns the total reduction in file length
 in bytes. The database keeps its identity, open views, and journal
 positions. The call waits for earlier disk reads and holds up writers.
-It returns `Busy` during maintenance.
+It returns `Busy` during maintenance. Blocks that [old
+readers](~alder/operations/maintenance#old-readers) still need after
+maintenance stay in the file.
 
 Trimming preserves the remaining space in your reserve. Later writes may
 need to grow the files again. The next open may need to
@@ -355,7 +358,8 @@ keeps the same views, identity, and journal positions.
 The move uses only space already available in the data file. Alder keeps
 the original blocks until it has checked and installed the new tree.
 It can leave holes if it can't guarantee enough space for all replacement
-pointers. This is more likely with large values. Readers can continue,
+pointers. This is more likely with large values. While `held_pages` in the
+statistics isn't zero, the call only trims. Readers can continue,
 but writers can wait for up to three extra walks of the tree and the copy.
 An error checking the tree stops the database. Follow the
 [recovery guidance](~alder/transactions/outcomes) before reopening.

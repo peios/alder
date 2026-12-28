@@ -32,6 +32,7 @@ COMMIT = "alder/src/commit.rs"
 DEVICE = "alder/src/device.rs"
 ARENA = "alder/src/storage/arena.rs"
 FLIGHT = "alder/src/storage/flight.rs"
+LEASE = "alder/src/lease.rs"
 LEDGER = "alder/src/storage/ledger.rs"
 POLICY = "alder/src/storage/policy.rs"
 TREE = "alder/src/tree.rs"
@@ -681,6 +682,107 @@ CONTROLS = [
         ENGINE,
         ("        db.land(storage)?;\n        let result = storage.set_reserve(reserve);",
          "        let result = storage.set_reserve(reserve);"),
+    ),
+    # Views from before a maintenance publication keep reading the tree that it replaced.
+    control(
+        "former-written-over",
+        "the allocator hands out blocks that only older views still read",
+        ARENA,
+        ("word_at(&self.map, id) | self.held.as_ref().map_or(0, |held| word_at(&held.0, id))",
+         "word_at(&self.map, id)"),
+    ),
+    control(
+        "former-not-admitted",
+        "a commit is admitted into space that older views still read",
+        STORAGE,
+        ("Ok((self.peak + dirty + self.ledger.aside(), live))", "Ok((self.peak + dirty, live))"),
+    ),
+    control(
+        "former-shared-blocks-uncounted",
+        "blocks that both trees shared count as free once the current tree gives them up",
+        LEDGER,
+        ("        self.leaving += self.count_held(&retired);\n", ""),
+    ),
+    control(
+        "former-reserve-uncounted",
+        "a reserve is granted out of space that older views still read",
+        STORAGE,
+        ("self.used() + reserve.data_bytes / BLOCK", "self.live() + reserve.data_bytes / BLOCK"),
+    ),
+    control(
+        "former-trim-takes-reserve",
+        "a trim counts blocks that older views still read towards the reserve",
+        STORAGE,
+        ("Ok(self.used() + spare)", "Ok(self.live() + spare)"),
+    ),
+    control(
+        "former-publication-takes-reserve",
+        "a publication keeps the replaced tree in space promised to the reserve",
+        PRIVATE,
+        ("self.ensure(work.arena.live + work.removed + spare, 0)",
+         "self.ensure(work.arena.live + spare, 0)"),
+    ),
+    control(
+        "former-commit-takes-reserve",
+        "commits that only replace shared blocks use up the reserve",
+        STORAGE,
+        ("        if used > storage.used() {", "        if live > storage.live() {"),
+    ),
+    control(
+        "former-history-kept",
+        "overwritten values stay charged after the old views that read them have gone",
+        ENGINE,
+        ("            former.history.prune(&registry.protected_former());\n",
+         "            let _ = (&former.history, registry.protected_former());\n"),
+    ),
+    control(
+        "former-trimmed",
+        "a trim cuts off blocks that older views still read",
+        ARENA,
+        ("        span(&self.map).max(held)\n", "        span(&self.map).max(held.min(0))\n"),
+    ),
+    control(
+        "former-last-view-ignored",
+        "the tree goes while a view at its own sequence is open",
+        LEASE,
+        ("seqs.all(|seq| seq > former)", "seqs.all(|seq| seq >= former)"),
+    ),
+    control(
+        "former-no-reader-wait",
+        "the tree goes while a revoked view is still inside one of its pages",
+        ENGINE,
+        ("        self.pager.drain(prior);\n        storage.free_former(work);",
+         "        let _ = prior;\n        storage.free_former(work);"),
+    ),
+    control(
+        "former-freed-beside-job",
+        "the tree goes while a checkpoint in flight has the allocation map",
+        STORAGE,
+        ("            && self.flight.is_none()\n            && (self.private", "            && (self.private"),
+    ),
+    control(
+        "former-freed-beside-staging",
+        "the tree goes while the map of a private tree still avoids it",
+        STORAGE,
+        ("            && (self.private.strong_count() == 0 || work.is_some())\n", ""),
+    ),
+    control(
+        "former-kept-by-staging",
+        "maintenance under way goes on avoiding blocks that count as free",
+        STORAGE,
+        ("            work.let_go();\n", "            let _ = work;\n"),
+    ),
+    control(
+        "former-replaced",
+        "a second publication forgets the tree that older views still read",
+        PRIVATE,
+        ("        if self.holds_former() {\n            return Err(Error::Busy);\n        }\n", ""),
+    ),
+    control(
+        "former-read-as-current",
+        "a view at the last sequence of the former tree reads the current one",
+        ENGINE,
+        ("Some(former) if seq <= former.seq", "Some(former) if seq < former.seq"),
     ),
 ]
 

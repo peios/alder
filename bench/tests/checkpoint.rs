@@ -15,7 +15,7 @@ struct Model {
     reused: AtomicBool,
 }
 
-fn race(wait: bool, broken: bool) {
+fn race(broken: bool) {
     let stale = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let found = stale.clone();
     loom::model(move || {
@@ -32,10 +32,9 @@ fn race(wait: bool, broken: bool) {
             };
             guard.is_some() && other.reused.load(Relaxed)
         });
-        if m.epoch.drain(m.stripes.iter(), wait) {
-            m.reused.store(true, Relaxed);
-            assert!(m.epoch.pin(&m.stripes[0], root).is_none());
-        }
+        m.epoch.drain(m.stripes.iter());
+        m.reused.store(true, Relaxed);
+        assert!(m.epoch.pin(&m.stripes[0], root).is_none());
         if reader.join().unwrap() {
             found.store(true, Relaxed);
         }
@@ -46,17 +45,12 @@ fn race(wait: bool, broken: bool) {
 
 #[test]
 fn checkpoint_waits_out_each_pin() {
-    race(true, false);
-}
-
-#[test]
-fn maintenance_retries_instead_of_reusing_a_pinned_page() {
-    race(false, false);
+    race(false);
 }
 
 #[test]
 fn stale_check_is_detected() {
-    race(true, true);
+    race(true);
 }
 
 /// A reader whose root is already stale must not queue on the stripe. A
@@ -69,7 +63,7 @@ fn a_stale_root_is_refused_without_touching_its_stripe() {
         let m = Arc::new(Model::default());
         let root = m.epoch.current();
         // Invalidate the root as a drain does, before it reaches a stripe.
-        assert!(m.epoch.drain(std::iter::empty(), true));
+        m.epoch.drain(std::iter::empty());
         let held = m.stripes[1].write().unwrap();
         let other = m.clone();
         let reader = thread::spawn(move || other.epoch.pin(&other.stripes[1], root).is_none());

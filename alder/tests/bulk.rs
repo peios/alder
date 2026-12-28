@@ -1,6 +1,6 @@
 //! The two UD qualification sizes are explicit release tests. Temporary
 //! databases live on the workspace filesystem and are removed on success.
-use alder::{Database, Durability, Error, MaintenanceOptions, Options, Scan, Stamp};
+use alder::{Database, Durability, MaintenanceOptions, Options, Scan, Stamp};
 use std::path::Path;
 use std::time::Instant;
 
@@ -91,11 +91,13 @@ fn replace(db: &Database, n: usize, initial: bool, shuffled: bool) {
     }
     let message = if initial { "created" } else { "replaced" };
     let ordinal = tx.append(&journal, message).unwrap();
-    assert!(matches!(tx.try_publish(), Err(Error::Busy)));
+    tx.stage().unwrap();
     let count = tx.staged_edits();
     assert_eq!(count, n as u64 * if initial { 2 } else { 4 } + 1);
+    let stamp = tx.publish().unwrap();
+    let kept = held.contains_key(&members, pair(0).0).unwrap();
+    assert_eq!(kept, !initial);
     drop(held);
-    let stamp = tx.try_publish().unwrap();
     assert_eq!(stamp.sequence(), position.sequence() + 1);
     assert_eq!(stamp.durability(), Durability::Durable);
     let r = db.read_durable().unwrap();

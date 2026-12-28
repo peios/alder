@@ -438,7 +438,7 @@ impl Published {
     fn history_room(&self) -> usize {
         self.budget
             .history_bytes
-            .saturating_sub(self.history.bytes())
+            .saturating_sub(self.history_bytes())
     }
 
     fn fits_latest(&self, old: &Originals) -> bool {
@@ -464,7 +464,7 @@ impl Published {
         let room = self.history_room();
         let history_pressure = |extra| {
             Error::Pressure(Pressure::History {
-                required: self.history.bytes().saturating_add(extra),
+                required: self.history_bytes().saturating_add(extra),
                 limit: self.budget.history_bytes,
             })
         };
@@ -936,7 +936,7 @@ impl Inner {
             view.advance();
         }
         let newest = self.newest_other(jobs);
-        if newest.is_some() {
+        if newest.is_some() || view.former.is_some() {
             // A rejection or group split still needs conflict evidence
             // for every active transaction, including this group.
             view.prune(&self.registry.lock().unwrap(), true);

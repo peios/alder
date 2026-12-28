@@ -8,7 +8,7 @@ use crate::history::History;
 use crate::lease::{Gate, Lease, Registration, Registry};
 use crate::pager::Pager;
 use crate::pending::Pending;
-use crate::storage::{Act, Finished, Moment, Spent, Storage};
+use crate::storage::{Act, Finished, Moment, Private, Spent, Storage};
 use crate::store::Catalog;
 use crate::tree::Tree;
 use crate::write::{Ordinary, Transaction};
@@ -145,6 +145,7 @@ pub(crate) struct Published {
     pub(crate) budget: crate::MemoryBudget,
     pub(crate) tree: Tree,
     pub(crate) history: History,
+    pub(crate) former: Option<Former>,
     pub(crate) seq: u64,
     pub(crate) durable: u64,
     pub(crate) catalog_epoch: u64,
@@ -152,7 +153,30 @@ pub(crate) struct Published {
     pub(crate) stable_catalog: Arc<Catalog>,
 }
 
+/// What views from before the last maintenance publication read. The tree
+/// stays as it was then. The history of the changes before it only shrinks.
+pub(crate) struct Former {
+    pub(crate) seq: u64,
+    pub(crate) tree: Tree,
+    pub(crate) history: History,
+}
+
 impl Published {
+    /// The tree and the overwritten values to read at `seq`. The sequence is
+    /// the position of a registered view, or the current one.
+    pub(crate) fn source(&self, seq: u64) -> (&Tree, Option<&History>) {
+        let (end, tree, history) = match &self.former {
+            Some(former) if seq <= former.seq => (former.seq, &former.tree, &former.history),
+            _ => (self.seq, &self.tree, &self.history),
+        };
+        (tree, (seq != end).then_some(history))
+    }
+
+    pub(crate) fn history_bytes(&self) -> usize {
+        let former = self.former.as_ref().map_or(0, |f| f.history.bytes());
+        self.history.bytes() + former
+    }
+
     /// A stalled I/O can retain an earlier immutable root until its call
     /// finishes. End a bank after one dirty budget of fresh allocations,
     /// even during repeated overwrites with no need to checkpoint. Thus
@@ -180,6 +204,9 @@ impl Published {
             protected.insert(self.durable);
         }
         self.history.prune(&protected);
+        if let Some(former) = &mut self.former {
+            former.history.prune(&registry.protected_former());
+        }
     }
 }
 
@@ -284,6 +311,7 @@ impl Inner {
                 self.settled(storage, done);
             }
         }
+        self.free_former(storage, None);
         match storage.wants(Moment::Turn) {
             Some(act) => self.act(storage, act),
             None => Ok(()),
@@ -322,6 +350,35 @@ impl Inner {
             self.settled(storage, done);
         }
         Ok(())
+    }
+
+    /// Free the tree before the last maintenance publication if no view
+    /// reads it any more. Maintenance under way passes its private tree.
+    pub(crate) fn free_former(&self, storage: &mut Storage, work: Option<&mut Private>) {
+        if !storage.can_free_former(work.as_deref()) {
+            return;
+        }
+        let mut view = self.visible.write().unwrap();
+        let mut registry = self.registry.lock().unwrap();
+        registry.expire();
+        if !registry.leave_former() {
+            return;
+        }
+        drop(registry);
+        let former = view.former.take();
+        let prior = view.rotate();
+        drop(view);
+        if let Some(former) = former {
+            self.replaced
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((former.tree, Some(former.history), None));
+        }
+        // A read can outlive its view. Whatever began before the switch of
+        // banks may still be inside one of those pages.
+        self.pager.drain(prior);
+        storage.free_former(work);
+        self.visible.write().unwrap().refresh(storage);
     }
 
     /// The live tree has taken addresses in place of the frozen nodes.
@@ -498,6 +555,7 @@ impl Database {
             budget: options.memory_budget(),
             tree,
             history: History::default(),
+            former: None,
             seq,
             durable: seq,
             catalog_epoch: seq,
@@ -684,6 +742,7 @@ impl Database {
         }
         let storage = writer.as_mut().ok_or(Error::MemoryOnly)?;
         db.checkpoint_settled(storage)?;
+        db.free_former(storage, None);
         if compact && let Some(tree) = storage.compact()? {
             db.publish_checkpoint(storage, tree);
         }

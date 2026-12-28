@@ -103,15 +103,14 @@ fn detect_rebuild_and_publish_without_exposing_partial_results() -> Result<()> {
     assert!(db.write().is_ok());
     let mut staged = people.rebuild_indexes(&db, MaintenanceOptions::default(), 11)?;
     assert_eq!(people.verify(&staged)?, expected);
-    assert!(matches!(staged.try_publish(), Err(alder::Error::Busy)));
-    staged.resume_reads()?;
+    staged.publish()?;
+    assert_eq!(people.verify(&db.read()?)?, expected);
     assert!(matches!(
-        people.verify(&db.read()?),
+        people.verify(&broken),
         Err(Error::Inconsistent("city"))
     ));
     drop(healthy);
     drop(broken);
-    staged.try_publish()?;
     drop(staged);
     drop(db);
     let db = Database::open(path)?;

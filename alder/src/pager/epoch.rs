@@ -30,21 +30,12 @@ impl Epoch {
         (self.current() == epoch).then_some(guard)
     }
 
-    pub(super) fn drain<'a>(
-        &self,
-        stripes: impl Iterator<Item = &'a RwLock<()>>,
-        wait: bool,
-    ) -> bool {
+    pub(super) fn drain<'a>(&self, stripes: impl Iterator<Item = &'a RwLock<()>>) {
         let _ = self
             .0
             .fetch_update(Relaxed, Relaxed, |id| id.checked_add(1));
         for stripe in stripes {
-            if wait {
-                drop(stripe.write().unwrap());
-            } else if stripe.try_write().is_err() {
-                return false;
-            }
+            drop(stripe.write().unwrap());
         }
-        true
     }
 }

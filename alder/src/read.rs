@@ -251,15 +251,15 @@ impl ReadTransaction {
         }
         let current = db.visible.read().unwrap();
         self.check()?;
-        let history = (current.seq != self.seq).then_some(&current.history);
+        let (tree, history) = current.source(self.seq);
         let prepared = prepare(history);
         if !db.persistent {
-            return read(&current.tree, &db.pager, prepared).inspect_err(on_error);
+            return read(tree, &db.pager, prepared).inspect_err(on_error);
         }
         // Declared before the pin, so freed after it. This can be the last
         // reference to a tree that a checkpoint replaced. Freeing it takes
         // milliseconds, and the publisher waits for every pin.
-        let tree = current.tree.clone();
+        let tree = tree.clone();
         let _pin = db.pager.pin(current.bank);
         drop(current);
         read(&tree, &db.pager, prepared).inspect_err(on_error)

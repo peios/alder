@@ -15,7 +15,6 @@ pub(crate) enum Gate {
     #[default]
     Open,
     Building,
-    Draining,
 }
 
 struct Entry {
@@ -35,6 +34,9 @@ pub(crate) struct Registry {
     waiting: Weak<turn::Ticket>,
     exclusive: Option<u64>,
     gate: Gate,
+    /// Views at this sequence or an earlier one read the tree from before a
+    /// maintenance publication. Nothing in the current history is for them.
+    former: Option<u64>,
 }
 
 impl Registry {
@@ -44,9 +46,7 @@ impl Registry {
 
     pub(crate) fn acquire(&mut self, db: &Arc<Inner>, seq: u64, writer: bool) -> Result<Lease> {
         self.expire();
-        if self.gate == Gate::Draining
-            || (writer && (self.gate != Gate::Open || self.exclusive_writer()))
-        {
+        if writer && (self.gate != Gate::Open || self.exclusive_writer()) {
             return Err(Error::Busy);
         }
         self.register(db, seq, writer, None)
@@ -126,11 +126,16 @@ impl Registry {
             expires_in: until.map(|at| at.saturating_duration_since(now)),
         })
     }
+    fn current(&self, seq: u64) -> bool {
+        self.former.is_none_or(|former| seq > former)
+    }
+    /// The newest view that reads the current history.
     pub(crate) fn newest(&self) -> Option<u64> {
         self.positions
             .last_key_value()
             .map(|(&s, _)| s)
             .max(self.fast.positions().max())
+            .filter(|&s| self.current(s))
     }
     pub(crate) fn newest_excluding<'a>(
         &self,
@@ -149,21 +154,47 @@ impl Registry {
         });
         // Only read-only snapshots qualify for a fast slot.
         slow.max(self.fast.positions().max())
+            .filter(|&s| self.current(s))
     }
+    /// The oldest view that reads the current history.
     pub(crate) fn oldest(&self) -> Option<u64> {
-        self.positions
-            .keys()
-            .copied()
-            .take(1)
-            .chain(self.fast.positions())
-            .min()
+        let tracked = self.positions.keys().copied().find(|&s| self.current(s));
+        let fast = self.fast.positions().filter(|&s| self.current(s)).min();
+        tracked.into_iter().chain(fast).min()
     }
     pub(crate) fn protected(&self) -> BTreeSet<u64> {
         self.positions
             .keys()
             .copied()
             .chain(self.fast.positions())
+            .filter(|&s| self.current(s))
             .collect()
+    }
+
+    /// The same for the views that read the former tree and its history.
+    pub(crate) fn protected_former(&self) -> BTreeSet<u64> {
+        let all = self.positions.keys().copied().chain(self.fast.positions());
+        all.filter(|&s| !self.current(s)).collect()
+    }
+
+    /// Maintenance has replaced the tree that views up to `seq` read.
+    /// Caller holds exclusive publication access.
+    pub(crate) fn enter_former(&mut self, seq: u64) {
+        debug_assert!(self.former.is_none());
+        self.former = Some(seq);
+    }
+
+    /// Forget that if no such view is left. Caller holds exclusive
+    /// publication access, so none can appear.
+    pub(crate) fn leave_former(&mut self) -> bool {
+        let gone = self.former.is_none_or(|former| {
+            let mut seqs = self.positions.keys().copied().chain(self.fast.positions());
+            seqs.all(|seq| seq > former)
+        });
+        if gone {
+            self.former = None;
+        }
+        gone
     }
     pub(crate) fn gate(&self) -> Gate {
         self.gate
@@ -222,26 +253,8 @@ impl Registry {
         Ok(())
     }
 
-    pub(crate) fn drain(&mut self) -> Result<()> {
-        debug_assert_ne!(self.gate, Gate::Open);
-        self.gate = Gate::Draining;
-        self.fast.close();
-        self.expire();
-        if self.len() != 0 {
-            Err(Error::Busy)
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(crate) fn resume(&mut self) {
-        debug_assert_ne!(self.gate, Gate::Open);
-        self.gate = Gate::Building;
-        self.fast.reopen();
-    }
     pub(crate) fn finish(&mut self) {
         self.gate = Gate::Open;
-        self.fast.reopen();
     }
 }
 
@@ -333,7 +346,8 @@ impl crate::Database {
     ///
     /// The boundary cannot exceed the durable sequence on disk, or the
     /// current sequence in memory. Call [Self::sync] first to include weak
-    /// publications. During maintenance the call returns [Error::Busy].
+    /// publications. During maintenance this can free the publication from
+    /// a reader that keeps the tree from before an earlier one.
     ///
     /// Waits for the current publisher. An operation that has already
     /// captured its data can finish, but subsequent reads, cursor steps
@@ -342,13 +356,10 @@ impl crate::Database {
     /// their owners drop the transactions.
     pub fn revoke_before(&self, sequence: u64) -> Result<usize> {
         let db = &self.inner;
-        let _publisher = db.lock_writer()?;
+        let mut publisher = db.lock_writer()?;
         db.check()?;
         let mut view = db.visible.write().map_err(|_| Error::Stopped)?;
         let mut reg = db.registry.lock().map_err(|_| Error::Stopped)?;
-        if reg.gate != Gate::Open {
-            return Err(Error::Busy);
-        }
         let limit = if db.persistent {
             view.durable
         } else {
@@ -368,6 +379,11 @@ impl crate::Database {
             reg.remove(id);
         }
         view.prune(&reg, db.persistent);
+        drop(reg);
+        drop(view);
+        if let Some(storage) = publisher.as_mut() {
+            db.free_former(storage, None);
+        }
         Ok(count)
     }
 }

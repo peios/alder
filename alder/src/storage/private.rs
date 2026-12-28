@@ -1,5 +1,6 @@
 //! Exclusive maintenance. All reads use one private root. Only the final
-//! switch becomes public. No frame, reader or checkpoint can refer to a
+//! switch becomes public. The tree before it stays readable after it, until
+//! [Storage::free_former]. No frame, reader or checkpoint can refer to a
 //! private page before that switch, so its storage may be reused as soon
 //! as the next private batch no longer needs it.
 use super::arena::index::Index;
@@ -34,6 +35,9 @@ impl Private {
     }
     pub(crate) fn extra_pages(&self) -> u64 {
         self.arena.live + self.removed - self.origin.live
+    }
+    pub(super) fn let_go(&mut self) {
+        self.arena.let_go();
     }
 }
 
@@ -160,11 +164,12 @@ impl Storage {
                 limit: work.extra_slots * super::BLOCK,
             }));
         }
-        let needed = work.origin.live + additional;
+        let aside = self.ledger.aside();
+        let needed = work.origin.live + additional + aside;
         let d = self.device.as_ref();
         let mut limits = self.limits;
         limits.data = limits.data.min(
-            (work.origin.live + work.extra_slots)
+            (work.origin.live + work.extra_slots + aside)
                 .saturating_mul(super::BLOCK)
                 .saturating_add(super::DATA_START),
         );
@@ -186,15 +191,34 @@ impl Storage {
 
     /// last normally advances by one. A new, independent restored database
     /// can instead import a complete logical snapshot at its source sequence.
-    pub(crate) fn finish_private(&mut self, work: &mut Private, last: u64) -> Result<Tree> {
+    ///
+    /// Every block of the replaced tree stays as it is until
+    /// [Self::free_former], so its readers need not finish first. There can
+    /// be only one such tree, and [Error::Busy] refuses a second. `shared`
+    /// tells whether anybody reads it. If not, its blocks are free at once
+    /// and don't count against the room that a full device must have. A view
+    /// that opens after that question can still find such a device short.
+    pub(crate) fn finish_private(
+        &mut self,
+        work: &mut Private,
+        last: u64,
+        shared: bool,
+    ) -> Result<Tree> {
         self.check_origin(work)?;
+        if self.holds_former() {
+            return Err(Error::Busy);
+        }
         if last <= self.seq() || last == u64::MAX {
             return Err(Error::Limit("maintenance sequence"));
         }
-        if work.arena.live > self.anchor.live {
-            let spare = (self.reserve.data_bytes / super::BLOCK).max(work.tree().height());
-            let needed = work.arena.live + spare;
-            self.ensure(needed, 0)?;
+        let spare = (self.reserve.data_bytes / super::BLOCK).max(work.tree().height());
+        match self.ensure(work.arena.live + work.removed + spare, 0) {
+            Err(Error::Pressure(_)) if !shared => {
+                if work.arena.live > self.anchor.live {
+                    self.ensure(work.arena.live + spare, 0)?;
+                }
+            }
+            other => other?,
         }
         let mut anchor = Anchor {
             live: work.arena.live,
@@ -223,7 +247,9 @@ impl Storage {
             }));
         }
         work.arena.unprotect();
-        self.arena = std::mem::take(&mut work.arena);
+        let former = std::mem::replace(&mut self.arena, std::mem::take(&mut work.arena));
+        let (held, aside) = former.hold_in(&mut self.arena);
+        self.ledger.hold(held, aside);
         // The new anchor invalidates this lease even if its handle lives on.
         self.private = std::sync::Weak::new();
         self.anchor = anchor;

@@ -418,9 +418,13 @@ impl Storage {
     pub(crate) fn retirement_bytes(&self) -> usize {
         self.ledger.dues().listed
     }
-    /// Blocks in use.
+    /// Blocks of the current tree.
     pub(crate) fn live(&self) -> u64 {
         self.anchor.live - self.ledger.dues().gone + self.current.dirty_count()
+    }
+    /// Those and the blocks that only older views still read.
+    fn used(&self) -> u64 {
+        self.live() + self.held_pages()
     }
 
     pub(crate) fn reserve(&self) -> SpaceReserve {
@@ -429,7 +433,7 @@ impl Storage {
 
     pub(crate) fn available(&self) -> SpaceReserve {
         SpaceReserve {
-            data_bytes: (self.log.slots() - self.live()) * BLOCK,
+            data_bytes: self.log.slots().saturating_sub(self.used()) * BLOCK,
             log_bytes: self.log.proof.log_len - self.layout().start(),
         }
     }
@@ -443,7 +447,8 @@ impl Storage {
         {
             return Err(Error::Busy);
         }
-        Ok(self.anchor.live + self.current.height().max(self.reserve.data_bytes / BLOCK))
+        let spare = self.current.height().max(self.reserve.data_bytes / BLOCK);
+        Ok(self.used() + spare)
     }
 
     /// Only on a clean checkpoint. The caller must publish a changed
@@ -451,7 +456,9 @@ impl Storage {
     pub(crate) fn compact(&mut self) -> Result<Option<Tree>> {
         let minimum = self.check_shrink()?;
         let span = self.arena.trim_span();
-        if span <= minimum {
+        // Blocks that older views read can't move, and they take up the
+        // holes that the others would move to.
+        if span <= minimum || self.holds_former() {
             return Ok(None);
         }
         let moved = self.relocate(span);
@@ -504,7 +511,7 @@ impl Storage {
         }
         // The durable space proof is shared with normal admission. No
         // emergency-only blocks need identity, ownership or recovery rules.
-        let slots = self.live() + reserve.data_bytes / BLOCK;
+        let slots = self.used() + reserve.data_bytes / BLOCK;
         let used = self.log.tip.offset - self.layout().start();
         let bytes = reserve.log_bytes.saturating_sub(used);
         self.ensure(slots, bytes)?;
@@ -534,6 +541,48 @@ impl Storage {
         self.halt
             .guard_growth(grown)
             .inspect_err(|e| job.failed = !matches!(e, Error::Pressure(_)))
+    }
+
+    /// Whether the blocks of the tree before the last maintenance
+    /// publication are still kept for the views that read it.
+    pub(crate) fn holds_former(&self) -> bool {
+        self.ledger.holds()
+    }
+
+    /// Whether [Self::free_former] may be called now. A job in flight has
+    /// the allocation map, and maintenance has a second one, which has to
+    /// let the blocks go at the same time.
+    pub(crate) fn can_free_former(&self, work: Option<&Private>) -> bool {
+        self.holds_former()
+            && self.flight.is_none()
+            && (self.private.strong_count() == 0 || work.is_some())
+    }
+
+    /// The caller has made sure that no view reads the former tree, and has
+    /// waited out every read that began before that. `work` is the private
+    /// tree of maintenance under way, which avoids the same blocks.
+    pub(crate) fn free_former(&mut self, work: Option<&mut Private>) {
+        debug_assert!(self.can_free_former(work.as_deref()));
+        if let Some(work) = work {
+            work.let_go();
+        }
+        self.arena.let_go();
+        self.ledger.let_go();
+    }
+
+    /// Compare the running count of held blocks with the maps.
+    #[cfg(test)]
+    pub(crate) fn check_held(&self, what: &str) {
+        if self.flight.is_none() {
+            let aside = self.arena.held_elsewhere();
+            assert_eq!(aside.unwrap_or(0), self.ledger.aside(), "{what}");
+            assert_eq!(aside.is_some(), self.ledger.holds(), "{what}");
+        }
+    }
+
+    /// Blocks in no current tree that older views still read.
+    pub(crate) fn held_pages(&self) -> u64 {
+        self.ledger.dues().aside
     }
 
     /// Nodes that edits have replaced and the frozen tree of a checkpoint in
@@ -584,7 +633,9 @@ impl Storage {
         {
             return Err(Error::Corrupt("frozen block neither kept nor replaced"));
         }
-        Ok((self.peak + dirty, live))
+        // Whatever older views still read takes up room beside all that.
+        // Recovery holds nothing for them and so needs less.
+        Ok((self.peak + dirty + self.ledger.aside(), live))
     }
 
     #[cfg(test)]
@@ -1057,7 +1108,10 @@ impl Prepared<'_> {
             plan,
         } = self;
         let (mut slots, live) = storage.requirements(&plan)?;
-        if live > storage.live() {
+        // A block that older views read stays in use after the tree has
+        // replaced it, so a commit can take up space without a larger tree.
+        let used = live + storage.ledger.dues_after(&plan).aside;
+        if used > storage.used() {
             // Keep space for a later copy of one route even if the host
             // cannot grow the file again. This is independent of replay.
             let extra = if spend {
@@ -1065,7 +1119,7 @@ impl Prepared<'_> {
             } else {
                 storage.reserve.data_bytes / BLOCK
             };
-            slots = slots.max(live + plan.tree.height().max(extra));
+            slots = slots.max(used + plan.tree.height().max(extra));
         }
         storage.ledger.reserve(&plan)?;
         storage.ensure(slots, bytes)?;

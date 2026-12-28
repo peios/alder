@@ -1396,7 +1396,7 @@ fn maintenance_batches_read_their_own_staged_records() {
         let view = db.read().unwrap();
         assert_eq!(whole(&view, &coll), base, "batch {batch}");
     }
-    let receipt = m.try_publish().unwrap();
+    let receipt = m.publish().unwrap();
     assert!(receipt.sequence() > 0);
     // Even after publication the transaction value keeps the instance open.
     drop(m);

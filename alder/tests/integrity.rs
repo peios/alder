@@ -138,7 +138,7 @@ fn corruption_shared_with_a_private_tree_stops_both_views() {
             assert!(matches!(work.get(&store, key), Err(Error::Corrupt(_))));
         }
         assert!(matches!(reader.get(&store, b"other"), Err(Error::Stopped)));
-        assert!(matches!(work.try_publish(), Err(Error::Stopped)));
+        assert!(matches!(work.publish(), Err(Error::Stopped)));
         drop(work);
         assert!(matches!(db.write(), Err(Error::Stopped)));
     }

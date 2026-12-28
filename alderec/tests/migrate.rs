@@ -110,7 +110,7 @@ fn one_record_with_indexes_can_fill_the_entire_edit_budget() -> Result<()> {
     let db = options.create(path)?;
     let users = populate(&db, 1);
     let mut work = users.migrate(&db, MaintenanceOptions::default(), 64, upgrade)?;
-    work.try_publish()?;
+    work.publish()?;
     let view = db.read()?;
     assert_eq!(
         Collection::<New>::open(&view, "users")?
@@ -168,16 +168,16 @@ fn migration_far_beyond_one_transaction_publishes_with_a_journal() -> Result<()>
         Error::WrongFormat
     );
     fails!(during.store("audit"), Core::NotFound);
-    fails!(work.try_publish(), Core::Busy);
-    work.resume_reads()?;
+    let receipt = work.publish()?;
+    drop(work);
+    // They keep it after the publication too.
     let name = format!("user{:05}", 42);
     assert_eq!(
         users.get(&before, 42u32.to_be_bytes())?,
         Some(Old { id: 42, name })
     );
+    assert_eq!(users.verify(&during)?.records, 3000);
     drop((before, during));
-    let receipt = work.try_publish()?;
-    drop(work);
 
     let after = db.read()?;
     assert_eq!(after.sequence(), receipt.sequence());
@@ -324,7 +324,7 @@ fn stale_or_empty_sources() -> Result<()> {
         Error::Storage(Core::StaleHandle)
     );
     let mut work = current.migrate(&db, limits, 10, upgrade)?;
-    work.try_publish()?;
+    work.publish()?;
     let tx = db.read()?;
     assert_eq!(
         Collection::<New>::open(&tx, "users")?.verify(&tx)?.records,

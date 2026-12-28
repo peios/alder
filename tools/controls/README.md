@@ -14,6 +14,10 @@ remove one barrier from its job, reorder one of its steps, or drop one of
 the rules that tie it to the commits beside it. Six act in the engine, on
 what a cut, a finish, a failed step, verification and a close must do.
 
+The controls named `former-` cover the tree that a maintenance publication
+replaces while older views still read it. They write over its blocks, leave
+them out of a count, or let them go too early.
+
 ## Run the controls
 
 Run this from any directory in the repository. It needs the same toolchain as

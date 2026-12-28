@@ -193,10 +193,9 @@ fn a_late_space_refusal_preserves_the_private_tree() {
     tx.stage().unwrap();
     for _ in 0..2 {
         assert!(
-            matches!(tx.try_publish(), Err(Error::Pressure(alder::Pressure::DataFile { required, limit })) if required > limit)
+            matches!(tx.publish(), Err(Error::Pressure(alder::Pressure::DataFile { required, limit })) if required > limit)
         );
         assert!(tx.contains_key(&store, 0u32.to_be_bytes()).unwrap());
-        tx.resume_reads().unwrap();
         assert!(
             !db.read()
                 .unwrap()

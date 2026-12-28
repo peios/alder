@@ -185,6 +185,11 @@ fn run_seed(seed: u64, steps: usize) {
         })
         .collect();
 
+    // Views that stay open for a while on this thread, across whatever
+    // else happens, and the last sequence before the last publication.
+    let mut kept: Vec<(crate::ReadTransaction, Model)> = Vec::new();
+    let mut boundary = 0;
+    let (mut published, mut refused) = (0, 0);
     let mut budget = dirty;
     let (mut flights, mut flying, mut recoveries) = (0, false, 0);
     let mut burst = 0u32;
@@ -318,10 +323,42 @@ fn run_seed(seed: u64, steps: usize) {
                     db.repack(MaintenanceOptions::default())
                 }
                 .unwrap_or_else(|e| panic!("{label}: {e}"));
-                tx.put(&tx.store("rows").unwrap(), [0xff; 9], [1; 300])
-                    .unwrap();
-                tx.stage().unwrap_or_else(|e| panic!("{label}: stage: {e}"));
-                drop(tx);
+                durable = seq;
+                if rng.below(3) == 0 {
+                    tx.put(&store, [0xff; 9], [1; 300]).unwrap();
+                    tx.stage().unwrap_or_else(|e| panic!("{label}: stage: {e}"));
+                    continue;
+                }
+                let mut next = model.clone();
+                for _ in 0..1 + rng.below(3) {
+                    let list = edits(&mut rng, dirty / 4 * 3);
+                    for (id, v) in &list {
+                        match v {
+                            Some((len, byte)) => tx
+                                .put(&store, key_bytes(*id), vec![*byte; *len as usize])
+                                .unwrap(),
+                            None => tx.remove(&store, key_bytes(*id)).unwrap(),
+                        };
+                    }
+                    apply(&mut next, &list);
+                    tx.stage().unwrap_or_else(|e| panic!("{label}: stage: {e}"));
+                }
+                snapshots
+                    .write()
+                    .unwrap()
+                    .insert(seq + 1, Arc::new(next.clone()));
+                // A reader thread lets go of an old view by itself. Those
+                // of this thread have to be dropped.
+                while let Err(e) = tx.publish() {
+                    assert!(matches!(e, Error::Busy), "{label}: publish: {e}");
+                    refused += 1;
+                    kept.retain(|(view, _)| view.sequence() > boundary);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                boundary = seq;
+                published += 1;
+                model = next;
+                seq += 1;
                 durable = seq;
             }
             95..97 => {
@@ -373,11 +410,23 @@ fn run_seed(seed: u64, steps: usize) {
         };
         flights += usize::from(now && !flying);
         flying = now;
+        if step % 7 == 0 && kept.len() < 3 {
+            kept.push((db.read().unwrap(), model.clone()));
+        } else if !kept.is_empty() && rng.below(12) == 0 {
+            let (view, model) = kept.swap_remove(rng.below(kept.len()));
+            let rows = view.scan(&store, Scan::all()).unwrap();
+            let what = format!("{label}: kept view {}", view.sequence());
+            expect(rows.into_iter().collect(), &model, &what);
+        }
         if step % 23 == 0 {
             recover(seq, durable, &mut rng, step);
             recoveries += 1;
         }
         assert!(!db.stats().stopped, "{label}: stopped");
+    }
+    for (view, model) in kept {
+        let rows = view.scan(&store, Scan::all()).unwrap();
+        expect(rows.into_iter().collect(), &model, "a kept view");
     }
     stop.store(true, Relaxed);
     readers.into_iter().for_each(|r| r.join().unwrap());
@@ -387,7 +436,8 @@ fn run_seed(seed: u64, steps: usize) {
     db.verify().unwrap();
     recover(seq, durable, &mut rng, steps);
     eprintln!(
-        "seed {seed}: {steps} steps, {flights} flights seen, {recoveries} recoveries, {} views checked",
+        "seed {seed}: {steps} steps, {flights} flights seen, {published} publications, {refused} refused, \
+         {recoveries} recoveries, {} views checked",
         checked.load(Relaxed)
     );
 }

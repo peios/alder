@@ -198,7 +198,7 @@ fn lineage(rng: &mut Rng, layout: LogLayout) {
                         continue; // abandon the private root
                     }
                     let at = t.dev.position();
-                    t.tree = t.disk.finish_private(&mut work, seq + 1).unwrap();
+                    t.tree = t.disk.finish_private(&mut work, seq + 1, false).unwrap();
                     rows = new;
                     versions.insert(seq + 1, (at, rows.clone()));
                 }

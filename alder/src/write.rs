@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 /// The write interface. Both modes also provide all [ReadTransaction] methods.
 /// An ordinary transaction publishes through [WriteTransaction::commit].
-/// Maintenance publishes all its batches through [crate::Maintenance::try_publish].
+/// Maintenance publishes all its batches through [crate::Maintenance::publish].
 #[must_use = "dropping a transaction aborts its pending edits"]
 pub struct Transaction<M> {
     pub(crate) read: ReadTransaction,

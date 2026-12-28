@@ -17,6 +17,8 @@ mod error;
 #[cfg(test)]
 mod fault;
 mod format;
+#[cfg(test)]
+mod former_tests;
 mod halt;
 mod history;
 mod lease;

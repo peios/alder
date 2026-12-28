@@ -405,11 +405,6 @@ impl History {
             self.pruned_for.extend(protected.range(..end).copied());
         }
     }
-
-    /// Forget all history.
-    pub(crate) fn clear(&mut self) {
-        *self = Self::default();
-    }
 }
 
 #[cfg(test)]
@@ -684,7 +679,7 @@ mod tests {
                 }
                 _ => {
                     if views.is_empty() {
-                        h.clear();
+                        h = History::default();
                         assert_eq!((h.bytes(), h.versions()), (0, 0));
                     }
                 }

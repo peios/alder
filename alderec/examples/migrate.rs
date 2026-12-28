@@ -67,9 +67,8 @@ fn main() -> Result<()> {
     tx.commit()?;
 
     let mut work = contacts.migrate(&db, MaintenanceOptions::default(), 256, |c| Ok(V2(c.0)))?;
-    // This example has no other readers. With active readers, Busy leaves
-    // the staged migration available for a later publication attempt.
-    let receipt = work.try_publish()?;
+    // Views that are already open keep reading the old contacts.
+    let receipt = work.publish()?;
     drop(work);
 
     let tx = db.read()?;
