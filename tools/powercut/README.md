@@ -153,9 +153,8 @@ need, and `nowrapbound` does not fail.
 |---|---|
 | `nologsync` | No flush of the log file does anything |
 | `nopagesync` | A checkpoint writes its first anchor without flushing the pages |
-| `noanchorsync` | A checkpoint ends without flushing its anchors |
+| `noanchorsync` | A checkpoint of either kind ends without flushing its anchors |
 | `noflightsync` | `nopagesync`, for a checkpoint that commits overlap |
-| `noflightanchor` | `noanchorsync`, for a checkpoint that commits overlap |
 | `nowrapbound` | Commits write over log frames that the older anchor still needs |
 
 ## Read the results

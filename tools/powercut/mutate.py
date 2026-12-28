@@ -53,7 +53,9 @@ def main() -> None:
         "                Ok::<_, Error>(root)",
         "                Ok::<_, Error>(root)",
     )
-    # The log is reused while neither anchor is known to be durable.
+    # The log, and the pages a checkpoint replaced, are reused while neither
+    # anchor is known to be durable. Every checkpoint switches its anchors
+    # in this code, also one that commits overlap.
     for step in ("FirstBarrier", "SecondBarrier"):
         replace(
             root,
@@ -73,17 +75,6 @@ def main() -> None:
         "                d.sync_contents(FileId::Data)?;\n",
         "            Step::PageBarrier => {\n",
     )
-    # Such a checkpoint ends, and lets the log and the replaced pages be
-    # reused, while neither of its anchors is known to be durable.
-    for step in ("FirstBarrier", "SecondBarrier"):
-        replace(
-            root,
-            "noflightanchor",
-            "storage/meta.rs",
-            f"            Self::{step} => {{\n"
-            "                d.sync_contents(FileId::Data)?;\n",
-            f"            Self::{step} => {{\n",
-        )
     # Commits write over log frames that the older anchor still needs.
     replace(
         root,

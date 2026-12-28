@@ -19,8 +19,7 @@ REV=${REV:-HEAD}
 WORK=${WORK:-$root/target/powercut/work}
 PKGS=${PKGS:-$root/target/powercut/packages}
 target=x86_64-unknown-linux-musl
-variants=(head nologsync nopagesync noanchorsync noflightsync noflightanchor
-    nowrapbound)
+variants=(head nologsync nopagesync noanchorsync noflightsync nowrapbound)
 # Every filesystem the rig can mount. ext4 is part of the guest kernel.
 known=(ext4 xfs overlay btrfs f2fs ntfs3 exfat zfs)
 FILESYSTEMS=${FILESYSTEMS:-ext4 xfs}
@@ -165,7 +164,7 @@ controls() {
     run_case nopagesync "$1" deferred-extended "$control_plan"
     run_case noanchorsync "$1" deferred-compact "$control_plan"
     run_case noflightsync "$1" flight-extended "$control_plan"
-    run_case noflightanchor "$1" flight-compact "$control_plan"
+    run_case noanchorsync "$1" flight-compact "$control_plan"
     run_case nowrapbound "$1" flight-compact "$control_plan"
 }
 
