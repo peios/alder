@@ -462,20 +462,21 @@ CONTROLS = [
     control(
         "flight-failed-step-retried",
         "a job goes on to its anchors after one of its barriers failed",
-        FLIGHT,
-        (".inspect_err(|_| self.failed = true)?;", "?;"),
+        STORAGE,
+        ("        self.halt.guard(stepped)", "        stepped"),
     ),
     control(
         "flight-growth-failure-ignored",
         "a failed barrier of a growing commit does not stop the checkpoint in flight",
         STORAGE,
-        ("            .inspect_err(|e| job.failed = !matches!(e, Error::Pressure(_)))\n", ""),
+        ("\n        self.halt.guard_growth(grown)\n", "\n        grown\n"),
     ),
     control(
         "flight-full-disk-fails-checkpoint",
         "a commit refused for lack of space fails the checkpoint in flight",
         STORAGE,
-        ("job.failed = !matches!(e, Error::Pressure(_))", "job.failed = true"),
+        ("\n        self.halt.guard_growth(grown)\n",
+         "\n        self.halt.guard(grown)\n"),
     ),
     control(
         "flight-replaced-bytes-forgotten",
@@ -523,7 +524,7 @@ CONTROLS = [
         "flight-stopped-job-goes-on",
         "a database that has stopped goes on writing the checkpoint in flight",
         FLIGHT,
-        ("        if self.failed || halt.stopped() {", "        if self.failed {"),
+        ("        if halt.stopped() {", "        if false && halt.stopped() {"),
     ),
     control(
         "flight-panicked-writer-writes-on",

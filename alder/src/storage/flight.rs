@@ -54,8 +54,6 @@ pub(super) struct Job {
     retired: Vec<u64>,
     slots: u64,
     pub(super) anchor: Anchor,
-    /// No step runs after an error. A failed barrier is never retried.
-    pub(super) failed: bool,
 }
 
 impl Job {
@@ -73,7 +71,6 @@ impl Job {
             retired,
             slots,
             anchor,
-            failed: false,
         }
     }
 
@@ -88,11 +85,14 @@ impl Job {
 
     /// Run one step. False once nothing is left to do. An instance that has
     /// stopped leaves its files as they are, so no step runs after that.
+    ///
+    /// The caller stops the instance after an error, before it lets go of
+    /// the job. That is what keeps a failed barrier from being retried.
     pub(super) fn advance(&mut self, d: &dyn Device, pager: &Pager, halt: &Halt) -> Result<bool> {
-        if self.failed || halt.stopped() {
+        if halt.stopped() {
             return Err(Error::Stopped);
         }
-        self.step = self.run(d, pager).inspect_err(|_| self.failed = true)?;
+        self.step = self.run(d, pager)?;
         Ok(!self.done())
     }
 
@@ -176,6 +176,8 @@ impl Runner {
             match job.advance(self.device.as_ref(), pager, &self.halt) {
                 Ok(true) => (),
                 Ok(false) => return,
+                // This still holds the job, so no other thread runs a
+                // step between the failure and the stop.
                 Err(e) => return self.halt.fail(e),
             }
         }

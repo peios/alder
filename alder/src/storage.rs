@@ -533,14 +533,11 @@ impl Storage {
             let grown = self.log.ensure(d, self.limits, slots, bytes);
             return self.halt.guard_growth(grown);
         };
-        let mut job = self.halt.guard(flight.job.hold())?;
-        if job.failed {
-            return self.halt.guard(Err(self.halt.why()));
-        }
+        // Held until a failure here has stopped the instance.
+        let _job = self.halt.guard(flight.job.hold())?;
+        self.halt.check()?;
         let grown = self.log.ensure(d, self.limits, slots, bytes);
-        self.halt
-            .guard_growth(grown)
-            .inspect_err(|e| job.failed = !matches!(e, Error::Pressure(_)))
+        self.halt.guard_growth(grown)
     }
 
     /// Whether the blocks of the tree before the last maintenance
@@ -890,14 +887,10 @@ impl Storage {
         let Some(flight) = &self.flight else {
             return Ok(false);
         };
-        flight
-            .job
-            .hold()
-            .and_then(|mut job| job.advance(self.device.as_ref(), pager, &self.halt))
-            .map_err(|e| {
-                self.halt.stop();
-                self.halt.explain(e)
-            })
+        // Held until a failure here has stopped the instance.
+        let mut job = self.halt.guard(flight.job.hold())?;
+        let stepped = job.advance(self.device.as_ref(), pager, &self.halt);
+        self.halt.guard(stepped).map_err(|e| self.halt.explain(e))
     }
 
     /// Finish the checkpoint in flight if its last step is done. None when
@@ -909,7 +902,7 @@ impl Storage {
             return Ok(None);
         };
         match self.halt.guard(flight.job.peek())? {
-            Some(job) if job.failed || job.done() => (),
+            Some(job) if job.done() => (),
             _ => return Ok(None),
         }
         let done = self.complete();
@@ -936,7 +929,7 @@ impl Storage {
             return Err(Error::Corrupt("no checkpoint in flight"));
         };
         let mut job = flight.job.hold()?;
-        if job.failed || !job.done() {
+        if !job.done() {
             return Err(self.halt.why());
         }
         if job.anchor.live != flight.base || job.arena.live != flight.base {
