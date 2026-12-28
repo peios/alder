@@ -9,11 +9,14 @@ The working tree itself is never changed. Run from any working directory.
 
 import argparse
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -708,6 +711,27 @@ def copy_tree(tree: Path) -> None:
             dest.unlink()
 
 
+def cargo_test_to_first_failure(tree: Path, profile: list[str]) -> tuple[int, str]:
+    """Run the tests and stop them once one has failed. One is enough to catch a control."""
+    command = ["cargo", "test", "--locked", *profile, "--target-dir", str(tree.parent / "build"),
+               "-p", "alder", "--lib"]
+    output = []
+    with subprocess.Popen(command, cwd=tree, text=True, start_new_session=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        timer = threading.Timer(1800, os.killpg, (process.pid, signal.SIGKILL))
+        timer.start()
+        for line in process.stdout:
+            output.append(line)
+            if failed_tests(line):
+                os.killpg(process.pid, signal.SIGKILL)
+                break
+        timed_out = not timer.is_alive()
+        timer.cancel()
+    if timed_out:
+        raise SystemExit(f"{' '.join(command)} did not finish within 1800 s")
+    return process.returncode, "".join(output)
+
+
 def cargo_test(tree: Path, profile: list[str], *extra: str) -> subprocess.CompletedProcess[str]:
     return run("cargo", "test", "--locked", *profile, "--target-dir", str(tree.parent / "build"),
                "-p", "alder", "--lib", *extra, cwd=tree)
@@ -733,6 +757,8 @@ def main() -> int:
     parser.add_argument("names", nargs="*", help="controls to run; all by default")
     parser.add_argument("--list", action="store_true", help="list the controls and exit")
     parser.add_argument("--release", action="store_true", help="test optimised builds")
+    parser.add_argument("--first", action="store_true",
+                        help="go on to the next control at the first test that fails")
     parser.add_argument("--shard", metavar="K/N",
                         help="run every Nth control from the Kth on, in a copy of its own")
     args = parser.parse_args()
@@ -769,15 +795,20 @@ def main() -> int:
             if built.returncode != 0:
                 print(built.stdout[-4000:])
                 raise SystemExit(f"{item.name}: the changed source does not build")
-            result = cargo_test(tree, profile)
+            if args.first:
+                code, output = cargo_test_to_first_failure(tree, profile)
+            else:
+                result = cargo_test(tree, profile)
+                code, output = result.returncode, result.stdout
         finally:
             shutil.copyfile(ROOT / item.path, tree / item.path)
-        failures = failed_tests(result.stdout)
-        if result.returncode != 0 and not failures:
-            print(result.stdout[-4000:])
+        failures = failed_tests(output)
+        if code != 0 and not failures:
+            print(output[-4000:])
             raise SystemExit(f"{item.name}: the tests stopped without reporting a failure")
         if failures:
-            print(f"caught    {item.name}: {len(failures)} tests, such as {failures[0]}")
+            count = "" if args.first else f"{len(failures)} tests, such as "
+            print(f"caught    {item.name}: {count}{failures[0]}")
         else:
             print(f"MISSED    {item.name}: {item.reason}")
             survivors.append(item.name)

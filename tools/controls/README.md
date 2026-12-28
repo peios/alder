@@ -38,6 +38,8 @@ tools/controls/run checkpoint-no-page-barrier rotation-no-reader-wait
 ```
 
 Pass `--release` to test optimised builds, which have no debug assertions.
+Pass `--first` to go on to the next control at the first test that fails. That
+is much quicker, but doesn't show how many tests notice each change.
 
 ## When a control is missed
 
