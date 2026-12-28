@@ -12,7 +12,7 @@
 //! the copy.
 use super::{BLOCK, DATA_START, GUARD, LOG_START};
 use crate::device::{Device, FileId};
-use crate::format::{BLOCK_SIZE, Block, Id, hash};
+use crate::format::{BLOCK_SIZE, Block, Id, fresh_id, hash};
 use crate::{Error, LogLayout, Result};
 
 const CHECK: usize = BLOCK_SIZE - 16;
@@ -59,6 +59,19 @@ pub(super) struct Tip {
     pub seq: u64,
     pub offset: u64,
     pub previous: Id,
+}
+
+impl Tip {
+    /// The start of a new chain at the start of the file. No frame of any
+    /// earlier chain can name its random seed.
+    pub(super) fn fresh(layout: LogLayout, seq: u64) -> Result<Self> {
+        Ok(Self {
+            layout,
+            seq,
+            offset: layout.start(),
+            previous: fresh_id()?,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +217,72 @@ pub(super) trait Record: Sized + Copy + Eq {
             slot,
             complete,
         })
+    }
+}
+
+/// What replacing both anchors does next. Every switch to a new tree runs
+/// these steps in this order, once a barrier covers the pages of that tree
+/// and the witness is not behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Switch {
+    FirstAnchor,
+    FirstBarrier,
+    SecondAnchor,
+    SecondBarrier,
+    Done,
+}
+
+impl Switch {
+    pub(super) fn step(self, d: &dyn Device, anchor: &Anchor) -> Result<Self> {
+        Ok(match self {
+            Self::FirstAnchor => {
+                d.write(FileId::Data, header(0), &anchor.bytes())?;
+                Self::FirstBarrier
+            }
+            // One torn write could leave neither anchor, so the second is
+            // not touched while the first may be torn. From here on the
+            // first alone names the new tree durably.
+            Self::FirstBarrier => {
+                d.sync_contents(FileId::Data)?;
+                Self::SecondAnchor
+            }
+            Self::SecondAnchor => {
+                d.write(FileId::Data, header(1), &anchor.bytes())?;
+                Self::SecondBarrier
+            }
+            // Keeps a spare name for the tree should the first be lost
+            // later, and must come before the first is written again.
+            Self::SecondBarrier => {
+                d.sync_contents(FileId::Data)?;
+                Self::Done
+            }
+            Self::Done => Self::Done,
+        })
+    }
+}
+
+impl Anchor {
+    /// The one after this, with a new tree still to be filled in.
+    pub(super) fn next(&self, tip: Tip) -> Result<Self> {
+        Ok(Self {
+            db: self.db,
+            generation: self
+                .generation
+                .checked_add(1)
+                .ok_or(Error::Limit("checkpoint generations exhausted"))?,
+            tip,
+            live: 0,
+            root: None,
+        })
+    }
+
+    /// Replace both anchors, up to but not including `end`.
+    pub(super) fn install(&self, d: &dyn Device, end: Switch) -> Result<()> {
+        let mut next = Switch::FirstAnchor;
+        while next != end {
+            next = next.step(d, self)?;
+        }
+        Ok(())
     }
 }
 

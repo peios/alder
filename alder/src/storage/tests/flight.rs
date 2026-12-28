@@ -418,7 +418,7 @@ fn a_failed_step_stops_the_store_and_loses_no_commit() -> Result<()> {
 }
 
 #[test]
-fn a_failure_found_away_from_the_writer_reaches_it_at_the_finish() -> Result<()> {
+fn a_failure_found_away_from_the_writer_reaches_its_next_call() -> Result<()> {
     let mut run = Run::new(LIMITS)?;
     let mut seed = 0x99;
     for _ in 0..8 {
@@ -437,10 +437,15 @@ fn a_failure_found_away_from_the_writer_reaches_it_at_the_finish() -> Result<()>
         written,
         "a step ran after the failure"
     );
-    // Commits need only the log, and the anchor behind them is untouched.
-    run.commit(&mixed(&mut seed), true)?;
-    assert!(matches!(run.t.disk.finish(), Err(Error::Io(_))));
     assert!(run.t.disk.stopped());
+    // A commit needs only the log, but nothing may follow a lost write. The
+    // first call to be refused learns the cause.
+    let refused = run
+        .t
+        .disk
+        .commit(&run.t.pager, &mixed(&mut seed), run.seq + 1, true, false);
+    assert!(matches!(refused, Err(Error::Io(_))));
+    assert!(matches!(run.t.disk.finish(), Err(Error::Stopped)));
     let db = run.reopened()?;
     assert_eq!(db.disk.seq(), run.seq);
     assert_eq!(scan(&db), run.rows);

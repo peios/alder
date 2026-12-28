@@ -98,52 +98,51 @@ CONTROLS = [
     control(
         "checkpoint-no-anchor-barriers",
         "neither anchor is confirmed before retired pages can be reused",
-        STORAGE,
-        ("        d.write(FileId::Data, meta::header(0), &header)?;\n"
-         "        d.sync_contents(FileId::Data)?;\n",
-         "        d.write(FileId::Data, meta::header(0), &header)?;\n"),
-        ("            d.sync_contents(FileId::Data)?;\n            2\n",
-         "            2\n"),
+        META,
+        ("            Self::FirstBarrier => {\n                d.sync_contents(FileId::Data)?;\n",
+         "            Self::FirstBarrier => {\n"),
+        ("            Self::SecondBarrier => {\n                d.sync_contents(FileId::Data)?;\n",
+         "            Self::SecondBarrier => {\n"),
     ),
     control(
         "checkpoint-no-first-anchor-barrier",
         "the second anchor is overwritten while the first may still be torn",
-        STORAGE,
-        ("        d.write(FileId::Data, meta::header(0), &header)?;\n"
-         "        d.sync_contents(FileId::Data)?;\n",
-         "        d.write(FileId::Data, meta::header(0), &header)?;\n"),
+        META,
+        ("            Self::FirstBarrier => {\n                d.sync_contents(FileId::Data)?;\n",
+         "            Self::FirstBarrier => {\n"),
     ),
     control(
         "checkpoint-no-second-anchor-barrier",
         "retired pages can be reused while only one anchor names the new tree",
-        STORAGE,
-        ("            d.sync_contents(FileId::Data)?;\n            2\n",
-         "            2\n"),
+        META,
+        ("            Self::SecondBarrier => {\n                d.sync_contents(FileId::Data)?;\n",
+         "            Self::SecondBarrier => {\n"),
     ),
     # A checkpoint that leaves its second anchor to a later barrier.
     control(
         "deferred-no-first-anchor-barrier",
         "a deferring checkpoint confirms neither anchor before retired pages can be reused",
-        STORAGE,
-        ("        d.write(FileId::Data, meta::header(0), &header)?;\n"
-         "        d.sync_contents(FileId::Data)?;\n",
-         "        d.write(FileId::Data, meta::header(0), &header)?;\n"
-         "        if !(self.defer && seed.is_some()) {\n"
-         "            d.sync_contents(FileId::Data)?;\n"
+        META,
+        ("            next = next.step(d, self)?;\n        }\n",
+         "            next = match next {\n"
+         "                Switch::FirstBarrier if end == Switch::SecondBarrier => Switch::SecondAnchor,\n"
+         "                next => next.step(d, self)?,\n"
+         "            };\n"
          "        }\n"),
     ),
     control(
         "deferred-one-barrier-for-both",
         "a deferring checkpoint writes both anchors before its one barrier, so a tear can take both",
-        STORAGE,
-        ("        d.write(FileId::Data, meta::header(0), &header)?;\n"
-         "        d.sync_contents(FileId::Data)?;\n",
-         "        d.write(FileId::Data, meta::header(0), &header)?;\n"
-         "        if !(self.defer && seed.is_some()) {\n"
+        META,
+        ("            next = next.step(d, self)?;\n        }\n",
+         "            next = match next {\n"
+         "                Switch::FirstBarrier if end == Switch::SecondBarrier => Switch::SecondAnchor,\n"
+         "                next => next.step(d, self)?,\n"
+         "            };\n"
+         "        }\n"
+         "        if end == Switch::SecondBarrier {\n"
          "            d.sync_contents(FileId::Data)?;\n"
          "        }\n"),
-        ("            self.exposed = true;\n            1\n",
-         "            d.sync_contents(FileId::Data)?;\n            1\n"),
     ),
     control(
         "open-trusts-cached-anchor",
@@ -244,7 +243,8 @@ CONTROLS = [
         "maintenance-no-page-barrier",
         "a maintenance anchor is written before the private tree is durable",
         PRIVATE,
-        ("        self.halt.guard(d.sync(FileId::Data).map_err(Error::Io))?;\n", ""),
+        ("        self.halt\n"
+         "            .guard(d.sync_contents(FileId::Data).map_err(Error::Io))?;\n", ""),
     ),
     control(
         "maintenance-no-witness",
@@ -259,12 +259,11 @@ CONTROLS = [
         "maintenance-witness-first",
         "the log witness names a maintenance publication before any anchor does",
         PRIVATE,
-        ("        if let Err(e) = anchor\n            .write(d, 0)\n"
-         "            .and_then(|()| anchor.write(d, 1))\n"
+        ("            .install(d, Switch::Done)\n"
          "            .and_then(|()| self.log.advance(d, anchor.tip))\n",
-         "        if let Err(e) = self\n            .log\n            .advance(d, anchor.tip)\n"
-         "            .and_then(|()| anchor.write(d, 0))\n"
-         "            .and_then(|()| anchor.write(d, 1))\n"),
+         "            .install(d, Switch::FirstAnchor)\n"
+         "            .and_then(|()| self.log.advance(d, anchor.tip))\n"
+         "            .and_then(|()| anchor.install(d, Switch::Done))\n"),
     ),
     # Readers of a replaced tree must finish before its pages can be reused.
     control(
@@ -435,22 +434,15 @@ CONTROLS = [
         "a cut leaves a deferred second anchor to the barriers of its job",
         STORAGE,
         ("        if self.exposed {\n            d.sync_contents(FileId::Data)?;\n"
-         "            self.exposed = false;\n        }\n        let generation",
-         "        let generation"),
+         "            self.exposed = false;\n        }\n        let frozen",
+         "        let frozen"),
     ),
     control(
         "flight-pages-without-barrier",
         "the job writes its first anchor before a barrier covers its pages",
         FLIGHT,
-        ("            Step::DataBarrier => {\n                d.sync_contents(FileId::Data)?;\n",
-         "            Step::DataBarrier => {\n"),
-    ),
-    control(
-        "flight-first-anchor-without-barrier",
-        "the job writes its second anchor while the first may be torn",
-        FLIGHT,
-        ("            Step::FirstBarrier => {\n                d.sync_contents(FileId::Data)?;\n",
-         "            Step::FirstBarrier => {\n"),
+        ("            Step::PageBarrier => {\n                d.sync_contents(FileId::Data)?;\n",
+         "            Step::PageBarrier => {\n"),
     ),
     control(
         "flight-retired-freed-before-pages",
@@ -641,8 +633,8 @@ CONTROLS = [
         STORAGE,
         ("        if self.log.can_wrap(self.anchor.tip) {",
          "        let tip = self.log.tip;\n        if self.log.can_wrap(self.anchor.tip) {"),
-        ("            tip: self.log.tip,\n            live: base,",
-         "            tip,\n            live: base,"),
+        ("            ..self.anchor.next(self.log.tip)?\n",
+         "            ..self.anchor.next(tip)?\n"),
     ),
     control(
         "wrap-bound-outlives-finish",

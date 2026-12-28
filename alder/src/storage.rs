@@ -27,7 +27,7 @@ mod tests;
 use self::arena::Arena;
 use self::flight::{Flight, Job, Shared};
 use self::log::Log;
-use self::meta::{Anchor, Record, Tip, Witness};
+use self::meta::{Anchor, Record, Switch, Tip, Witness};
 use self::pace::Pace;
 use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Changes, Id, fresh_id};
@@ -115,12 +115,7 @@ impl Storage {
         limits.validate()?;
         let layout = limits.layout.unwrap_or_default();
         let db = fresh_id()?;
-        let tip = Tip {
-            layout,
-            seq: 0,
-            offset: layout.start(),
-            previous: fresh_id()?,
-        };
+        let tip = Tip::fresh(layout, 0)?;
         let anchor = Anchor {
             db,
             generation: 1,
@@ -879,11 +874,6 @@ impl Storage {
             d.sync_contents(FileId::Data)?;
             self.exposed = false;
         }
-        let generation = self
-            .anchor
-            .generation
-            .checked_add(1)
-            .ok_or(Error::Limit("checkpoint generations exhausted"))?;
         let frozen = self.current.clone();
         let live = frozen.cut()?;
         let before = self.retired.len();
@@ -901,11 +891,8 @@ impl Storage {
             self.log.wrap(self.anchor.tip);
         }
         let anchor = Anchor {
-            db: self.anchor.db,
-            generation,
-            tip: self.log.tip,
             live: base,
-            root: None,
+            ..self.anchor.next(self.log.tip)?
         };
         pager.retire(&self.retired);
         let retired = std::mem::take(&mut self.retired);
@@ -1072,20 +1059,11 @@ impl Storage {
 
     fn seal(&mut self, tree: &Tree, reset: bool, seed: Option<&Pager>) -> Result<Tree> {
         let tip = if reset {
-            Tip {
-                seq: self.seq(),
-                layout: self.layout(),
-                offset: self.layout().start(),
-                previous: fresh_id()?,
-            }
+            Tip::fresh(self.layout(), self.seq())?
         } else {
             self.log.tip
         };
-        let generation = self
-            .anchor
-            .generation
-            .checked_add(1)
-            .ok_or(Error::Limit("checkpoint generations exhausted"))?;
+        let next = self.anchor.next(tip)?;
         let d = self.device.as_ref();
         let (began, dirty) = (d.clock(), tree.dirty_count());
         let mut batch = self.prewrite.take();
@@ -1136,42 +1114,30 @@ impl Storage {
             None => self.log.flush(d)?,
         }
         let live = self.arena.live;
-        let mut next = Anchor {
-            db: self.anchor.db,
-            generation,
-            tip,
-            live,
-            root,
-        };
+        let mut next = Anchor { live, root, ..next };
         let index = if reset {
             arena::index::Index::prepare(self.limits.checks, &self.log, &mut next, &self.arena)?
         } else {
             None
         };
-        // The first anchor needs its own barrier before the second is
-        // touched, or one torn write could leave neither. From then on
-        // the first alone names the new tree durably. The second needs a
-        // barrier before the first is written again. It gets its own here,
-        // which keeps a spare name for the tree should the first be lost
-        // later. A deferring checkpoint leaves it to the page barrier of
-        // the next seal, which always comes before that seal's anchors.
-        let header = next.bytes();
+        // The second anchor gets a barrier of its own here. A deferring
+        // checkpoint leaves it to the page barrier of the next seal, which
+        // always comes before that seal's anchors.
         let switching = d.clock();
         assert!(
             !self.exposed,
             "an anchor would be rewritten while the other is unconfirmed"
         );
-        d.write(FileId::Data, meta::header(0), &header)?;
-        d.sync_contents(FileId::Data)?;
-        d.write(FileId::Data, meta::header(1), &header)?;
-        let barriers = if self.defer && seed.is_some() {
-            self.exposed = true;
-            1
+        let defer = self.defer && seed.is_some();
+        let end = if defer {
+            Switch::SecondBarrier
         } else {
-            d.sync_contents(FileId::Data)?;
-            2
+            Switch::Done
         };
+        next.install(d, end)?;
+        self.exposed = defer;
         let done = d.clock();
+        let barriers = 2 - u64::from(defer);
         self.pace
             .observe(dirty, done - began, done - switching, barriers);
         if reset {

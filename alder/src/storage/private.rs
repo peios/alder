@@ -3,10 +3,10 @@
 //! private page before that switch, so its storage may be reused as soon
 //! as the next private batch no longer needs it.
 use super::arena::index::Index;
-use super::meta::{Anchor, Record, Tip};
+use super::meta::{Anchor, Switch, Tip};
 use super::{Arena, Storage};
 use crate::device::FileId;
-use crate::format::{Block, Changes, fresh_id};
+use crate::format::{Block, Changes};
 use crate::pager::Pager;
 use crate::tree::Tree;
 use crate::{Error, Result};
@@ -196,27 +196,15 @@ impl Storage {
             let needed = work.arena.live + spare;
             self.ensure(needed, 0)?;
         }
-        let tip = Tip {
-            seq: last,
-            layout: self.layout(),
-            offset: self.layout().start(),
-            previous: fresh_id()?,
-        };
-        let generation = self
-            .anchor
-            .generation
-            .checked_add(1)
-            .ok_or(Error::Limit("checkpoint generations exhausted"))?;
         let mut anchor = Anchor {
-            db: self.anchor.db,
-            generation,
-            tip,
             live: work.arena.live,
             root: work.root,
+            ..self.anchor.next(Tip::fresh(self.layout(), last)?)?
         };
         let index = Index::prepare(self.limits.checks, &self.log, &mut anchor, &work.arena)?;
         let d = self.device.as_ref();
-        self.halt.guard(d.sync(FileId::Data).map_err(Error::Io))?;
+        self.halt
+            .guard(d.sync_contents(FileId::Data).map_err(Error::Io))?;
         // That barrier also covered a second anchor left by a checkpoint.
         self.exposed = false;
         // A valid first anchor can make the entire new tree recoverable
@@ -224,8 +212,7 @@ impl Storage {
         // The log witness follows both anchors. Written first, a crash
         // would leave it ahead of every anchor with no frame to bridge them.
         if let Err(e) = anchor
-            .write(d, 0)
-            .and_then(|()| anchor.write(d, 1))
+            .install(d, Switch::Done)
             .and_then(|()| self.log.advance(d, anchor.tip))
             .and_then(|()| Index::write(index, d))
         {

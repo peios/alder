@@ -54,30 +54,24 @@ def main() -> None:
         "                Ok::<_, Error>(root)",
     )
     # The log is reused while neither anchor is known to be durable.
-    replace(
-        root,
-        "noanchorsync",
-        "storage.rs",
-        "        d.write(FileId::Data, meta::header(0), &header)?;\n"
-        "        d.sync_contents(FileId::Data)?;\n",
-        "        d.write(FileId::Data, meta::header(0), &header)?;\n",
-    )
-    replace(
-        root,
-        "noanchorsync",
-        "storage.rs",
-        "            d.sync_contents(FileId::Data)?;\n            2\n",
-        "            2\n",
-    )
+    for step in ("FirstBarrier", "SecondBarrier"):
+        replace(
+            root,
+            "noanchorsync",
+            "storage/meta.rs",
+            f"            Self::{step} => {{\n"
+            "                d.sync_contents(FileId::Data)?;\n",
+            f"            Self::{step} => {{\n",
+        )
     # The same for a checkpoint that commits overlap: its first anchor can
     # reach the disk before its pages.
     replace(
         root,
         "noflightsync",
         "storage/flight.rs",
-        "            Step::DataBarrier => {\n"
+        "            Step::PageBarrier => {\n"
         "                d.sync_contents(FileId::Data)?;\n",
-        "            Step::DataBarrier => {\n",
+        "            Step::PageBarrier => {\n",
     )
     # Such a checkpoint ends, and lets the log and the replaced pages be
     # reused, while neither of its anchors is known to be durable.
@@ -85,10 +79,10 @@ def main() -> None:
         replace(
             root,
             "noflightanchor",
-            "storage/flight.rs",
-            f"            Step::{step} => {{\n"
+            "storage/meta.rs",
+            f"            Self::{step} => {{\n"
             "                d.sync_contents(FileId::Data)?;\n",
-            f"            Step::{step} => {{\n",
+            f"            Self::{step} => {{\n",
         )
     # Commits write over log frames that the older anchor still needs.
     replace(

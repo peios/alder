@@ -21,7 +21,7 @@
 //! the job. A storage error then reaches whichever of the two asked for a
 //! barrier first, so either one failing stops both.
 use super::arena::{self, Arena};
-use super::meta::{self, Anchor, Record};
+use super::meta::{Anchor, Switch};
 use crate::device::{Device, FileId};
 use crate::halt::Halt;
 use crate::pager::Pager;
@@ -35,12 +35,8 @@ use std::thread;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Pages,
-    DataBarrier,
-    FirstAnchor,
-    FirstBarrier,
-    SecondAnchor,
-    SecondBarrier,
-    Done,
+    PageBarrier,
+    Anchors(Switch),
 }
 
 /// Everything the checkpoint needs away from the writer position. The
@@ -82,7 +78,7 @@ impl Job {
     }
 
     pub(super) fn done(&self) -> bool {
-        self.step == Step::Done
+        self.step == Step::Anchors(Switch::Done)
     }
 
     /// Bytes of the list this job holds for the writer.
@@ -107,33 +103,17 @@ impl Job {
                 self.anchor.root = self.arena.seal(d, self.slots, &self.tree, mode)?;
                 self.arena.release(&self.retired)?;
                 self.anchor.live = self.arena.live;
-                Step::DataBarrier
+                Step::PageBarrier
             }
             // The pages must be durable before an anchor names them.
-            Step::DataBarrier => {
+            Step::PageBarrier => {
                 d.sync_contents(FileId::Data)?;
-                Step::FirstAnchor
-            }
-            Step::FirstAnchor => {
-                d.write(FileId::Data, meta::header(0), &self.anchor.bytes())?;
-                Step::FirstBarrier
-            }
-            // The second anchor is not touched while the first may be torn.
-            Step::FirstBarrier => {
-                d.sync_contents(FileId::Data)?;
-                Step::SecondAnchor
-            }
-            Step::SecondAnchor => {
-                d.write(FileId::Data, meta::header(1), &self.anchor.bytes())?;
-                Step::SecondBarrier
+                Step::Anchors(Switch::FirstAnchor)
             }
             // Slots retired before the cut may be written again only when
-            // neither anchor can still name the old tree.
-            Step::SecondBarrier => {
-                d.sync_contents(FileId::Data)?;
-                Step::Done
-            }
-            Step::Done => Step::Done,
+            // neither anchor can still name the old tree, so this runs to
+            // the last barrier.
+            Step::Anchors(next) => Step::Anchors(next.step(d, &self.anchor)?),
         })
     }
 }
