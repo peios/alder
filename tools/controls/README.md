@@ -5,7 +5,7 @@ the tests would notice a missing barrier. Each control here removes or
 misplaces one barrier, or one wait, in a private copy of the working tree and
 runs the Alder library tests against it. At least one test must then fail.
 
-The controls named `cut-` and `exact-` cover a checkpoint that is cut while
+The controls named `cut-` cover the tree of a checkpoint that is cut while
 edits carry on. They break one rule of its bookkeeping at a time, such as
 retiring every block written for a replaced node.
 

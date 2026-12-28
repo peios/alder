@@ -1,5 +1,6 @@
-//! Checkpoints that go through a cut: the tree is sealed in the shape it has
-//! in memory, and the tree that carries on is settled from that seal.
+//! The shape of what a checkpoint writes. One that commits overlap seals the
+//! tree page for page as it stands in memory. One that blocks packs leaves,
+//! whether or not others overlap commits.
 use super::*;
 use crate::range::Interval;
 use crate::tree::Chunk;
@@ -63,21 +64,26 @@ pub(super) fn changes(seed: &mut u64) -> Changes {
 }
 
 #[test]
-fn an_exact_checkpoint_keeps_every_page_and_a_packed_one_does_not() -> Result<()> {
+fn a_checkpoint_beside_commits_keeps_every_page_and_a_blocking_one_packs() -> Result<()> {
     let rows: Changes = (1..=48)
         .map(|i| (key(i), Some(vec![i; 600].into())))
         .collect();
-    for exact in [false, true] {
+    for (overlap, beside) in [(false, false), (true, false), (true, true)] {
         let mut t = open(empty())?;
-        t.disk.set_exact(exact);
+        t.disk.set_overlap(overlap);
         t.append(&rows, 1, true)?;
         let expected = t.disk.live();
         assert_eq!(expected, t.tree.dirty_count());
-        t.seal()?;
+        if beside {
+            assert!(t.disk.cut(&t.pager)?);
+            t.tree = t.disk.land(&t.pager)?.unwrap().tree;
+        } else {
+            t.seal()?;
+        }
         assert_eq!(t.tree.dirty_count(), 0);
         assert_eq!(t.tree.fresh_count(), 0);
         assert!(t.tree.clean_root().is_some());
-        if exact {
+        if beside {
             assert_eq!(t.disk.live(), expected);
         } else {
             assert!(t.disk.live() < expected);
@@ -99,8 +105,8 @@ fn an_exact_checkpoint_keeps_every_page_and_a_packed_one_does_not() -> Result<()
 }
 
 #[test]
-fn interrupted_exact_checkpoints_recover_a_complete_prefix() -> Result<()> {
-    for layout in [LogLayout::Compact, LogLayout::Extended] {
+fn interrupted_blocking_checkpoints_recover_a_complete_prefix() -> Result<()> {
+    for (layout, overlap) in [(LogLayout::Compact, false), (LogLayout::Extended, true)] {
         let limits = Limits {
             checks: PageChecks::OnRead,
             layout: Some(layout),
@@ -110,7 +116,7 @@ fn interrupted_exact_checkpoints_recover_a_complete_prefix() -> Result<()> {
         Storage::create(Arc::new(d.clone()), limits)?;
         let created = d.image().after_power_loss(Survivors::Nothing);
         let mut t = start(FaultDevice::new(created), limits)?;
-        t.disk.set_exact(true);
+        t.disk.set_overlap(overlap);
         let mut seed = 0x2026_1223;
         let mut rows = Rows::new();
         // For each sequence: where its group began, where the caller could
@@ -128,9 +134,7 @@ fn interrupted_exact_checkpoints_recover_a_complete_prefix() -> Result<()> {
                 usize::MAX
             };
             if n % 4 == 0 {
-                let live = t.disk.live();
                 t.seal()?;
-                assert_eq!(t.disk.live(), live, "an exact checkpoint changed the shape");
                 assert_eq!(t.tree.dirty_count(), 0);
                 promised = promised.min(t.dev.position());
             }

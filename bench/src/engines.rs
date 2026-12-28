@@ -78,9 +78,6 @@ impl Backend {
                     options.open(path)
                 }
                 .unwrap();
-                if cfg.exact {
-                    db.exact_checkpoints(true).unwrap();
-                }
                 if cfg.overlap {
                     db.overlapped_checkpoints(true).unwrap();
                 }

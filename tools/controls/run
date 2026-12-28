@@ -412,16 +412,16 @@ CONTROLS = [
          "        if node.dirty >= node.fresh {\n            return Ok(None);"),
     ),
     control(
-        "exact-seal-records-nothing",
+        "flight-seal-records-nothing",
         "storage seals the frozen tree without giving its nodes their addresses",
         ARENA,
         ("(tree.seal_frozen(&mut writer)?, 0)", "(tree.seal(&mut writer)?, 0)"),
     ),
     control(
-        "exact-pages-written-early",
+        "flight-pages-written-early",
         "pages are written before the cut of a checkpoint that cannot claim them",
         STORAGE,
-        ("            && !self.exact\n", ""),
+        ("            && !self.overlap\n", ""),
     ),
     # A checkpoint that commits overlap: the cut, the steps of its job and the finish.
     control(
@@ -550,21 +550,14 @@ CONTROLS = [
         "flight-early-write-beside-job",
         "pages are written early while the job of a checkpoint in flight has the allocation map",
         STORAGE,
-        ("            && !self.exact\n            && self.flight.is_none()\n",
-         "            && !self.exact\n"),
+        ("            && !self.overlap\n            && self.flight.is_none()\n",
+         "            && !self.overlap\n"),
     ),
     control(
         "flight-loan-forgets-replaced-nodes",
         "the page cache borrows memory that a checkpoint in flight still holds",
         STATS,
         ("map_or(0, |disk| disk.kept)", "map_or(0, |_| 0)"),
-    ),
-    control(
-        "flight-mode-off-keeps-exact",
-        "checkpoints stay exact after commits stop overlapping them",
-        STORAGE,
-        ("        self.exact_wanted = exact;\n",
-         "        self.exact_wanted = exact || self.overlap;\n"),
     ),
     control(
         "flight-verify-beside-checkpoint",

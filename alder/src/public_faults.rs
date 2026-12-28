@@ -610,29 +610,20 @@ impl Run {
 
 #[test]
 fn interruptions_keep_every_store_and_exported_position_together() {
-    interruptions(Compact, false);
+    interruptions(Compact);
 }
 
 #[test]
 fn extended_log_interruptions_keep_every_store_and_exported_position_together() {
-    interruptions(Extended, false);
-}
-
-/// The same histories with every checkpoint taken through a cut, including those in the second
-/// history after a recovery.
-#[test]
-fn interruptions_of_exact_checkpoints_keep_every_store_and_exported_position_together() {
-    interruptions(Compact, true);
-    interruptions(Extended, true);
+    interruptions(Extended);
 }
 
 /// Requests divisible by three write a 5000 byte row. In the extended history the durable commit
 /// straight after the checkpoint is such a medium frame, so it uses a copy area. The compact
 /// history is unchanged.
-fn interruptions(layout: LogLayout, exact: bool) {
+fn interruptions(layout: LogLayout) {
     let medium = if layout == Extended { 21 } else { 5 };
     let mut run = Run::new(&sized(layout));
-    run.db.exact_checkpoints(exact).unwrap();
     for op in [
         Op::Commit(1, Durable),
         Op::Commit(3, Process),
@@ -677,7 +668,6 @@ fn interruptions(layout: LogLayout, exact: bool) {
         // Sequences after the recovered one are reused with other contents. None of the
         // abandoned log may come back.
         if index % 29 == 0 {
-            next.db.exact_checkpoints(exact).unwrap();
             next.apply(Op::Commit(100, Process)).unwrap();
             next.apply(Op::Commit(102, Process)).unwrap();
             next.apply(Op::Commit(103, Durable)).unwrap();

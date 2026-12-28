@@ -605,23 +605,11 @@ impl Database {
         db.checkpoint_settled(writer.as_mut().ok_or(Error::MemoryOnly)?)
     }
 
-    /// Unstable, and not part of the interface. Write checkpoints page for
-    /// page as the tree stands in memory, without packing leaves or writing
-    /// any early. This exists to measure that path before checkpoints run
-    /// beside commits, and will go when they do.
-    #[doc(hidden)]
-    pub fn exact_checkpoints(&self, on: bool) -> Result<()> {
-        let db = &self.inner;
-        let mut writer = db.lock_writer()?;
-        db.check()?;
-        writer.as_mut().ok_or(Error::MemoryOnly)?.set_exact(on);
-        Ok(())
-    }
-
     /// Unstable, and not part of the interface. Let commits overlap a
     /// checkpoint: freeze the tree when half the dirty budget is in use
-    /// and write it on another thread while commits carry on. Such
-    /// checkpoints are exact, and the pause target does not apply to them.
+    /// and write it on another thread while commits carry on. Such a
+    /// checkpoint keeps every page as it stands in memory, without packing
+    /// leaves or writing any early. The pause target does not apply to it.
     /// The log keeps the commits of two checkpoints, so its file grows
     /// larger than it does with checkpoints that block. Turning this off
     /// lets a checkpoint already in flight finish.

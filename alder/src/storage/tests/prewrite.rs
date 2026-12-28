@@ -346,24 +346,23 @@ fn an_early_data_write_failure_precedes_the_new_frame() -> Result<()> {
     panic!("no early write");
 }
 
-/// An exact checkpoint cannot claim a page written before its cut, so the
-/// switch stops early writes: the data file is untouched until the checkpoint.
+/// A checkpoint that commits overlap cannot claim a page written before its
+/// cut, so that mode stops early writes: the data file is untouched until the
+/// checkpoint.
 #[test]
-fn exact_checkpoints_write_nothing_early() -> Result<()> {
+fn overlapped_checkpoints_write_nothing_early() -> Result<()> {
     let mut usual = base()?;
     let groups = until_prewrite(&mut usual)?;
     let mut t = base()?;
-    t.disk.set_exact(true);
+    t.disk.set_overlap(true);
     let calls = data_writes(&t);
     for i in 0..groups + 4 {
         touch(&mut t, i)?;
     }
     assert_eq!(data_writes(&t), calls);
     assert!(t.disk.prewrite.is_none());
-    let live = t.disk.live();
     t.seal()?;
     assert!(data_writes(&t) > calls);
-    assert_eq!(t.disk.live(), live);
     verify(&t, groups + 4, false)?;
     let db = open(t.dev.image().after_power_loss(Survivors::Nothing))?;
     verify(&db, groups + 4, false)
@@ -371,7 +370,7 @@ fn exact_checkpoints_write_nothing_early() -> Result<()> {
 
 /// The job of a checkpoint in flight has the allocation map, and in the
 /// writer's empty one every slot looks free. So no page is written early
-/// before the finish, even if both modes that forbid it are off by then.
+/// before the finish, even if the mode that forbids it is off by then.
 #[test]
 fn no_page_is_written_early_while_a_checkpoint_in_flight_has_the_map() -> Result<()> {
     let mut t = base()?;
@@ -384,7 +383,6 @@ fn no_page_is_written_early_while_a_checkpoint_in_flight_has_the_map() -> Result
     }
     assert!(t.disk.cut(&t.pager)?);
     t.disk.set_overlap(false);
-    assert!(!t.disk.exact, "the mode kept exact checkpoints on");
     let (calls, cut) = (data_writes(&t), next);
     loop {
         match touch(&mut t, next) {

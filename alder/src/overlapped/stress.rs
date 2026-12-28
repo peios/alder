@@ -146,7 +146,6 @@ fn run_seed(seed: u64, steps: usize) {
     let store = db.create_store("rows").unwrap();
     db.overlapped_checkpoints(true).unwrap();
     let mut overlap = true;
-    let mut exact = false;
     let mut model = Model::new();
     let snapshots: Arc<RwLock<HashMap<u64, Arc<Model>>>> = Arc::default();
     let mut seq = db.stats().sequence;
@@ -302,11 +301,7 @@ fn run_seed(seed: u64, steps: usize) {
                 overlap = !overlap;
                 db.overlapped_checkpoints(overlap).unwrap();
             }
-            90..91 => {
-                exact = !exact;
-                db.exact_checkpoints(exact).unwrap();
-            }
-            91..93 => {
+            90..93 => {
                 let reserve = SpaceReserve {
                     data_bytes: (rng.below(40) as u64) << 12,
                     log_bytes: (rng.below(60) as u64) << 12,

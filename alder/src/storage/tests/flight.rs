@@ -2,7 +2,7 @@
 //! position, and a finish. Here one thread takes the steps in a chosen
 //! order among the commits, so that every schedule can be repeated and
 //! interrupted at each device call.
-use super::exact::{Rows, apply, changes, scan};
+use super::shape::{Rows, apply, changes, scan};
 use super::*;
 use crate::Pressure;
 

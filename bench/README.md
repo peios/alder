@@ -110,14 +110,10 @@ and the counts that exceed the thresholds.
 - `defer=true` sets Alder's `HeaderFlush::Deferred`, which leaves the second
   header copy of an automatic checkpoint to a later flush. Other engines
   reject the setting.
-- `exact=true` makes Alder write each checkpoint in the shape the tree has
-  in memory, without packing sparse leaves or writing pages early. It is a
-  temporary switch for comparing the two while the checkpoint is reworked.
-  Other engines reject the setting.
 - `overlap=true` makes Alder start a checkpoint when half the dirty budget
-  is in use and write it on a thread of its own while commits continue. It
-  implies `exact=true`, ignores `pause`, and is as temporary. Other engines
-  reject the setting.
+  is in use and write it on a thread of its own while commits continue. Such
+  a checkpoint packs no leaves, writes no page early and ignores `pause`.
+  Other engines reject the setting.
 - `durable=false` weakens acknowledgement across all persistent engines.
   Keep these runs separate. Weak failure guarantees differ by engine.
 

@@ -66,7 +66,6 @@ record of the process.
 | `cp` | Start, time in storage, whole writer hold, what asked for the checkpoint |
 | `pressure` | Start, the attempt discarded before the checkpoint, the checkpoint, the repeated attempt, requests in the group, reason |
 | `rotate` | Start and length of the wait for readers when a commit ends a bank |
-| `settle` | Start, the cut and the settling of a checkpoint taken with `exact=true` |
 | `cut` | Start, the cut itself, wait for readers of the old bank, whole writer hold, for the start of a checkpoint taken with `overlap=true` |
 | `cutlog` | Start and length of the log confirmation inside that cut |
 | `step` | Start, length and number of one step of such a checkpoint on its own thread: 0 pages, 1 data barrier, 2 first anchor, 3 its barrier, 4 second anchor, 5 its barrier |

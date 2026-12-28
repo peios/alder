@@ -98,12 +98,6 @@ pub(crate) struct Storage {
     /// The first anchor is then the only durable name for the tree, so it
     /// must not be rewritten until this is false again.
     exposed: bool,
-    /// Checkpoint through a cut: seal the tree in the shape it has in
-    /// memory, then settle. No leaf is packed or written early.
-    exact: bool,
-    /// Whether the caller asked for that. Overlapped checkpoints need it
-    /// whatever the caller asked for, and give it back when they end.
-    exact_wanted: bool,
     /// Let commits overlap a checkpoint: cut when half the dirty budget is
     /// in use, then write the frozen tree away from the writer position.
     overlap: bool,
@@ -169,8 +163,6 @@ impl Storage {
             pace: Pace::default(),
             defer: false,
             exposed: false,
-            exact: false,
-            exact_wanted: false,
             overlap: false,
             flight: None,
             halt: Arc::default(),
@@ -269,8 +261,6 @@ impl Storage {
             pace: Pace::default(),
             defer: false,
             exposed: false,
-            exact: false,
-            exact_wanted: false,
             overlap: false,
             flight: None,
             halt: Arc::default(),
@@ -442,23 +432,14 @@ impl Storage {
         self.defer = defer;
     }
 
-    /// Whether a checkpoint goes through a cut and keeps the exact shape.
-    /// Early page writes stop, because such a checkpoint cannot claim them.
-    /// Overlapped checkpoints are always exact.
-    pub(crate) fn set_exact(&mut self, exact: bool) {
-        self.exact_wanted = exact;
-        self.exact = exact || self.overlap;
-        if self.exact {
-            self.prewrite = None;
-        }
-    }
-
     /// Whether commits may overlap a checkpoint. A checkpoint already in
     /// flight carries on either way. Early page writes stop, because one
     /// that begins with a cut cannot claim them.
     pub(crate) fn set_overlap(&mut self, overlap: bool) {
         self.overlap = overlap;
-        self.set_exact(self.exact_wanted);
+        if overlap {
+            self.prewrite = None;
+        }
     }
 
     /// Half the dirty budget is in use, or this checkpoint's share of the
@@ -847,7 +828,7 @@ impl Storage {
     fn prewrite(&mut self, plan: &Plan, durable: bool) -> Result<()> {
         let pages = plan.tree.dirty_count();
         if self.prewrite.is_none()
-            && !self.exact
+            && !self.overlap
             && self.flight.is_none()
             && durable
             && self.skip_prewrite == 0
@@ -878,9 +859,6 @@ impl Storage {
         self.halt.check()?;
         if self.private.strong_count() != 0 || self.flight.is_some() {
             return Err(Error::Busy);
-        }
-        if !self.exact {
-            return Err(Error::Invalid("a cut needs exact checkpoints"));
         }
         if !self.pending() {
             return Ok(false);
@@ -1086,28 +1064,10 @@ impl Storage {
         // and trimming need the log at its start.
         if self.reclaimable() {
             pager.retire(&self.retired);
-            let sealed = if self.exact {
-                self.checkpoint_exact(pager)
-            } else {
-                self.seal(&self.current.clone(), true, Some(pager))
-            };
+            let sealed = self.seal(&self.current.clone(), true, Some(pager));
             self.current = self.halt.guard(sealed)?;
         }
         Ok(self.current.clone())
-    }
-
-    /// Cut, seal the frozen tree and settle, without letting go of the
-    /// caller's hold. No edit falls between the cut and the settling, so
-    /// the settled tree must be the sealed root and nothing else.
-    fn checkpoint_exact(&mut self, pager: &Pager) -> Result<Tree> {
-        let frozen = self.current.clone();
-        let live = frozen.cut()?;
-        let sealed = self.seal(&frozen, true, Some(pager))?;
-        let settled = live.settle()?;
-        if settled.dirty_count() != 0 || settled.clean_root() != sealed.clean_root() {
-            return Err(Error::Corrupt("settled tree differs from its checkpoint"));
-        }
-        Ok(settled)
     }
 
     fn seal(&mut self, tree: &Tree, reset: bool, seed: Option<&Pager>) -> Result<Tree> {
@@ -1131,7 +1091,6 @@ impl Storage {
         let mut batch = self.prewrite.take();
         self.groups = 0;
         let mode = match seed {
-            Some(pager) if reset && self.exact => arena::Seal::Frozen(pager),
             Some(pager) if reset => arena::Seal::Checkpoint(pager, batch.as_deref_mut()),
             _ => arena::Seal::Replay,
         };

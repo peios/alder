@@ -136,22 +136,6 @@ EDITS: list[tuple[str, str, str]] = [
      "            probe_end - probe_began,\n"
      "            probe_job.load(std::sync::atomic::Ordering::Relaxed),\n"
      "        ));\n"),
-    # The two steps that an exact checkpoint adds around the seal.
-    (STORAGE,
-     "        let live = frozen.cut()?;\n"
-     "        let sealed = self.seal(&frozen, true, Some(pager))?;\n"
-     "        let settled = live.settle()?;\n",
-     f"        let probe_began = {NOW};\n"
-     "        let live = frozen.cut()?;\n"
-     f"        let probe_cut = {NOW};\n"
-     "        let sealed = self.seal(&frozen, true, Some(pager))?;\n"
-     f"        let probe_sealed = {NOW};\n"
-     "        let settled = live.settle()?;\n"
-     "        crate::probe::record(format_args!(\n"
-     "            \"settle,{probe_began},{},{}\",\n"
-     "            probe_cut - probe_began,\n"
-     f"            {NOW} - probe_sealed\n"
-     "        ));\n"),
     (ARENA,
      "                pipeline::run(device, coalesce(pages), emit)?\n",
      "                crate::probe::record(format_args!(\"helper,{pages}\"));\n"

@@ -2,8 +2,8 @@
 //! two runs: one from the anchor behind the cut up to the cut, and one from
 //! the start of the file. [`Run`] checks after every call that no commit
 //! writes over the first run while a crash can still need it.
-use super::exact::{Rows, scan};
 use super::flight::{Run, STEPS, mixed, wide};
+use super::shape::{Rows, scan};
 use super::*;
 use crate::Pressure;
 

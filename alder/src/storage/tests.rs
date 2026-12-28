@@ -6,7 +6,6 @@ use crate::format::Bytes;
 mod campaign;
 mod compact;
 mod deferred;
-mod exact;
 mod extended;
 mod flight;
 mod index;
@@ -15,6 +14,7 @@ mod packing;
 mod prewrite;
 #[cfg(target_os = "linux")]
 mod restore;
+mod shape;
 mod trim;
 mod witness;
 mod wrap;

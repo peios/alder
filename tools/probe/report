@@ -67,8 +67,6 @@ class Run:
     # Growth of a file inside a commit, split by whether the log grew.
     log_growths: list[int] = field(default_factory=list)
     data_growths: list[int] = field(default_factory=list)
-    cuts: list[int] = field(default_factory=list)
-    settles: list[int] = field(default_factory=list)
     # Checkpoints that commits overlap. Lengths by kind, and each time a writer waited.
     overlap: dict[str, list[int]] = field(default_factory=dict)
     waits: list[tuple[int, int]] = field(default_factory=list)
@@ -135,9 +133,6 @@ def load(path: Path, name: str, rate: int) -> Run:
             run.rotations.append(int(f[1]))
         elif kind == "reserve":
             (run.log_growths if int(f[3]) else run.data_growths).append(int(f[1]))
-        elif kind == "settle":
-            run.cuts.append(int(f[1]))
-            run.settles.append(int(f[2]))
         elif kind == "cut":
             run.overlap.setdefault("cut", []).append(int(f[3]))
             run.overlap.setdefault("cut_readers", []).append(int(f[2]))
@@ -249,11 +244,6 @@ def describe(case: str, build: str, runs: list[Run], rows: list[dict]) -> None:
                  ["Attempt repeated after it", str(len(retried)), *spread(retried, 1e3, 1)]]
     if not checkpoints:
         extra = []
-    cuts = [ns for run in runs for ns in run.cuts]
-    settles = [ns for run in runs for ns in run.settles]
-    if cuts:
-        extra += [["Cut before an exact checkpoint", str(len(cuts)), *spread(cuts, 1e3, 1)],
-                  ["Settling after it", str(len(settles)), *spread(settles, 1e3, 1)]]
     for key, title in OVERLAP:
         values = [ns for run in runs for ns in run.overlap.get(key, [])]
         if values:
