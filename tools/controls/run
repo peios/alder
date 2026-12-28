@@ -29,6 +29,7 @@ COMMIT = "alder/src/commit.rs"
 DEVICE = "alder/src/device.rs"
 ARENA = "alder/src/storage/arena.rs"
 FLIGHT = "alder/src/storage/flight.rs"
+POLICY = "alder/src/storage/policy.rs"
 TREE = "alder/src/tree.rs"
 BLOB = "alder/src/tree/blob.rs"
 BRANCH = "alder/src/tree/branch.rs"
@@ -646,26 +647,26 @@ CONTROLS = [
         "wrap-full-log-blocks",
         "a commit without log space takes a blocking checkpoint and does not wait for the one "
         "in flight",
-        COMMIT,
+        POLICY,
         ("Pressure::Dirty { .. } | Pressure::LogFile { .. }", "Pressure::Dirty { .. }"),
     ),
     control(
         "wrap-no-log-share",
         "a long log does not ask for a cut",
-        STORAGE,
+        POLICY,
         ("                || self.log_used() >= self.log_share()\n",
          "                || self.log_used() >= self.log_share().max(u64::MAX)\n"),
     ),
     control(
         "wrap-small-log-grows",
         "a small database lets its log grow where a cheap cut would reuse it",
-        STORAGE,
+        POLICY,
         ("                || self.fold())", "                || (false && self.fold()))"),
     ),
     control(
         "wrap-first-chain-fills-log",
         "a small database cuts only when its log is full, and then has no space to wrap into",
-        STORAGE,
+        POLICY,
         ("(self.crowded() || first && self.log_used() >= half)",
          "(self.crowded() || first && self.log_used() >= 2 * half)"),
     ),

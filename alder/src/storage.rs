@@ -17,9 +17,11 @@ mod meta;
 #[cfg(test)]
 pub(crate) use meta::COPY_BODY;
 mod pace;
+mod policy;
 mod private;
 #[cfg(target_os = "linux")]
 mod restore;
+pub(crate) use policy::{Act, Moment};
 pub(crate) use private::Private;
 #[cfg(test)]
 mod tests;
@@ -358,53 +360,6 @@ impl Storage {
         self.seq() != self.checkpoint_seq()
     }
 
-    /// A blocking checkpoint would free something: dirty memory and
-    /// retired slots where commits are pending, and the log wherever the
-    /// anchor sits inside a chain.
-    pub(crate) fn reclaimable(&self) -> bool {
-        self.pending() || !self.log.at_start()
-    }
-
-    /// A checkpoint would cost little beside the log it lets later commits
-    /// reuse. Require the dirty blocks to fit in both 1 MiB and a third of
-    /// the used log. Limit the data file too, bounding retirements and map
-    /// construction.
-    fn cheap(&self) -> bool {
-        let used = self.log_used() / BLOCK;
-        let pages = self.current.dirty_count();
-        used >= 64 && self.log.slots() <= 4096 && pages <= 256 && used >= 3 * pages
-    }
-
-    /// The next few commits would grow the log.
-    fn crowded(&self) -> bool {
-        self.log.proof.log_len - self.log.tip.offset < 16 * BLOCK
-    }
-
-    /// A cut now would keep the log from growing. It has room for two
-    /// chains: the first ends half way, so that the second can end before
-    /// the log is full and send the third back into the space of the first.
-    fn fold(&self) -> bool {
-        let start = self.layout().start();
-        let half = (self.log.proof.log_len - start) / 2;
-        let first = self.anchor.tip.offset == start;
-        self.cheap() && (self.crowded() || first && self.log_used() >= half)
-    }
-
-    /// Reuse the existing log when a durable group would grow it. Beside
-    /// overlapped checkpoints a cut does that, see [Self::cut_due].
-    pub(crate) fn recycle(&self, changes: &Changes) -> bool {
-        if self.overlap || !self.pending() || !self.crowded() || !self.cheap() {
-            return false;
-        }
-        let left = self.log.proof.log_len - self.log.tip.offset;
-        // Every frame occupies at least one block. With a short tail,
-        // check the exact padded length only for a bounded group. The
-        // normal preparation path still handles larger groups and errors.
-        left == 0
-            || (changes.len() <= 256
-                && redo::encoded_len(changes).is_ok_and(|bytes| bytes as u64 > left))
-    }
-
     pub(crate) fn stopped(&self) -> bool {
         self.halt.stopped()
     }
@@ -437,29 +392,6 @@ impl Storage {
         }
     }
 
-    /// Half the dirty budget is in use, or this checkpoint's share of the
-    /// log, and no checkpoint is in flight. The other half of the budget
-    /// takes the commits that overlap the next one.
-    pub(crate) fn cut_due(&self) -> bool {
-        self.overlap
-            && self.flight.is_none()
-            && self.pending()
-            && self.private.strong_count() == 0
-            && (self.current.memory() + 8 * self.retired.len() >= self.limits.dirty / 2
-                || self.log_used() >= self.log_share()
-                || self.fold())
-    }
-
-    /// How long the chain may get before a cut. The log holds the chains of
-    /// two checkpoints before a cut can send it back to its start. A quarter
-    /// of the limit stays for the commits that overlap a slow checkpoint.
-    /// Eight dirty budgets are enough for both chains, because a page that
-    /// was rewritten so often costs little to write once.
-    fn log_share(&self) -> u64 {
-        let room = self.limits.log - self.layout().start();
-        (room / 8 * 3).min((self.limits.dirty as u64).saturating_mul(4))
-    }
-
     /// Confirm a second anchor that a checkpoint left to a later barrier.
     pub(crate) fn settle(&mut self) -> Result<()> {
         if self.exposed {
@@ -469,29 +401,6 @@ impl Storage {
             self.exposed = false;
         }
         Ok(())
-    }
-
-    /// The pause target asks for a checkpoint before the next group. A
-    /// private tree forbids one, and then the dirty budget still bounds it.
-    ///
-    /// Commits do not wait for an overlapped checkpoint, so the target does
-    /// not apply to one.
-    pub(crate) fn due(&self) -> bool {
-        !self.overlap
-            && self.pending()
-            && self.private.strong_count() == 0
-            && self
-                .pace
-                .pages()
-                .is_some_and(|pages| self.current.dirty_count() >= pages)
-    }
-
-    /// Dirty bytes at which the next checkpoint is expected.
-    fn horizon(&self) -> usize {
-        let paced = self.pace.pages().unwrap_or(u64::MAX).saturating_mul(BLOCK);
-        self.limits
-            .dirty
-            .min(usize::try_from(paced).unwrap_or(usize::MAX))
     }
 
     pub(crate) fn file_sizes(&self) -> (u64, u64) {

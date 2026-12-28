@@ -376,7 +376,7 @@ fn no_page_is_written_early_while_a_checkpoint_in_flight_has_the_map() -> Result
     let mut t = base()?;
     t.disk.set_overlap(true);
     let mut next = 0;
-    while !t.disk.cut_due() {
+    while t.disk.wants(Moment::Turn).is_none() {
         touch(&mut t, next)?;
         next += 1;
         assert!(next < 110, "no cut became due");

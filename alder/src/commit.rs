@@ -8,7 +8,7 @@ use crate::pager::{Input, Prefetch};
 use crate::pending::Pending;
 #[cfg(test)]
 use crate::storage::COPY_BODY;
-use crate::storage::{Prepared, Storage};
+use crate::storage::{Moment, Prepared, Storage};
 use crate::store::{Catalog, join};
 use crate::tree::{Buffers, Tree};
 use crate::{Durability, Error, Pressure, ReadTransaction, Receipt, Result, Stamp};
@@ -680,31 +680,17 @@ impl Inner {
         try_batch: bool,
     ) {
         let mut result = self.publish(jobs, disk, buffers, waiting, try_batch);
-        if matches!(
-            result,
-            Err(Error::Pressure(
-                Pressure::Dirty { .. } | Pressure::LogFile { .. }
-            ))
-        ) && let Some(storage) = disk.as_mut().filter(|d| d.in_flight())
-        {
-            // The budget is paying for two trees: the one that takes
-            // commits and the frozen one being written. Or the log has
-            // reached the frames that are needed until that checkpoint is
-            // done. Wait for it, which frees either, and cut again if what
-            // was built meanwhile is itself half the budget.
-            result = self
-                .land(storage)
-                .and_then(|_| self.tend(storage))
-                .and_then(|_| self.publish(jobs, disk, buffers, waiting, try_batch));
-        }
-        if matches!(result, Err(Error::Pressure(reason)) if reason.checkpoint_can_help())
-            && let Some(storage) = disk.as_mut().filter(|d| d.reclaimable())
-        {
-            // An unsuccessful admission has installed nothing. A checkpoint
-            // can free capacity. Rebuild the entire decision on its new root.
-            result = self
-                .checkpoint(storage)
-                .and_then(|_| self.publish(jobs, disk, buffers, waiting, try_batch));
+        // An unsuccessful admission has installed nothing. If a checkpoint
+        // can free capacity, rebuild the entire decision on its new root.
+        for moment in [Moment::Refused, Moment::RefusedAgain] {
+            if let Err(Error::Pressure(reason)) = result
+                && let Some(storage) = disk
+                && let Some(act) = storage.wants(moment(reason))
+            {
+                result = self
+                    .act(storage, act)
+                    .and_then(|_| self.publish(jobs, disk, buffers, waiting, try_batch));
+            }
         }
         if matches!(result, Err(Error::Pressure(_) | Error::Limit(_)))
             && jobs.len() > 1
@@ -773,25 +759,17 @@ impl Inner {
                 return Err(Error::Busy);
             }
             if !jobs[0].spend
-                && let Some(storage) = disk.as_mut().filter(|s| s.due())
+                && let Some(storage) = disk
+                && let Some(act) = storage.wants(Moment::Group {
+                    changes: &group.changes,
+                    durable: group.level == Durability::Durable,
+                })
             {
-                // The pause target wants the dirty pages written before
-                // they take longer than it allows. Or, beside overlapped
-                // checkpoints, the log has grown to its bound and only a
-                // blocking one moves it back. Decide again afterwards.
-                drop(view);
-                drop(group);
-                self.checkpoint(storage)?;
-                continue;
-            }
-            if group.level == Durability::Durable
-                && !jobs[0].spend
-                && let Some(storage) = disk.as_mut().filter(|s| s.recycle(&group.changes))
-            {
-                drop(view);
-                drop(group);
-                self.checkpoint(storage)?;
                 // A checkpoint clears pending() and may outlast a lease.
+                // Decide again afterwards.
+                drop(view);
+                drop(group);
+                self.act(storage, act)?;
                 continue;
             }
             break (view, group);

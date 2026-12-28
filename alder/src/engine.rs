@@ -8,7 +8,7 @@ use crate::history::History;
 use crate::lease::{Gate, Lease, Registration, Registry};
 use crate::pager::Pager;
 use crate::pending::Pending;
-use crate::storage::{Finished, Spent, Storage};
+use crate::storage::{Act, Finished, Moment, Spent, Storage};
 use crate::store::Catalog;
 use crate::tree::Tree;
 use crate::write::{Ordinary, Transaction};
@@ -259,9 +259,21 @@ impl Inner {
         Ok(())
     }
 
+    /// Carry out what [Storage::wants].
+    pub(crate) fn act(&self, storage: &mut Storage, act: Act) -> Result<()> {
+        match act {
+            Act::Cut => self.cut(storage),
+            Act::Land => {
+                self.land(storage)?;
+                self.tend(storage)
+            }
+            Act::Checkpoint => self.checkpoint(storage),
+        }
+    }
+
     /// Look after the checkpoint that commits overlap, at the start of a
     /// writer's turn: finish one whose last step is done, and cut the next
-    /// when half the dirty budget is in use. Neither waits for a write.
+    /// if it is time to. Neither waits for a write.
     pub(crate) fn tend(&self, storage: &mut Storage) -> Result<()> {
         if storage.in_flight() {
             // Without a thread the writer takes the steps, one each turn.
@@ -272,7 +284,14 @@ impl Inner {
                 self.settled(storage, done);
             }
         }
-        if !storage.cut_due() || !storage.cut(&self.pager)? {
+        match storage.wants(Moment::Turn) {
+            Some(act) => self.act(storage, act),
+            None => Ok(()),
+        }
+    }
+
+    fn cut(&self, storage: &mut Storage) -> Result<()> {
+        if !storage.cut(&self.pager)? {
             return Ok(());
         }
         // The cut confirmed the log. It also decided which slots the
