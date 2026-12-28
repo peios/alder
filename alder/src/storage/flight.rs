@@ -185,9 +185,6 @@ impl Runner {
 /// The writer's side of a checkpoint in flight.
 pub(super) struct Flight {
     pub(super) job: Arc<Shared>,
-    /// How many slots were retired before the cut. Counted from the old
-    /// anchor they are still retirements.
-    pub(super) before: usize,
     /// Blocks the checkpoint writes for the frozen tree.
     pub(super) dirty: u64,
     /// Blocks live in the frozen tree, which the new anchor will count.
@@ -195,13 +192,6 @@ pub(super) struct Flight {
     /// The most blocks live at once since the cut. The finish makes it the
     /// peak, as recovery from the new anchor would count it.
     pub(super) peak: u64,
-    /// Frozen nodes that edits replaced. Their slots are known at the finish.
-    pub(super) replaced: Vec<Frozen>,
-    /// Blocks the checkpoint writes for the replaced nodes.
-    pub(super) blocks: u64,
-    /// Bytes the replaced nodes still occupy, because the frozen tree holds
-    /// them until the finish.
-    pub(super) bytes: usize,
     /// Size of the allocation map and of the job's list while the job has
     /// them.
     pub(super) held: usize,

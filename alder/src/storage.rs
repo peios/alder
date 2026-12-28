@@ -12,6 +12,7 @@
 mod arena;
 mod flight;
 pub(crate) use flight::{Finished, Runner, Spent};
+mod ledger;
 mod log;
 mod meta;
 #[cfg(test)]
@@ -28,6 +29,7 @@ mod tests;
 
 use self::arena::Arena;
 use self::flight::{Flight, Job, Shared};
+use self::ledger::{Dues, Ledger};
 use self::log::Log;
 use self::meta::{Anchor, Record, Switch, Tip, Witness};
 use self::pace::Pace;
@@ -35,7 +37,7 @@ use crate::device::{Device, FileId};
 use crate::format::{BLOCK_SIZE, Changes, Id, fresh_id};
 use crate::halt::Halt;
 use crate::pager::Pager;
-use crate::tree::{Frozen, Plan, Prewrite, Tree};
+use crate::tree::{Plan, Prewrite, Tree};
 use crate::{Error, LogLayout, PageChecks, Result, SpaceReserve, redo};
 use std::panic::resume_unwind;
 use std::sync::{Arc, Weak};
@@ -87,7 +89,7 @@ pub(crate) struct Storage {
     private: Weak<()>,
     log: Log,
     arena: Arena,
-    retired: Vec<u64>,
+    ledger: Ledger,
     peak: u64,
     prewrite: Option<Box<Prewrite>>,
     groups: u64,
@@ -152,7 +154,7 @@ impl Storage {
             private: Weak::new(),
             log: Log::new(proof, 1, tip),
             arena: Arena::default(),
-            retired: Vec::new(),
+            ledger: Ledger::default(),
             peak: 0,
             prewrite: None,
             groups: 0,
@@ -250,7 +252,7 @@ impl Storage {
             private: Weak::new(),
             log,
             arena,
-            retired: Vec::new(),
+            ledger: Ledger::default(),
             peak: anchor.live,
             prewrite: None,
             groups: 0,
@@ -284,11 +286,7 @@ impl Storage {
                 return Err(Error::Corrupt("missing recovery reservation"));
             }
             storage.peak = storage.peak.max(live);
-            if storage.retired.is_empty() {
-                storage.retired = plan.retired;
-            } else {
-                storage.retired.extend(plan.retired);
-            }
+            storage.ledger.add(plan.retired, plan.replaced);
             tree = plan.tree;
             storage.log.tip = next;
         }
@@ -412,23 +410,17 @@ impl Storage {
     }
     pub(crate) fn overhead(&self) -> usize {
         let map = match &self.flight {
-            Some(flight) => flight.held + 8 * flight.replaced.capacity(),
+            Some(flight) => flight.held,
             None => self.arena.bytes(),
         };
-        map + 8 * self.retired.capacity() + self.prewrite.as_ref().map_or(0, |p| p.bytes())
+        map + self.ledger.overhead() + self.prewrite.as_ref().map_or(0, |p| p.bytes())
     }
     pub(crate) fn retirement_bytes(&self) -> usize {
-        let flying = self
-            .flight
-            .as_ref()
-            .map_or(0, |flight| flight.before + flight.replaced.len());
-        (self.retired.len() + flying) * size_of::<u64>()
+        self.ledger.dues().listed
     }
-    /// Blocks in use. While a checkpoint is in flight the retirements from
-    /// before its cut still count against the anchor behind it.
+    /// Blocks in use.
     pub(crate) fn live(&self) -> u64 {
-        let before = self.flight.as_ref().map_or(0, |flight| flight.before);
-        self.anchor.live - (before + self.retired.len()) as u64 + self.current.dirty_count()
+        self.anchor.live - self.ledger.dues().gone + self.current.dirty_count()
     }
 
     pub(crate) fn reserve(&self) -> SpaceReserve {
@@ -547,7 +539,7 @@ impl Storage {
     /// Nodes that edits have replaced and the frozen tree of a checkpoint in
     /// flight keeps in memory until its finish.
     pub(crate) fn kept_bytes(&self) -> usize {
-        self.flight.as_ref().map_or(0, |flight| flight.bytes)
+        self.ledger.dues().kept
     }
 
     /// Whether the instance has stopped, for whoever shares this storage.
@@ -559,16 +551,11 @@ impl Storage {
     /// flight keeps every node that an edit replaced, so those still count,
     /// and so does each list that waits for the finish.
     fn dirty_cost(&self, plan: &Plan) -> usize {
-        let mut listed = self.retired.len() + plan.retired.len();
-        let mut kept = 0;
-        if let Some(flight) = &self.flight {
-            listed += flight.before + flight.replaced.len() + plan.replaced.len();
-            kept = flight.bytes + plan.replaced.iter().map(Frozen::bytes).sum::<usize>();
-        }
+        let Dues { listed, kept, .. } = self.ledger.dues_after(plan);
         plan.tree
             .memory()
             .saturating_add(kept)
-            .saturating_add(listed.saturating_mul(8))
+            .saturating_add(listed)
     }
 
     /// For a cut x followed by y, x occupies at most the previous peak.
@@ -578,11 +565,11 @@ impl Storage {
     /// checkpoints during recovery on a machine with less working memory.
     fn requirements(&self, plan: &Plan) -> Result<(u64, u64)> {
         let dirty = plan.tree.dirty_count();
-        let before = self.flight.as_ref().map_or(0, |flight| flight.before);
+        let Dues { gone, replaced, .. } = self.ledger.dues_after(plan);
         let live = self
             .anchor
             .live
-            .checked_sub((before + self.retired.len() + plan.retired.len()) as u64)
+            .checked_sub(gone)
             .ok_or(Error::Corrupt("more retirements than live slots"))?
             + dirty;
         // A checkpoint in flight will install an anchor that counts the
@@ -592,11 +579,10 @@ impl Storage {
         // is the one above so long as every frozen block is still in the
         // tree or was replaced. And it needs no more room: its peak began at
         // the cut, and it writes no more than the tree has built since.
-        if let Some(flight) = &self.flight {
-            let replaced = plan.replaced.iter().map(Frozen::blocks).sum::<u64>();
-            if flight.dirty + plan.tree.fresh_count() != dirty + flight.blocks + replaced {
-                return Err(Error::Corrupt("frozen block neither kept nor replaced"));
-            }
+        if let Some(flight) = &self.flight
+            && flight.dirty + plan.tree.fresh_count() != dirty + replaced
+        {
+            return Err(Error::Corrupt("frozen block neither kept nor replaced"));
         }
         Ok((self.peak + dirty, live))
     }
@@ -785,11 +771,10 @@ impl Storage {
         }
         let frozen = self.current.clone();
         let live = frozen.cut()?;
-        let before = self.retired.len();
         let base = self
             .anchor
             .live
-            .checked_sub(before as u64)
+            .checked_sub(self.ledger.dues().gone)
             .ok_or(Error::Corrupt("more retirements than live slots"))?
             + frozen.dirty_count();
         // The cut is a position inside the current chain, and later frames
@@ -803,20 +788,16 @@ impl Storage {
             live: base,
             ..self.anchor.next(self.log.tip)?
         };
-        pager.retire(&self.retired);
-        let retired = std::mem::take(&mut self.retired);
+        let retired = self.ledger.cut();
+        pager.retire(&retired);
         let arena = std::mem::take(&mut self.arena);
         let job = Job::new(arena, frozen, retired, self.log.slots(), anchor);
         self.flight = Some(Flight {
             held: job.arena.bytes() + job.retired_bytes(),
             dirty: job.tree.dirty_count(),
             job: Arc::new(Shared::new(job)),
-            before,
             base,
             peak: base,
-            replaced: Vec::new(),
-            blocks: 0,
-            bytes: 0,
         });
         self.current = live;
         self.prewrite = None;
@@ -911,27 +892,12 @@ impl Storage {
             return Err(Error::Corrupt("checkpoint wrote another number of pages"));
         }
         // Every frozen node now has the address its checkpoint gave it.
-        // The live tree takes those in place of the nodes, and the nodes
-        // that edits replaced give up their slots, as the same edits
-        // replayed from the new anchor would retire them.
+        // The live tree takes those in place of the nodes.
         let settled = self.current.settle()?;
         if settled.dirty_count() != self.current.fresh_count() {
             return Err(Error::Corrupt("settling changed the pages to write"));
         }
-        let expected = self.retired.len() as u64 + flight.blocks;
-        self.retired
-            .try_reserve(flight.blocks as usize)
-            .map_err(|_| {
-                Error::Pressure(crate::Pressure::Retirements {
-                    additional: flight.blocks as usize,
-                })
-            })?;
-        for node in &flight.replaced {
-            node.slots(&mut self.retired)?;
-        }
-        if self.retired.len() as u64 != expected {
-            return Err(Error::Corrupt("replaced nodes sealed in another shape"));
-        }
+        let replaced = self.ledger.land()?;
         self.arena = std::mem::take(&mut job.arena);
         self.anchor = job.anchor;
         self.log.unbind();
@@ -941,7 +907,7 @@ impl Storage {
         drop(job);
         Ok(Finished {
             tree: settled,
-            spent: Spent::new(frozen, live, flight.replaced),
+            spent: Spent::new(frozen, live, replaced),
         })
     }
 
@@ -959,7 +925,7 @@ impl Storage {
         // another chain even when nothing was committed since. Maintenance
         // and trimming need the log at its start.
         if self.reclaimable() {
-            pager.retire(&self.retired);
+            pager.retire(self.ledger.retired());
             let sealed = self.seal(&self.current.clone(), true, Some(pager));
             self.current = self.halt.guard(sealed)?;
         }
@@ -996,7 +962,7 @@ impl Storage {
                 let root = self.arena.seal(d, slots, tree, mode)?;
                 // All allocations are complete. Both old anchors stay protected
                 // on disk until the switch. A failed switch stops the publisher.
-                self.arena.release(&self.retired)?;
+                self.arena.release(self.ledger.retired())?;
                 // All pages fit in the reservation already synced at growth or
                 // open. Even conversion of unwritten extents must be durable
                 // before the first anchor.
@@ -1053,7 +1019,7 @@ impl Storage {
             d.release_log_cache();
             arena::index::Index::write(index, d)?;
         }
-        self.retired = Vec::new();
+        self.ledger.clear();
         self.anchor = next;
         self.log.tip = next.tip;
         self.peak = live;
@@ -1101,17 +1067,7 @@ impl Prepared<'_> {
             };
             slots = slots.max(live + plan.tree.height().max(extra));
         }
-        let pressure = |additional| Error::Pressure(crate::Pressure::Retirements { additional });
-        storage
-            .retired
-            .try_reserve(plan.retired.len())
-            .map_err(|_| pressure(plan.retired.len()))?;
-        if let Some(flight) = &mut storage.flight {
-            flight
-                .replaced
-                .try_reserve(plan.replaced.len())
-                .map_err(|_| pressure(plan.replaced.len()))?;
-        }
+        storage.ledger.reserve(&plan)?;
         storage.ensure(slots, bytes)?;
         // Only touch free, provisioned space. If this fails the caller's
         // log frame has not been written and its outcome is unambiguous.
@@ -1124,11 +1080,8 @@ impl Prepared<'_> {
         storage.peak = storage.peak.max(live);
         if let Some(flight) = &mut storage.flight {
             flight.peak = flight.peak.max(live);
-            flight.blocks += plan.replaced.iter().map(Frozen::blocks).sum::<u64>();
-            flight.bytes += plan.replaced.iter().map(Frozen::bytes).sum::<usize>();
-            flight.replaced.extend(plan.replaced);
         }
-        storage.retired.extend(plan.retired);
+        storage.ledger.add(plan.retired, plan.replaced);
         storage.current = plan.tree;
         Ok((storage.current.clone(), plan.built))
     }

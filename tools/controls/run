@@ -29,6 +29,7 @@ COMMIT = "alder/src/commit.rs"
 DEVICE = "alder/src/device.rs"
 ARENA = "alder/src/storage/arena.rs"
 FLIGHT = "alder/src/storage/flight.rs"
+LEDGER = "alder/src/storage/ledger.rs"
 POLICY = "alder/src/storage/policy.rs"
 TREE = "alder/src/tree.rs"
 BLOB = "alder/src/tree/blob.rs"
@@ -183,10 +184,10 @@ CONTROLS = [
         "pages of the tree being replaced are released before the new pages are allocated",
         STORAGE,
         ("                let root = self.arena.seal(d, slots, tree, mode)?;\n",
-         "                self.arena.release(&self.retired)?;\n"
+         "                self.arena.release(self.ledger.retired())?;\n"
          "                let root = self.arena.seal(d, slots, tree, mode)?;\n"),
         ("                // on disk until the switch. A failed switch stops the publisher.\n"
-         "                self.arena.release(&self.retired)?;\n",
+         "                self.arena.release(self.ledger.retired())?;\n",
          "                // on disk until the switch. A failed switch stops the publisher.\n"),
     ),
     # Durable commits.
@@ -475,15 +476,16 @@ CONTROLS = [
     control(
         "flight-replaced-bytes-forgotten",
         "frozen nodes replaced by earlier groups stop counting against the dirty budget",
-        STORAGE,
-        ("            flight.bytes += plan.replaced.iter().map(Frozen::bytes).sum::<usize>();\n", ""),
+        LEDGER,
+        ("        self.bytes += replaced.iter().map(Frozen::bytes).sum::<usize>();\n",
+         ""),
     ),
     control(
         "flight-replaced-bytes-of-group-free",
         "a group is admitted without the frozen nodes it replaces",
-        STORAGE,
-        ("kept = flight.bytes + plan.replaced.iter().map(Frozen::bytes).sum::<usize>();",
-         "kept = flight.bytes;"),
+        LEDGER,
+        ("kept: now.kept + plan.replaced.iter().map(Frozen::bytes).sum::<usize>(),",
+         "kept: now.kept,"),
     ),
     control(
         "flight-peak-not-followed",

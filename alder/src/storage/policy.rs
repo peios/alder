@@ -59,7 +59,7 @@ impl Storage {
             && self.flight.is_none()
             && self.pending()
             && self.private.strong_count() == 0
-            && (self.current.memory() + 8 * self.retired.len() >= self.limits.dirty / 2
+            && (self.current.memory() + self.ledger.dues().listed >= self.limits.dirty / 2
                 || self.log_used() >= self.log_share()
                 || self.fold())
     }
