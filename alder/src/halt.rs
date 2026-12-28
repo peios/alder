@@ -1,9 +1,10 @@
 //! Whether an instance has stopped, and why.
 //!
-//! The thread that writes a checkpoint beside commits shares this with the
-//! instance. A stop ends its work before the next step, and a step that
+//! The instance, its storage and the thread that writes a checkpoint beside
+//! commits share one of these, so a stop that any of them sees holds for all
+//! three. It ends the thread's work before the next step, and a step that
 //! fails there stops the instance without waiting for a writer to look.
-use crate::Error;
+use crate::{Error, Result};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 
@@ -23,6 +24,31 @@ impl Halt {
 
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Release);
+    }
+
+    /// Refuse a call after a stop.
+    #[inline]
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.stopped() {
+            Err(self.why())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Stop if this failed. For work that can leave a file, or what memory
+    /// says about it, half changed.
+    pub(crate) fn guard<T>(&self, result: Result<T>) -> Result<T> {
+        result.inspect_err(|_| self.stop())
+    }
+
+    /// As [Self::guard], for work that begins by provisioning space. It
+    /// reports [Error::Pressure] before it changes anything.
+    pub(crate) fn guard_growth<T>(&self, result: Result<T>) -> Result<T> {
+        match result {
+            Err(Error::Pressure(_)) => result,
+            _ => self.guard(result),
+        }
     }
 
     /// Stop because of a failure that no caller has seen. [Error::Stopped]

@@ -111,9 +111,8 @@ pub(crate) struct Storage {
     /// and the retirements above still describe the checkpoint before it.
     /// Its job has the allocation map.
     flight: Option<Flight>,
-    stopped: bool,
-    /// The same for the whole instance, which can stop for reasons of its
-    /// own. The thread of a checkpoint in flight reads and sets it.
+    /// Shared with the instance, which can stop for reasons of its own,
+    /// and with the thread of a checkpoint in flight.
     halt: Arc<Halt>,
 }
 
@@ -174,7 +173,6 @@ impl Storage {
             exact_wanted: false,
             overlap: false,
             flight: None,
-            stopped: false,
             halt: Arc::default(),
         })
     }
@@ -275,7 +273,6 @@ impl Storage {
             exact_wanted: false,
             overlap: false,
             flight: None,
-            stopped: false,
             halt: Arc::default(),
         };
         while storage.log.tip != end {
@@ -424,7 +421,7 @@ impl Storage {
     }
 
     pub(crate) fn stopped(&self) -> bool {
-        self.stopped
+        self.halt.stopped()
     }
 
     /// A smaller budget must never inherit a log produced under a larger
@@ -457,7 +454,8 @@ impl Storage {
     }
 
     /// Whether commits may overlap a checkpoint. A checkpoint already in
-    /// flight carries on either way.
+    /// flight carries on either way. Early page writes stop, because one
+    /// that begins with a cut cannot claim them.
     pub(crate) fn set_overlap(&mut self, overlap: bool) {
         self.overlap = overlap;
         self.set_exact(self.exact_wanted);
@@ -489,12 +487,9 @@ impl Storage {
     /// Confirm a second anchor that a checkpoint left to a later barrier.
     pub(crate) fn settle(&mut self) -> Result<()> {
         if self.exposed {
-            if self.stopped {
-                return Err(Error::Stopped);
-            }
-            self.device
-                .sync_contents(FileId::Data)
-                .inspect_err(|_| self.stopped = true)?;
+            self.halt.check()?;
+            let synced = self.device.sync_contents(FileId::Data);
+            self.halt.guard(synced.map_err(Error::Io))?;
             self.exposed = false;
         }
         Ok(())
@@ -563,9 +558,7 @@ impl Storage {
     }
 
     fn check_shrink(&self) -> Result<u64> {
-        if self.stopped {
-            return Err(Error::Stopped);
-        }
+        self.halt.check()?;
         if self.log.tip != self.anchor.tip
             || !self.log.at_start()
             || self.private.strong_count() != 0
@@ -584,7 +577,8 @@ impl Storage {
         if span <= minimum {
             return Ok(None);
         }
-        self.relocate(span).inspect_err(|_| self.stopped = true)
+        let moved = self.relocate(span);
+        self.halt.guard(moved)
     }
 
     fn relocate(&mut self, span: u64) -> Result<Option<Tree>> {
@@ -609,15 +603,12 @@ impl Storage {
         let (data, log) = self.file_sizes();
         let data_end = data.min(DATA_START + slots * BLOCK);
         let log_end = log.min(self.layout().start() + self.reserve.log_bytes.max(BLOCK));
-        self.log
-            .trim(self.device.as_ref(), data_end, log_end)
-            .inspect_err(|_| self.stopped = true)
+        self.halt
+            .guard(self.log.trim(self.device.as_ref(), data_end, log_end))
     }
 
     pub(crate) fn set_reserve(&mut self, request: SpaceReserve) -> Result<()> {
-        if self.stopped {
-            return Err(Error::Stopped);
-        }
+        self.halt.check()?;
         if self.private.strong_count() != 0 {
             return Err(Error::Busy);
         }
@@ -639,11 +630,7 @@ impl Storage {
         let slots = self.live() + reserve.data_bytes / BLOCK;
         let used = self.log.tip.offset - self.layout().start();
         let bytes = reserve.log_bytes.saturating_sub(used);
-        self.ensure(slots, bytes).inspect_err(|e| {
-            if !matches!(e, Error::Pressure(_)) {
-                self.stopped = true;
-            }
-        })?;
+        self.ensure(slots, bytes)?;
         self.reserve = reserve;
         Ok(())
     }
@@ -652,19 +639,23 @@ impl Storage {
     /// it. While a checkpoint is in flight that barrier goes between two of
     /// its steps, and a failure of either stops the other: the system
     /// reports a lost write to one of them only.
+    ///
+    /// Any failure but [Error::Pressure] stops the instance.
     fn ensure(&mut self, slots: u64, bytes: u64) -> Result<()> {
         let d = self.device.as_ref();
         let end = slots.saturating_mul(BLOCK).saturating_add(DATA_START);
         let grows = end > self.log.proof.data_len;
         let Some(flight) = self.flight.as_ref().filter(|_| grows) else {
-            return self.log.ensure(d, self.limits, slots, bytes);
+            let grown = self.log.ensure(d, self.limits, slots, bytes);
+            return self.halt.guard_growth(grown);
         };
-        let mut job = flight.job.hold()?;
+        let mut job = self.halt.guard(flight.job.hold())?;
         if job.failed {
-            return Err(self.halt.why());
+            return self.halt.guard(Err(self.halt.why()));
         }
-        self.log
-            .ensure(d, self.limits, slots, bytes)
+        let grown = self.log.ensure(d, self.limits, slots, bytes);
+        self.halt
+            .guard_growth(grown)
             .inspect_err(|e| job.failed = !matches!(e, Error::Pressure(_)))
     }
 
@@ -758,9 +749,7 @@ impl Storage {
         before_bytes: usize,
         buffers: &mut crate::tree::Buffers,
     ) -> Result<(Prepared<'a>, Option<crate::format::Originals>)> {
-        if self.stopped {
-            return Err(Error::Stopped);
-        }
+        self.halt.check()?;
         if self.private.strong_count() != 0 {
             return Err(Error::Busy);
         }
@@ -848,12 +837,8 @@ impl Storage {
     }
 
     pub(crate) fn sync(&mut self) -> Result<()> {
-        if self.stopped {
-            return Err(Error::Stopped);
-        }
-        self.log
-            .flush(self.device.as_ref())
-            .inspect_err(|_| self.stopped = true)
+        self.halt.check()?;
+        self.halt.guard(self.log.flush(self.device.as_ref()))
     }
 
     // Spread small, scattered writes over the last part of a checkpoint
@@ -890,9 +875,7 @@ impl Storage {
     /// call here. The next checkpoint writes over the slots retired so far,
     /// and a blocking one can land this one and start at once.
     pub(crate) fn cut(&mut self, pager: &Pager) -> Result<bool> {
-        if self.stopped {
-            return Err(Error::Stopped);
-        }
+        self.halt.check()?;
         if self.private.strong_count() != 0 || self.flight.is_some() {
             return Err(Error::Busy);
         }
@@ -902,7 +885,8 @@ impl Storage {
         if !self.pending() {
             return Ok(false);
         }
-        self.start(pager).inspect_err(|_| self.stopped = true)?;
+        let started = self.start(pager);
+        self.halt.guard(started)?;
         Ok(true)
     }
 
@@ -996,9 +980,7 @@ impl Storage {
     /// Run the next step of the checkpoint in flight on this thread, after
     /// any step that another thread is in. False once no step is left.
     pub(crate) fn advance(&mut self, pager: &Pager) -> Result<bool> {
-        if self.stopped {
-            return Err(Error::Stopped);
-        }
+        self.halt.check()?;
         let Some(flight) = &self.flight else {
             return Ok(false);
         };
@@ -1007,7 +989,7 @@ impl Storage {
             .hold()
             .and_then(|mut job| job.advance(self.device.as_ref(), pager, &self.halt))
             .map_err(|e| {
-                self.stopped = true;
+                self.halt.stop();
                 self.halt.explain(e)
             })
     }
@@ -1016,19 +998,16 @@ impl Storage {
     /// there is none or it is still running. This frees nothing: the caller
     /// drops what it gets after it has let go of the writer position.
     pub(crate) fn finish(&mut self) -> Result<Option<Finished>> {
-        if self.stopped {
-            return Err(Error::Stopped);
-        }
+        self.halt.check()?;
         let Some(flight) = &self.flight else {
             return Ok(None);
         };
-        match flight.job.peek().inspect_err(|_| self.stopped = true)? {
+        match self.halt.guard(flight.job.peek())? {
             Some(job) if job.failed || job.done() => (),
             _ => return Ok(None),
         }
-        self.complete()
-            .inspect_err(|_| self.stopped = true)
-            .map(Some)
+        let done = self.complete();
+        self.halt.guard(done).map(Some)
     }
 
     /// Run whatever is left of the checkpoint in flight and finish it.
@@ -1040,9 +1019,8 @@ impl Storage {
         // Wait for the job here. Its thread may hold it for a moment after
         // the last step, and a look that gave up would leave the flight in
         // place under a caller that believes it has landed.
-        self.complete()
-            .inspect_err(|_| self.stopped = true)
-            .map(Some)
+        let done = self.complete();
+        self.halt.guard(done).map(Some)
     }
 
     /// Move the books from the old anchor to the new one. Both anchors are
@@ -1096,9 +1074,7 @@ impl Storage {
     /// The caller must publish the returned disk tree in place of all
     /// current references before allowing another storage operation.
     pub(crate) fn checkpoint(&mut self, pager: &Pager) -> Result<Tree> {
-        if self.stopped {
-            return Err(Error::Stopped);
-        }
+        self.halt.check()?;
         if self.private.strong_count() != 0 {
             return Err(Error::Busy);
         }
@@ -1115,7 +1091,7 @@ impl Storage {
             } else {
                 self.seal(&self.current.clone(), true, Some(pager))
             };
-            self.current = sealed.inspect_err(|_| self.stopped = true)?;
+            self.current = self.halt.guard(sealed)?;
         }
         Ok(self.current.clone())
     }
@@ -1302,26 +1278,14 @@ impl Prepared<'_> {
                 .try_reserve(plan.replaced.len())
                 .map_err(|_| pressure(plan.replaced.len()))?;
         }
-        match storage.ensure(slots, bytes) {
-            Ok(()) => (),
-            Err(e @ Error::Pressure(_)) => return Err(e),
-            Err(e) => {
-                storage.stopped = true;
-                return Err(e);
-            }
-        }
+        storage.ensure(slots, bytes)?;
         // Only touch free, provisioned space. If this fails the caller's
         // log frame has not been written and its outcome is unambiguous.
-        storage
-            .prewrite(&plan, durable)
-            .inspect_err(|_| storage.stopped = true)?;
-        if let Err(e) = storage
-            .log
-            .append(storage.device.as_ref(), last, changes, durable, encoded)
-        {
-            storage.stopped = true;
-            return Err(e);
-        }
+        let written = storage.prewrite(&plan, durable);
+        storage.halt.guard(written)?;
+        let device = storage.device.as_ref();
+        let appended = storage.log.append(device, last, changes, durable, encoded);
+        storage.halt.guard(appended)?;
         storage.groups += 1;
         storage.peak = storage.peak.max(live);
         if let Some(flight) = &mut storage.flight {

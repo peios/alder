@@ -685,7 +685,7 @@ impl Inner {
             Err(Error::Pressure(
                 Pressure::Dirty { .. } | Pressure::LogFile { .. }
             ))
-        ) && let Some(storage) = disk.as_mut().filter(|d| d.in_flight() && !d.stopped())
+        ) && let Some(storage) = disk.as_mut().filter(|d| d.in_flight())
         {
             // The budget is paying for two trees: the one that takes
             // commits and the frozen one being written. Or the log has
@@ -698,7 +698,7 @@ impl Inner {
                 .and_then(|_| self.publish(jobs, disk, buffers, waiting, try_batch));
         }
         if matches!(result, Err(Error::Pressure(reason)) if reason.checkpoint_can_help())
-            && let Some(storage) = disk.as_mut().filter(|d| d.reclaimable() && !d.stopped())
+            && let Some(storage) = disk.as_mut().filter(|d| d.reclaimable())
         {
             // An unsuccessful admission has installed nothing. A checkpoint
             // can free capacity. Rebuild the entire decision on its new root.
@@ -728,12 +728,10 @@ impl Inner {
             if let Some(storage) = disk.as_ref().filter(|s| !s.stopped()) {
                 self.visible.write().unwrap().refresh(storage);
             }
-            if disk.as_ref().is_some_and(Storage::stopped)
-                || matches!(
-                    e,
-                    Error::Io(_) | Error::Indeterminate(_) | Error::Corrupt(_)
-                )
-            {
+            if matches!(
+                e,
+                Error::Io(_) | Error::Indeterminate(_) | Error::Corrupt(_)
+            ) {
                 self.stop();
             }
             for job in jobs.iter_mut().skip(1) {

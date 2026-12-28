@@ -41,9 +41,7 @@ impl Storage {
     /// Hold the exclusive maintenance lease until this value is committed or
     /// dropped. No other writer or outstanding private read may overlap stage.
     pub(crate) fn begin_private(&mut self, extra_bytes: u64) -> Result<Private> {
-        if self.stopped {
-            return Err(Error::Stopped);
-        }
+        self.halt.check()?;
         // The switch starts a chain at a later sequence, so the log must be
         // at its start. An overlapped checkpoint leaves it further on.
         if self.pending()
@@ -82,9 +80,7 @@ impl Storage {
     }
 
     fn check_origin(&self, work: &Private) -> Result<()> {
-        if self.stopped {
-            return Err(Error::Stopped);
-        }
+        self.halt.check()?;
         if work.origin != self.anchor
             || self.pending()
             || !self.private.ptr_eq(&Arc::downgrade(&work.lease))
@@ -172,31 +168,19 @@ impl Storage {
                 .saturating_mul(super::BLOCK)
                 .saturating_add(super::DATA_START),
         );
-        match self.log.ensure(d, limits, needed, 0) {
-            Ok(()) => (),
-            Err(e @ Error::Pressure(_)) => return Err(e),
-            Err(e) => {
-                self.stopped = true;
-                return Err(e);
-            }
-        }
+        self.halt
+            .guard_growth(self.log.ensure(d, limits, needed, 0))?;
         // Up to here any budget rejection leaves the private view unchanged.
         // A failed emission invalidates the private allocation map and stops
         // the instance. No durable publication has yet been attempted.
         let base = frozen.unwrap_or(&self.arena);
-        work.root = work
-            .arena
-            .seal(
-                d,
-                self.log.slots(),
-                &plan.tree,
-                super::arena::Seal::Private(base),
-            )
-            .inspect_err(|_| self.stopped = true)?;
-        work.removed += work
-            .arena
-            .release_except(&plan.retired, Some(base))
-            .inspect_err(|_| self.stopped = true)?;
+        let mode = super::arena::Seal::Private(base);
+        work.root = self
+            .halt
+            .guard(work.arena.seal(d, self.log.slots(), &plan.tree, mode))?;
+        work.removed += self
+            .halt
+            .guard(work.arena.release_except(&plan.retired, Some(base)))?;
         Ok(())
     }
 
@@ -210,13 +194,7 @@ impl Storage {
         if work.arena.live > self.anchor.live {
             let spare = (self.reserve.data_bytes / super::BLOCK).max(work.tree().height());
             let needed = work.arena.live + spare;
-            self.log
-                .ensure(self.device.as_ref(), self.limits, needed, 0)
-                .inspect_err(|e| {
-                    if !matches!(e, Error::Pressure(_)) {
-                        self.stopped = true
-                    }
-                })?;
+            self.ensure(needed, 0)?;
         }
         let tip = Tip {
             seq: last,
@@ -238,7 +216,7 @@ impl Storage {
         };
         let index = Index::prepare(self.limits.checks, &self.log, &mut anchor, &work.arena)?;
         let d = self.device.as_ref();
-        d.sync(FileId::Data).inspect_err(|_| self.stopped = true)?;
+        self.halt.guard(d.sync(FileId::Data).map_err(Error::Io))?;
         // That barrier also covered a second anchor left by a checkpoint.
         self.exposed = false;
         // A valid first anchor can make the entire new tree recoverable
@@ -251,7 +229,7 @@ impl Storage {
             .and_then(|()| self.log.advance(d, anchor.tip))
             .and_then(|()| Index::write(index, d))
         {
-            self.stopped = true;
+            self.halt.stop();
             return Err(Error::Indeterminate(match e {
                 Error::Io(e) => e,
                 other => io::Error::other(other),

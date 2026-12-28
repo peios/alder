@@ -129,7 +129,7 @@ impl Database {
             if checkpoint {
                 db.checkpoint_settled(storage)?;
             } else if flush {
-                storage.sync().inspect_err(|_| db.stop())?;
+                storage.sync()?;
                 db.visible.write().unwrap().advance();
             }
         }

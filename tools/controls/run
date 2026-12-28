@@ -244,7 +244,7 @@ CONTROLS = [
         "maintenance-no-page-barrier",
         "a maintenance anchor is written before the private tree is durable",
         PRIVATE,
-        ("        d.sync(FileId::Data).inspect_err(|_| self.stopped = true)?;\n", ""),
+        ("        self.halt.guard(d.sync(FileId::Data).map_err(Error::Io))?;\n", ""),
     ),
     control(
         "maintenance-no-witness",

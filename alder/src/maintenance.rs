@@ -196,9 +196,10 @@ impl Transaction<Bulk> {
         let mut writer = mode.db.lock_writer()?;
         let storage = writer.as_mut().unwrap();
         let result = storage.stage(work, &mode.db.pager, edits);
-        if storage.stopped() || matches!(result, Err(Error::Corrupt(_))) {
-            mode.db.stop()
-        } else {
+        if matches!(result, Err(Error::Corrupt(_))) {
+            mode.db.stop();
+        }
+        if !storage.stopped() {
             mode.db.visible.write().unwrap().refresh(storage);
         }
         result?;
@@ -263,7 +264,7 @@ impl Transaction<Bulk> {
         let storage = writer.as_mut().unwrap();
         let work = self.mode.work.as_mut().unwrap();
         let result = storage.finish_private(work, sequence);
-        if storage.stopped() || matches!(result, Err(Error::Corrupt(_))) {
+        if matches!(result, Err(Error::Corrupt(_))) {
             db.stop()
         } else if let Err(e @ (Error::Pressure(_) | Error::Limit(_))) = result {
             db.visible.write().unwrap().refresh(storage);

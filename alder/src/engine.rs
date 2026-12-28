@@ -186,11 +186,10 @@ impl Published {
 impl Inner {
     #[inline]
     pub(crate) fn check(&self) -> Result<()> {
-        if self.stopped() {
-            Err(self.halt.why())
-        } else {
-            Ok(())
+        if self.writer.is_poisoned() {
+            self.stop();
         }
+        self.halt.check()
     }
     /// [Self::check] for a caller that passes no error on.
     #[inline]
@@ -254,9 +253,7 @@ impl Inner {
     /// readers may already use the new physical root during this wait.
     pub(crate) fn checkpoint(&self, storage: &mut Storage) -> Result<()> {
         // This lands a checkpoint in flight before it starts its own.
-        let next = storage
-            .checkpoint(&self.pager)
-            .inspect_err(|_| self.stop())?;
+        let next = storage.checkpoint(&self.pager)?;
         self.reap(storage);
         self.publish_checkpoint(storage, next);
         Ok(())
@@ -266,10 +263,6 @@ impl Inner {
     /// writer's turn: finish one whose last step is done, and cut the next
     /// when half the dirty budget is in use. Neither waits for a write.
     pub(crate) fn tend(&self, storage: &mut Storage) -> Result<()> {
-        self.tend_inner(storage).inspect_err(|_| self.stop())
-    }
-
-    fn tend_inner(&self, storage: &mut Storage) -> Result<()> {
         if storage.in_flight() {
             // Without a thread the writer takes the steps, one each turn.
             if self.runner.lock().unwrap().is_none() {
@@ -306,8 +299,7 @@ impl Inner {
 
     /// Wait for the checkpoint in flight and finish it.
     pub(crate) fn land(&self, storage: &mut Storage) -> Result<()> {
-        let done = storage.land(&self.pager).inspect_err(|_| self.stop())?;
-        if let Some(done) = done {
+        if let Some(done) = storage.land(&self.pager)? {
             self.settled(storage, done);
         }
         Ok(())
@@ -342,7 +334,7 @@ impl Inner {
     /// second header copy to a later flush.
     pub(crate) fn checkpoint_settled(&self, storage: &mut Storage) -> Result<()> {
         self.checkpoint(storage)?;
-        storage.settle().inspect_err(|_| self.stop())
+        storage.settle()
     }
 
     fn publish_checkpoint(&self, storage: &Storage, next: Tree) {
@@ -577,7 +569,7 @@ impl Database {
         let mut writer = db.lock_writer()?;
         db.check()?;
         let disk = writer.as_mut().ok_or(Error::MemoryOnly)?;
-        disk.sync().inspect_err(|_| db.stop())?;
+        disk.sync()?;
         let mut view = db.visible.write().unwrap();
         view.advance();
         let obsolete =
@@ -685,13 +677,11 @@ impl Database {
         }
         let storage = writer.as_mut().ok_or(Error::MemoryOnly)?;
         db.checkpoint_settled(storage)?;
-        if compact && let Some(tree) = storage.compact().inspect_err(|_| db.stop())? {
+        if compact && let Some(tree) = storage.compact()? {
             db.publish_checkpoint(storage, tree);
         }
         let result = storage.trim_files();
-        if storage.stopped() {
-            db.stop();
-        } else {
+        if !storage.stopped() {
             db.visible.write().unwrap().refresh(storage);
         }
         result
@@ -741,9 +731,7 @@ impl Database {
         // A checkpoint in flight can keep the log from using its free space.
         db.land(storage)?;
         let result = storage.set_reserve(reserve);
-        if storage.stopped() {
-            db.stop();
-        } else {
+        if !storage.stopped() {
             db.visible.write().unwrap().refresh(storage);
         }
         result
