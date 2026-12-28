@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ENGINE = "alder/src/engine.rs"
 STORAGE = "alder/src/storage.rs"
 FLIGHT = "alder/src/storage/flight.rs"
+POLICY = "alder/src/storage/policy.rs"
 ARENA = "alder/src/storage/arena.rs"
 LOG = "alder/src/storage/log.rs"
 COMMIT = "alder/src/commit.rs"
@@ -77,8 +78,8 @@ EDITS: list[tuple[str, str, str]] = [
      f"                probe_emitted = {NOW};\n"
      "                probe_after = crate::probe::writes();\n"),
     (STORAGE,
-     "                self.arena.release(&self.retired)?;\n",
-     "                self.arena.release(&self.retired)?;\n"
+     "                self.arena.release(self.ledger.retired())?;\n",
+     "                self.arena.release(self.ledger.retired())?;\n"
      f"                probe_released = {NOW};\n"),
     (STORAGE,
      "                d.sync_contents(FileId::Data)?;\n"
@@ -94,16 +95,19 @@ EDITS: list[tuple[str, str, str]] = [
      "        }\n"
      f"        let probe_logged = {NOW};\n"),
     (STORAGE,
-     "        d.write(FileId::Data, meta::header(0), &header)?;\n"
-     "        d.sync_contents(FileId::Data)?;\n"
-     "        d.write(FileId::Data, meta::header(1), &header)?;\n",
-     "        d.write(FileId::Data, meta::header(0), &header)?;\n"
-     "        d.sync_contents(FileId::Data)?;\n"
-     f"        let probe_first = {NOW};\n"
-     "        d.write(FileId::Data, meta::header(1), &header)?;\n"),
+     "        next.install(d, end)?;\n",
+     "        let mut probe_first = probe_logged;\n"
+     "        let mut probe_step = Switch::FirstAnchor;\n"
+     "        while probe_step != end {\n"
+     "            probe_step = probe_step.step(d, &next)?;\n"
+     "            if probe_step == Switch::SecondAnchor {\n"
+     f"                probe_first = {NOW};\n"
+     "            }\n"
+     "        }\n"),
     # The second anchor's barrier, or only its write where the checkpoint defers.
     (STORAGE,
      "        let done = d.clock();\n"
+     "        let barriers = 2 - u64::from(defer);\n"
      "        self.pace\n"
      "            .observe(dirty, done - began, done - switching, barriers);\n"
      "        if reset {\n"
@@ -112,6 +116,7 @@ EDITS: list[tuple[str, str, str]] = [
      "        }\n",
      f"        let probe_anchor = [probe_first, {NOW}];\n"
      "        let done = d.clock();\n"
+     "        let barriers = 2 - u64::from(defer);\n"
      "        self.pace\n"
      "            .observe(dirty, done - began, done - switching, barriers);\n"
      "        let mut probe_cache = probe_anchor[1];\n"
@@ -167,21 +172,11 @@ EDITS: list[tuple[str, str, str]] = [
      "            .sync_data()\n"),
     # The log barriers of each commit group.
     (STORAGE,
-     "        if let Err(e) = storage\n"
-     "            .log\n"
-     "            .append(storage.device.as_ref(), last, changes, durable, encoded)\n"
-     "        {\n"
-     "            storage.stopped = true;\n"
-     "            return Err(e);\n"
-     "        }\n",
+     "        let appended = storage.log.append(device, last, changes, durable, encoded);\n"
+     "        storage.halt.guard(appended)?;\n",
      f"        let probe_began = {NOW};\n"
-     "        if let Err(e) = storage\n"
-     "            .log\n"
-     "            .append(storage.device.as_ref(), last, changes, durable, encoded)\n"
-     "        {\n"
-     "            storage.stopped = true;\n"
-     "            return Err(e);\n"
-     "        }\n"
+     "        let appended = storage.log.append(device, last, changes, durable, encoded);\n"
+     "        storage.halt.guard(appended)?;\n"
      "        crate::probe::record(format_args!(\n"
      "            \"append,{probe_began},{},{durable}\",\n"
      f"            {NOW} - probe_began\n"
@@ -227,16 +222,12 @@ EDITS: list[tuple[str, str, str]] = [
      "        Ok(())\n"),
     # The whole writer hold of a checkpoint and what follows the seal.
     (ENGINE,
-     "        let next = storage\n"
-     "            .checkpoint(&self.pager)\n"
-     "            .inspect_err(|_| self.stop())?;\n"
+     "        let next = storage.checkpoint(&self.pager)?;\n"
      "        self.reap(storage);\n"
      "        self.publish_checkpoint(storage, next);\n",
      "        let probe_cause = crate::probe::claim();\n"
      f"        let probe_began = {NOW};\n"
-     "        let next = storage\n"
-     "            .checkpoint(&self.pager)\n"
-     "            .inspect_err(|_| self.stop())?;\n"
+     "        let next = storage.checkpoint(&self.pager)?;\n"
      "        self.reap(storage);\n"
      f"        let probe_sealed = {NOW};\n"
      "        self.publish_checkpoint(storage, next);\n"
@@ -267,11 +258,11 @@ EDITS: list[tuple[str, str, str]] = [
     # A checkpoint that commits overlap holds the writer at its cut and at its finish. The
     # cut confirms the log and waits for readers. The steps between run on another thread.
     (ENGINE,
-     "        if !storage.cut_due() || !storage.cut(&self.pager)? {\n"
+     "        if !storage.cut(&self.pager)? {\n"
      "            return Ok(());\n"
      "        }\n",
      f"        let probe_began = {NOW};\n"
-     "        if !storage.cut_due() || !storage.cut(&self.pager)? {\n"
+     "        if !storage.cut(&self.pager)? {\n"
      "            return Ok(());\n"
      "        }\n"),
     (ENGINE,
@@ -316,13 +307,11 @@ EDITS: list[tuple[str, str, str]] = [
      "            }\n"),
     # A caller that cannot go on beside the checkpoint in flight waits for the rest of it.
     (ENGINE,
-     "        let done = storage.land(&self.pager).inspect_err(|_| self.stop())?;\n"
-     "        if let Some(done) = done {\n"
+     "        if let Some(done) = storage.land(&self.pager)? {\n"
      "            self.settled(storage, done);\n"
      "        }\n",
      f"        let probe_began = {NOW};\n"
-     "        let done = storage.land(&self.pager).inspect_err(|_| self.stop())?;\n"
-     "        if let Some(done) = done {\n"
+     "        if let Some(done) = storage.land(&self.pager)? {\n"
      "            self.settled(storage, done);\n"
      "            crate::probe::record(format_args!(\n"
      "                \"land,{probe_began},{}\",\n"
@@ -331,31 +320,33 @@ EDITS: list[tuple[str, str, str]] = [
      "        }\n"),
     # A commit that grows the data file waits for the step in progress.
     (STORAGE,
-     "        let mut job = flight.job.hold()?;\n"
-     "        if job.failed {\n"
-     "            return Err(self.halt.why());\n"
-     "        }\n"
-     "        self.log\n",
+     "        let mut job = self.halt.guard(flight.job.hold())?;\n",
      f"        let probe_began = {NOW};\n"
-     "        let mut job = flight.job.hold()?;\n"
+     "        let mut job = self.halt.guard(flight.job.hold())?;\n"
      "        crate::probe::record(format_args!(\n"
      "            \"grow,{probe_began},{}\",\n"
      f"            {NOW} - probe_began\n"
-     "        ));\n"
-     "        if job.failed {\n"
-     "            return Err(self.halt.why());\n"
-     "        }\n"
-     "        self.log\n"),
+     "        ));\n"),
     (FLIGHT,
      "            match job.advance(self.device.as_ref(), pager, &self.halt) {\n",
      f"            let probe_began = {NOW};\n"
-     "            let probe_step = job.step as u8;\n"
+     "            let probe_step = job.number();\n"
      "            let probe_result = job.advance(self.device.as_ref(), pager, &self.halt);\n"
      "            crate::probe::record(format_args!(\n"
      "                \"step,{probe_began},{},{probe_step}\",\n"
      f"                {NOW} - probe_began\n"
      "            ));\n"
      "            match probe_result {\n"),
+    (FLIGHT,
+     "    /// Run one step. False once nothing is left to do.",
+     "    fn number(&self) -> u8 {\n"
+     "        match self.step {\n"
+     "            Step::Pages => 0,\n"
+     "            Step::PageBarrier => 1,\n"
+     "            Step::Anchors(next) => 2 + next as u8,\n"
+     "        }\n"
+     "    }\n\n"
+     "    /// Run one step. False once nothing is left to do."),
     # What a commit pays when its group meets a full budget, and each bank rotation.
     (COMMIT,
      "        let mut result = self.publish(jobs, disk, buffers, waiting, try_batch);\n",
@@ -367,43 +358,31 @@ EDITS: list[tuple[str, str, str]] = [
      "            _ => String::new(),\n"
      "        };\n"),
     (COMMIT,
-     "            result = self\n"
-     "                .checkpoint(storage)\n"
-     "                .and_then(|_| self.publish(jobs, disk, buffers, waiting, try_batch));\n",
-     "            crate::probe::cause(\"pressure\");\n"
-     "            result = self.checkpoint(storage).and_then(|_| {\n"
-     f"                let probe_resumed = {NOW};\n"
-     "                let result = self.publish(jobs, disk, buffers, waiting, try_batch);\n"
-     "                crate::probe::record(format_args!(\n"
-     "                    \"pressure,{probe_began},{},{},{},{},{}\",\n"
-     "                    probe_failed - probe_began,\n"
-     "                    probe_resumed - probe_failed,\n"
-     f"                    {NOW} - probe_resumed,\n"
-     "                    jobs.len(),\n"
-     "                    probe_reason.split([' ', '{']).next().unwrap_or_default(),\n"
-     "                ));\n"
-     "                result\n"
-     "            });\n"),
-    (COMMIT,
-     "                drop(view);\n"
-     "                drop(group);\n"
-     "                self.checkpoint(storage)?;\n"
-     "                continue;\n",
-     "                drop(view);\n"
-     "                drop(group);\n"
-     "                crate::probe::cause(\"pause\");\n"
-     "                self.checkpoint(storage)?;\n"
-     "                continue;\n"),
-    (COMMIT,
-     "                drop(view);\n"
-     "                drop(group);\n"
-     "                self.checkpoint(storage)?;\n"
-     "                // A checkpoint clears pending() and may outlast a lease.\n",
-     "                drop(view);\n"
-     "                drop(group);\n"
-     "                crate::probe::cause(\"recycle\");\n"
-     "                self.checkpoint(storage)?;\n"
-     "                // A checkpoint clears pending() and may outlast a lease.\n"),
+     "                result = self\n"
+     "                    .act(storage, act)\n"
+     "                    .and_then(|_| self.publish(jobs, disk, buffers, waiting, try_batch));\n",
+     "                crate::probe::cause(\"pressure\");\n"
+     "                result = self.act(storage, act).and_then(|_| {\n"
+     f"                    let probe_resumed = {NOW};\n"
+     "                    let result = self.publish(jobs, disk, buffers, waiting, try_batch);\n"
+     "                    crate::probe::record(format_args!(\n"
+     "                        \"pressure,{probe_began},{},{},{},{},{}\",\n"
+     "                        probe_failed - probe_began,\n"
+     "                        probe_resumed - probe_failed,\n"
+     f"                        {NOW} - probe_resumed,\n"
+     "                        jobs.len(),\n"
+     "                        probe_reason.split([' ', '{']).next().unwrap_or_default(),\n"
+     "                    ));\n"
+     "                    result\n"
+     "                });\n"),
+    (POLICY,
+     "                (self.overdue() || durable && self.recycles(changes)).then_some(Act::Checkpoint)\n",
+     "                let overdue = self.overdue();\n"
+     "                let act = (overdue || durable && self.recycles(changes)).then_some(Act::Checkpoint);\n"
+     "                if act.is_some() {\n"
+     "                    crate::probe::cause(if overdue { \"pause\" } else { \"recycle\" });\n"
+     "                }\n"
+     "                act\n"),
     (COMMIT,
      "        if let Some(bank) = prior {\n            self.pager.drain(bank);\n        }\n",
      "        if let Some(bank) = prior {\n"
