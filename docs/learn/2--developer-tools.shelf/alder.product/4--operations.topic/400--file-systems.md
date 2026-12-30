@@ -93,19 +93,19 @@ database, or opens it without a commit that it had reported as durable.
 
 | File system | Images | Failed | Would not mount |
 |---|---|---|---|
-| ext4 | 12,701 | 0 | 0 |
-| overlayfs over ext4 | 12,763 | 0 | 0 |
-| XFS | 10,846 | 0 | 26 |
-| btrfs | 19,368 | 0 | 127 |
-| ZFS | 9,412 | 0 | 1 |
-| NTFS | 11,153 | 0 | 214 |
-| f2fs | 7,081 | 144 | 0 |
-| exFAT | 9,177 | 39 | 0 |
+| ext4 | 12,340 | 0 | 0 |
+| overlayfs over ext4 | 11,696 | 0 | 0 |
+| XFS | 10,789 | 0 | 15 |
+| btrfs | 18,854 | 0 | 115 |
+| ZFS | 9,844 | 0 | 0 |
+| NTFS | 10,784 | 0 | 243 |
+| f2fs | 8,784 | 156 | 0 |
+| exFAT | 9,479 | 42 | 0 |
 
 An image that would not mount is the file system's own loss, and Alder
-never saw it. On XFS, btrfs, and ZFS every one of them had kept only some of
-the last writes. The campaign allows a file system other than ext4 to refuse
-up to 2% of its images.
+never saw it. On XFS and btrfs every one of them had kept only some of the
+last writes. The campaign allows a file system other than ext4 to refuse up
+to 2% of its images.
 
 An earlier run on NTFS, f2fs, and exFAT cut the power a second time, while
 the database recovered from a first cut, and kept no partial writes at
@@ -120,16 +120,17 @@ leave out one flush, and it must find a failure in every one of them.
   nothing on them. The campaign therefore can't show on these two that the
   flush which that check leaves out does its work. The other two checks
   found their failures.
-- **NTFS** had no failed image, but 1.9% of its images would not mount. That
-  is only just inside what the campaign allows, and an earlier campaign found
+- **NTFS** had no failed image, but 2.3% of its images would not mount. That
+  is slightly more than the campaign allows. Earlier campaigns found 1.9% and
   2.7%. After two clean cuts, 3 of 713 images would not mount. On NTFS Alder
   writes zeros to new space in both files, not only in the log, which makes
   growth slower there. Without that, a power cut lost committed data.
-- **f2fs** failed. Every failed image came from a cut that kept only some of
-  the writes since the last flush. After two clean cuts, 1 of 400 images had
-  lost data. The cause hasn't been found. Two of the eight workloads didn't
-  finish, and the table leaves them out. The likely reason is the f2fs driver
-  itself: on some images the kernel fails while it mounts the file system.
+- **f2fs** failed. All but one of the failed images came from a cut that kept
+  only some of the writes since the last flush. The other would not open after
+  two clean cuts. In the earlier run, 1 of 400 images had lost data after two
+  clean cuts. The cause hasn't been found. One of the eight workloads didn't
+  finish, and the table leaves it out. The reason is the f2fs driver itself:
+  on some images the kernel fails while it mounts the file system.
 - **exFAT** failed. The file system returned I/O errors on the failed
   images, sometimes only when the database was written to after it had
   recovered. That happened after a single clean cut too, on 5 of 311
